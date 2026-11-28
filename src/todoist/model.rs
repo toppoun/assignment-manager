@@ -1,6 +1,8 @@
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Deserializer, de};
 
+use super::TodoistError;
+
 #[derive(Deserialize)]
 pub struct Account {
     pub id: String,
@@ -57,6 +59,82 @@ pub struct Task {
     pub updated_at: Option<DateTime<Utc>>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// A row from the completion history endpoint. One task may have multiple rows.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CompletedTask {
+    pub id: String,
+    pub project_id: String,
+    pub completed_at: DateTime<Utc>,
+    pub checked: bool,
+    pub is_deleted: bool,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub parent_id: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub section_id: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub due: Option<TaskDue>,
+}
+
+impl CompletedTask {
+    pub(super) fn validate(
+        &self,
+        project_id: &str,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<(), TodoistError> {
+        if !valid_id(&self.id)
+            || !valid_id(&self.project_id)
+            || self.parent_id.as_deref().is_some_and(|id| !valid_id(id))
+            || self.section_id.as_deref().is_some_and(|id| !valid_id(id))
+            || !(since..until).contains(&self.completed_at)
+        {
+            return Err(TodoistError::InvalidResponse);
+        }
+        if self.project_id != project_id {
+            return Err(TodoistError::UnexpectedResource);
+        }
+        Ok(())
+    }
+}
+
+/// All pages for a specific project and completion interval, in response order.
+/// Pagination completion does not establish snapshot isolation or retention.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CompletedTaskHistory {
+    project_id: String,
+    since: DateTime<Utc>,
+    until: DateTime<Utc>,
+    records: Vec<CompletedTask>,
+}
+
+impl CompletedTaskHistory {
+    pub(super) fn new(
+        project_id: &str,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        records: Vec<CompletedTask>,
+    ) -> Self {
+        Self {
+            project_id: project_id.to_owned(),
+            since,
+            until,
+            records,
+        }
+    }
+
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
+    pub fn interval(&self) -> std::ops::Range<DateTime<Utc>> {
+        self.since..self.until
+    }
+
+    pub fn records(&self) -> &[CompletedTask] {
+        &self.records
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

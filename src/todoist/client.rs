@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Months, SecondsFormat, Utc};
 use reqwest::{
     Method, StatusCode, Url,
     blocking::{Client, RequestBuilder, Response},
@@ -16,7 +16,7 @@ use reqwest::{
 use serde::{Deserialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
-use super::model::{Account, Project, Task, valid_id};
+use super::model::{Account, CompletedTask, CompletedTaskHistory, Project, Task, valid_id};
 
 const ORIGIN: &str = "https://api.todoist.com";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -29,6 +29,7 @@ const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LIST_PAGES: usize = 50;
 const MAX_LIST_TASKS: usize = 10_000;
 const PAGE_SIZE: u16 = 200;
+const COMPLETED_PAGE_SIZE: usize = 50;
 
 /// A sanitized error. No remote messages, response bodies, or credentials are retained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,14 +229,88 @@ impl TodoistClient {
             let Some(next) = page.next_cursor else {
                 return Ok(tasks);
             };
-            if next.is_empty()
-                || next.len() > 4096
-                || !next.bytes().all(|byte| byte.is_ascii_graphic())
-                || !seen_cursors.insert(next.clone())
+            cursor = Some(check_next_cursor(next, &mut seen_cursors)?);
+        }
+        Err(TodoistError::IncompleteList)
+    }
+
+    /// Read completion history for one project in the UTC interval `[since, until)`.
+    /// Use nonempty windows of at most three UTC calendar months. A successful
+    /// result includes every validated page through an explicit terminal cursor.
+    /// The records provide historical evidence. The task's current state requires
+    /// separate observation.
+    pub fn completed_tasks(
+        &self,
+        project_id: &str,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<CompletedTaskHistory, TodoistError> {
+        self.read_completed_tasks(project_id, since, until, MAX_LIST_PAGES, MAX_LIST_TASKS)
+    }
+
+    pub(super) fn read_completed_tasks(
+        &self,
+        project_id: &str,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        max_pages: usize,
+        max_tasks: usize,
+    ) -> Result<CompletedTaskHistory, TodoistError> {
+        #[derive(Deserialize)]
+        struct Page {
+            items: Vec<CompletedTask>,
+            #[serde(deserialize_with = "Deserialize::deserialize")]
+            next_cursor: Option<String>,
+        }
+
+        check_id(project_id)?;
+        if since >= until
+            || !(1..=9999).contains(&since.year())
+            || !(1..=9999).contains(&until.year())
+            || since
+                .checked_add_months(Months::new(3))
+                .is_none_or(|latest| until > latest)
+        {
+            return Err(TodoistError::InvalidInput);
+        }
+
+        let deadline = Instant::now() + READ_BUDGET;
+        let from = since.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+        let to = until.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+        let page_size = COMPLETED_PAGE_SIZE.to_string();
+        let mut cursor = None::<String>;
+        let mut seen_cursors = HashSet::new();
+        let mut records = Vec::new();
+        for _ in 0..max_pages {
+            let page: Page = self.read(deadline, || {
+                let mut query = vec![
+                    ("project_id", project_id),
+                    ("since", from.as_str()),
+                    ("until", to.as_str()),
+                    ("limit", page_size.as_str()),
+                ];
+                if let Some(cursor) = &cursor {
+                    query.push(("cursor", cursor));
+                }
+                self.request(
+                    Method::GET,
+                    &["tasks", "completed", "by_completion_date"],
+                    &query,
+                )
+            })?;
+            if page.items.len() > COMPLETED_PAGE_SIZE
+                || records.len() + page.items.len() > max_tasks
             {
                 return Err(TodoistError::IncompleteList);
             }
-            cursor = Some(next);
+            for record in &page.items {
+                record.validate(project_id, since, until)?;
+            }
+            records.extend(page.items);
+            let Some(next) = page.next_cursor else {
+                return Ok(CompletedTaskHistory::new(project_id, since, until, records));
+            };
+            cursor = Some(check_next_cursor(next, &mut seen_cursors)?);
         }
         Err(TodoistError::IncompleteList)
     }
@@ -403,6 +478,17 @@ pub(super) fn check_id(id: &str) -> Result<(), TodoistError> {
     } else {
         Err(TodoistError::InvalidInput)
     }
+}
+
+fn check_next_cursor(next: String, seen: &mut HashSet<String>) -> Result<String, TodoistError> {
+    if next.is_empty()
+        || next.len() > 4096
+        || !next.bytes().all(|byte| byte.is_ascii_graphic())
+        || !seen.insert(next.clone())
+    {
+        return Err(TodoistError::IncompleteList);
+    }
+    Ok(next)
 }
 
 fn validate_task(task: &Task, project_id: &str) -> Result<(), TodoistError> {

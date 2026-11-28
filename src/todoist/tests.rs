@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod completed;
+
 const TOKEN: &str = "synthetic-todoist-credential";
 pub(crate) const PROJECT: &str = "ProjectABC";
 const UUID_A: &str = "00000000-0000-4000-8000-000000000001";
