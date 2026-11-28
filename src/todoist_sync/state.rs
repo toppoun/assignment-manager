@@ -1,0 +1,552 @@
+//! Dedicated local state for a single Todoist integration target.
+//!
+//! Keep one configured state directory across runs. Only copy or restore the
+//! database offline while the integration is stopped. See the recovery guide.
+
+mod intent;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::BTreeSet,
+    error::Error,
+    fmt,
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use chrono::{DateTime, Datelike, SecondsFormat, Utc};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params};
+use serde::{Serialize, de::DeserializeOwned};
+
+use crate::{domain::Deadline, notion, todoist::Task};
+
+use super::{Binding, ManagedFields, SyncState, SyncTarget, plan::valid_todoist_id};
+
+pub use intent::{
+    FirstSend, FirstSendRejection, IntentOperation, IntentRecord, IntentState, ReplayEligibility,
+};
+
+const APPLICATION_ID: i32 = 0x414d5453; // AMTS
+const SCHEMA_VERSION: i32 = 1;
+const DATABASE_NAME: &str = "todoist-state.sqlite3";
+const LOCK_NAME: &str = "todoist-state.lock";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateError {
+    InvalidPath,
+    MissingDatabase,
+    AlreadyInitialized,
+    Busy,
+    Io,
+    InvalidDatabase,
+    UnsupportedVersion,
+    ScopeMismatch,
+    InvalidInput,
+    InvalidTimestamp,
+    Database,
+    OwnershipConflict,
+    PendingOperation,
+    DuplicateUuid,
+    IntentNotFound,
+    InvalidTransition,
+    ReadbackMismatch,
+}
+
+impl fmt::Display for StateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Todoist state: {self:?}")
+    }
+}
+
+impl Error for StateError {}
+
+/// Read interface for an existing state database.
+pub struct StateStore {
+    conn: Connection,
+    target: SyncTarget,
+}
+
+/// The writer holds the directory's OS lock until it and its connection drop.
+pub struct StateWriter {
+    store: StateStore,
+    _lock: File,
+}
+
+/// Management metadata proven by a readback. The outer option distinguishes
+/// an unconfirmed field from a confirmed absence or an empty collection.
+#[derive(Default)]
+pub struct ConfirmedFields {
+    pub content: Option<String>,
+    pub due: Option<Option<Deadline>>,
+    pub priority: Option<u8>,
+    pub labels: Option<BTreeSet<String>>,
+    pub description_line: Option<Option<String>>,
+}
+
+pub struct BindingRecord {
+    pub page_id: String,
+    pub task_id: String,
+    pub linked_at: DateTime<Utc>,
+    pub confirmed_at: Option<DateTime<Utc>>,
+    pub managed: ConfirmedFields,
+}
+
+impl StateStore {
+    /// Explicitly publish a new database. An existing file is always refused.
+    pub fn initialize(directory: &Path, target: &SyncTarget) -> Result<(), StateError> {
+        initialize(directory, target, || Ok(()))
+    }
+
+    /// Open a preview connection without creating a database or a lock file.
+    pub fn open_read_only(directory: &Path, target: &SyncTarget) -> Result<Self, StateError> {
+        open(
+            directory,
+            normalized_target(target)?,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+    }
+
+    /// Open an initialized store exclusively for apply or recovery.
+    pub fn open_writer(directory: &Path, target: &SyncTarget) -> Result<StateWriter, StateError> {
+        let target = normalized_target(target)?;
+        let path = database_path(directory)?;
+        if !regular_file(&path)? {
+            return Err(StateError::MissingDatabase);
+        }
+        let lock = acquire_lock(directory)?;
+        let store = open(directory, target, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        store
+            .conn
+            .pragma_update(None, "synchronous", "FULL")
+            .map_err(sql_error)?;
+        Ok(StateWriter { store, _lock: lock })
+    }
+
+    pub fn target(&self) -> &SyncTarget {
+        &self.target
+    }
+
+    pub fn binding(&self, page_id: &str) -> Result<Option<BindingRecord>, StateError> {
+        find_binding(&self.conn, &page_id_normalized(page_id)?)
+    }
+
+    /// A consistent view of the bindings and pages blocked by unfinished intents.
+    pub fn plan_state(&self) -> Result<SyncState, StateError> {
+        let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
+        let bindings = {
+            let mut stmt = tx
+                .prepare(&format!("{BINDING_SELECT} ORDER BY page_id"))
+                .map_err(sql_error)?;
+            let rows = stmt.query_map([], binding_row).map_err(sql_error)?;
+            rows.map(|row| {
+                let BindingRecord {
+                    page_id,
+                    task_id,
+                    managed,
+                    ..
+                } = row.map_err(sql_error)?;
+                Ok(Binding {
+                    page_id,
+                    task_id,
+                    managed: ManagedFields {
+                        content: managed.content,
+                        due: managed.due,
+                        priority: managed.priority,
+                        labels: managed.labels.unwrap_or_default(),
+                        description_line: managed.description_line.flatten(),
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>, StateError>>()?
+        };
+        let pending_page_ids = {
+            let mut stmt = tx
+                .prepare("SELECT page_id FROM intents WHERE state NOT IN ('confirmed', 'failed')")
+                .map_err(sql_error)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(sql_error)?;
+            rows.collect::<rusqlite::Result<BTreeSet<_>>>()
+                .map_err(sql_error)?
+        };
+        tx.commit().map_err(sql_error)?;
+        Ok(SyncState {
+            target: self.target.clone(),
+            bindings,
+            pending_page_ids,
+        })
+    }
+}
+
+impl StateWriter {
+    pub fn read(&self) -> &StateStore {
+        &self.store
+    }
+
+    /// Record an existing correspondence explicitly verified by the caller.
+    /// The caller supplies proof of ownership independent of content or links.
+    /// A new binding starts with every managed field unconfirmed.
+    pub fn link_verified(
+        &self,
+        page_id: &str,
+        task: &Task,
+        at: DateTime<Utc>,
+    ) -> Result<(), StateError> {
+        let page_id = page_id_normalized(page_id)?;
+        let at = timestamp(at)?;
+        check_active_task(self.store.target(), task)?;
+        let tx = self.store.conn.unchecked_transaction().map_err(sql_error)?;
+        if page_pending(&tx, &page_id)? {
+            return Err(StateError::PendingOperation);
+        }
+        insert_binding(&tx, &page_id, &task.id, &at)?;
+        tx.commit().map_err(sql_error)
+    }
+}
+
+fn initialize(
+    directory: &Path,
+    target: &SyncTarget,
+    before_publish: impl FnOnce() -> Result<(), StateError>,
+) -> Result<(), StateError> {
+    let target = normalized_target(target)?;
+    let path = database_path(directory)?;
+    fs::create_dir_all(directory).map_err(|_| StateError::Io)?;
+    let _lock = acquire_lock(directory)?;
+    if regular_file(&path)? {
+        return Err(StateError::AlreadyInitialized);
+    }
+    let temp = tempfile::NamedTempFile::new_in(directory).map_err(|_| StateError::Io)?;
+    let mut conn = Connection::open_with_flags(temp.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(sql_error)?;
+    conn.pragma_update(None, "journal_mode", "DELETE")
+        .map_err(sql_error)?;
+    conn.pragma_update(None, "synchronous", "FULL")
+        .map_err(sql_error)?;
+    let tx = conn.transaction().map_err(sql_error)?;
+    tx.execute_batch(include_str!("state/schema.sql"))
+        .map_err(sql_error)?;
+    tx.execute(
+        "INSERT INTO target VALUES (1, ?1, ?2, ?3)",
+        params![
+            target.notion_data_source_id,
+            target.todoist_account_id,
+            target.todoist_project_id
+        ],
+    )
+    .map_err(sql_error)?;
+    tx.pragma_update(None, "application_id", APPLICATION_ID)
+        .map_err(sql_error)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(sql_error)?;
+    tx.commit().map_err(sql_error)?;
+    conn.close().map_err(|(_, error)| sql_error(error))?;
+    temp.as_file().sync_all().map_err(|_| StateError::Io)?;
+    before_publish()?;
+    temp.persist_noclobber(&path).map_err(|error| {
+        if error.error.kind() == io::ErrorKind::AlreadyExists {
+            StateError::AlreadyInitialized
+        } else {
+            StateError::Io
+        }
+    })?;
+    Ok(())
+}
+
+fn open(directory: &Path, target: SyncTarget, flags: OpenFlags) -> Result<StateStore, StateError> {
+    let path = database_path(directory)?;
+    if !regular_file(&path)? {
+        return Err(StateError::MissingDatabase);
+    }
+    let mut header = [0; 16];
+    File::open(&path)
+        .map_err(|_| StateError::Io)?
+        .read_exact(&mut header)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                StateError::InvalidDatabase
+            } else {
+                StateError::Io
+            }
+        })?;
+    if &header != b"SQLite format 3\0" {
+        return Err(StateError::InvalidDatabase);
+    }
+    let conn = Connection::open_with_flags(&path, flags).map_err(sql_error)?;
+    conn.busy_timeout(Duration::from_secs(2))
+        .map_err(sql_error)?;
+    conn.pragma_update(None, "trusted_schema", false)
+        .map_err(sql_error)?;
+    let application_id: i32 = conn
+        .pragma_query_value(None, "application_id", |row| row.get(0))
+        .map_err(sql_error)?;
+    if application_id != APPLICATION_ID {
+        return Err(StateError::InvalidDatabase);
+    }
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(sql_error)?;
+    if version != SCHEMA_VERSION {
+        return Err(StateError::UnsupportedVersion);
+    }
+    let journal: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(sql_error)?;
+    let integrity: String = conn
+        .pragma_query_value(None, "quick_check", |row| row.get(0))
+        .map_err(sql_error)?;
+    let objects: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE
+         (type = 'table' AND name IN ('target', 'bindings', 'intents'))
+         OR (type = 'index' AND name = 'one_pending_intent_per_page')
+         OR (type = 'trigger' AND name = 'immutable_intent')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if journal != "delete" || integrity != "ok" || objects != 5 {
+        return Err(StateError::InvalidDatabase);
+    }
+    let stored = conn.query_row(
+        "SELECT notion_data_source_id, todoist_account_id, todoist_project_id FROM target WHERE singleton = 1",
+        [], |row| Ok(SyncTarget { notion_data_source_id: row.get(0)?, todoist_account_id: row.get(1)?, todoist_project_id: row.get(2)? })
+    ).map_err(|error| match error {
+        rusqlite::Error::QueryReturnedNoRows => StateError::InvalidDatabase,
+        other => sql_error(other),
+    })?;
+    if stored != target {
+        return Err(StateError::ScopeMismatch);
+    }
+    // Reject missing columns even if the database header and object names match.
+    conn.prepare(&format!("{BINDING_SELECT} LIMIT 0"))
+        .map_err(|_| StateError::InvalidDatabase)?;
+    conn.prepare(&format!("{} LIMIT 0", intent::INTENT_SELECT))
+        .map_err(|_| StateError::InvalidDatabase)?;
+    Ok(StateStore { conn, target })
+}
+
+fn database_path(directory: &Path) -> Result<PathBuf, StateError> {
+    let path = directory.join(DATABASE_NAME);
+    checked_path(directory)?;
+    checked_path(&path)?;
+    checked_path(&directory.join(format!("{DATABASE_NAME}-journal")))?;
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = directory.join(format!("{DATABASE_NAME}{suffix}"));
+        checked_path(&sidecar)?;
+        if regular_file(&sidecar)? {
+            return Err(StateError::InvalidDatabase);
+        }
+    }
+    Ok(path)
+}
+
+fn checked_path(path: &Path) -> Result<(), StateError> {
+    notion::state::check_path(path).map_err(|error| match error {
+        notion::state::StateError::InvalidPath => StateError::InvalidPath,
+        _ => StateError::Io,
+    })
+}
+
+fn regular_file(path: &Path) -> Result<bool, StateError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(StateError::InvalidPath),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(StateError::Io),
+    }
+}
+
+fn acquire_lock(directory: &Path) -> Result<File, StateError> {
+    let path = directory.join(LOCK_NAME);
+    checked_path(&path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|_| StateError::Io)?;
+    if !file.metadata().map_err(|_| StateError::Io)?.is_file() {
+        return Err(StateError::InvalidPath);
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(StateError::Busy),
+        Err(TryLockError::Error(_)) => Err(StateError::Io),
+    }
+}
+
+fn normalized_target(target: &SyncTarget) -> Result<SyncTarget, StateError> {
+    if !valid_todoist_id(&target.todoist_account_id)
+        || !valid_todoist_id(&target.todoist_project_id)
+    {
+        return Err(StateError::InvalidInput);
+    }
+    let mut normalized = target.clone();
+    normalized.notion_data_source_id = page_id_normalized(&target.notion_data_source_id)?;
+    Ok(normalized)
+}
+
+fn page_id_normalized(id: &str) -> Result<String, StateError> {
+    notion::normalize_data_source_id(id).ok_or(StateError::InvalidInput)
+}
+
+fn check_active_task(target: &SyncTarget, task: &Task) -> Result<(), StateError> {
+    if task.user_id != target.todoist_account_id || task.project_id != target.todoist_project_id {
+        return Err(StateError::ScopeMismatch);
+    }
+    if !valid_todoist_id(&task.id)
+        || !(1..=4).contains(&task.priority)
+        || task.is_deleted
+        || task.checked
+        || task.completed_at.is_some()
+        || task.parent_id.is_some()
+        || task.due.as_ref().is_some_and(|due| due.is_recurring)
+    {
+        return Err(StateError::ReadbackMismatch);
+    }
+    Ok(())
+}
+
+fn sql_error(error: rusqlite::Error) -> StateError {
+    match error {
+        rusqlite::Error::SqliteFailure(code, _) => match code.code {
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => StateError::Busy,
+            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => StateError::InvalidDatabase,
+            _ => StateError::Database,
+        },
+        rusqlite::Error::InvalidQuery
+        | rusqlite::Error::InvalidColumnType(..)
+        | rusqlite::Error::FromSqlConversionFailure(..) => StateError::InvalidDatabase,
+        _ => StateError::Database,
+    }
+}
+
+fn timestamp(at: DateTime<Utc>) -> Result<String, StateError> {
+    if !(1970..=9999).contains(&at.year()) {
+        return Err(StateError::InvalidTimestamp);
+    }
+    Ok(at.to_rfc3339_opts(SecondsFormat::AutoSi, true))
+}
+
+fn read_time(value: String) -> rusqlite::Result<DateTime<Utc>> {
+    let time = value.parse().map_err(conversion_error)?;
+    timestamp(time).map_err(conversion_error)?;
+    Ok(time)
+}
+
+fn conversion_error(error: impl Error + Send + Sync + 'static) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+}
+
+fn decode<T: DeserializeOwned>(value: String) -> rusqlite::Result<T> {
+    serde_json::from_str(&value).map_err(conversion_error)
+}
+
+fn encode<T: Serialize>(value: &T) -> Result<String, StateError> {
+    serde_json::to_string(value).map_err(|_| StateError::InvalidInput)
+}
+
+const BINDING_SELECT: &str = "SELECT page_id, task_id, linked_at, confirmed_at, managed_content,
+    managed_due, managed_priority, managed_labels, managed_description_line FROM bindings";
+
+fn binding_row(row: &Row<'_>) -> rusqlite::Result<BindingRecord> {
+    let page_id: String = row.get(0)?;
+    let task_id: String = row.get(1)?;
+    if page_id_normalized(&page_id).ok().as_deref() != Some(&page_id) || !valid_todoist_id(&task_id)
+    {
+        return Err(conversion_error(StateError::InvalidDatabase));
+    }
+    let linked_at = read_time(row.get(2)?)?;
+    let confirmed_at = row
+        .get::<_, Option<String>>(3)?
+        .map(read_time)
+        .transpose()?;
+    if confirmed_at.is_some_and(|at| at < linked_at) {
+        return Err(conversion_error(StateError::InvalidDatabase));
+    }
+    Ok(BindingRecord {
+        page_id,
+        task_id,
+        linked_at,
+        confirmed_at,
+        managed: ConfirmedFields {
+            content: row.get(4)?,
+            due: row.get::<_, Option<String>>(5)?.map(decode).transpose()?,
+            priority: row.get(6)?,
+            labels: row.get::<_, Option<String>>(7)?.map(decode).transpose()?,
+            description_line: row.get::<_, Option<String>>(8)?.map(decode).transpose()?,
+        },
+    })
+}
+
+fn find_binding(conn: &Connection, page_id: &str) -> Result<Option<BindingRecord>, StateError> {
+    conn.query_row(
+        &format!("{BINDING_SELECT} WHERE page_id = ?1"),
+        [page_id],
+        binding_row,
+    )
+    .optional()
+    .map_err(sql_error)
+}
+
+fn page_pending(conn: &Connection, page_id: &str) -> Result<bool, StateError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM intents WHERE page_id = ?1 AND state NOT IN ('confirmed', 'failed'))",
+        [page_id], |row| row.get(0),
+    ).map_err(sql_error)
+}
+
+fn insert_binding(
+    conn: &Connection,
+    page_id: &str,
+    task_id: &str,
+    at: &str,
+) -> Result<(), StateError> {
+    let changed = conn.execute(
+        "INSERT INTO bindings(page_id, task_id, linked_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+        params![page_id, task_id, at],
+    ).map_err(sql_error)?;
+    if changed != 1 {
+        return Err(StateError::OwnershipConflict);
+    }
+    Ok(())
+}
+
+fn save_managed_fields(
+    conn: &Connection,
+    page_id: &str,
+    task_id: &str,
+    at: &str,
+    fields: &ConfirmedFields,
+) -> Result<(), StateError> {
+    let changed = conn
+        .execute(
+            "UPDATE bindings SET confirmed_at = ?3,
+            managed_content = COALESCE(?4, managed_content),
+            managed_due = COALESCE(?5, managed_due),
+            managed_priority = COALESCE(?6, managed_priority),
+            managed_labels = COALESCE(?7, managed_labels),
+            managed_description_line = COALESCE(?8, managed_description_line)
+         WHERE page_id = ?1 AND task_id = ?2",
+            params![
+                page_id,
+                task_id,
+                at,
+                fields.content,
+                fields.due.as_ref().map(encode).transpose()?,
+                fields.priority,
+                fields.labels.as_ref().map(encode).transpose()?,
+                fields.description_line.as_ref().map(encode).transpose()?,
+            ],
+        )
+        .map_err(sql_error)?;
+    if changed != 1 {
+        return Err(StateError::OwnershipConflict);
+    }
+    Ok(())
+}

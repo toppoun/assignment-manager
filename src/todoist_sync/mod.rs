@@ -2,9 +2,11 @@
 
 mod mapping;
 mod plan;
+pub mod state;
 #[cfg(test)]
 mod tests;
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
@@ -147,7 +149,7 @@ pub enum PlanAction {
     Held(HoldReason),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateFields {
     pub content: String,
     pub due: Option<Deadline>,
@@ -156,7 +158,7 @@ pub struct CreateFields {
     pub labels: BTreeSet<String>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateFields {
     pub content: Option<Change<String>>,
     pub due: Option<Change<Option<Deadline>>>,
@@ -165,19 +167,19 @@ pub struct UpdateFields {
     pub labels: Option<LabelChange>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change<T> {
     pub before: T,
     pub after: T,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DescriptionChange {
     pub value: Change<String>,
     pub managed_line_after_confirmation: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabelChange {
     pub value: Change<BTreeSet<String>>,
     pub managed_after_confirmation: BTreeSet<String>,

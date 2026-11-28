@@ -192,6 +192,12 @@ fn matches_page_url(raw: &str, page_id: &str) -> bool {
     })
 }
 
+pub(super) fn is_page_link_line(line: &str, page_id: &str) -> bool {
+    line.strip_prefix(LINK_PREFIX)
+        .and_then(|value| value.strip_suffix(')'))
+        .is_some_and(|url| matches_page_url(url, page_id))
+}
+
 pub(super) fn description_change(
     current: &str,
     previous: Option<&str>,
@@ -201,10 +207,7 @@ pub(super) fn description_change(
     let occurrences = current.match_indices(LINK_PREFIX).count();
     let after = match previous {
         Some(previous) => {
-            let previous_url = previous
-                .strip_prefix(LINK_PREFIX)
-                .and_then(|value| value.strip_suffix(')'));
-            if occurrences != 1 || !previous_url.is_some_and(|url| matches_page_url(url, page_id)) {
+            if occurrences != 1 || !is_page_link_line(previous, page_id) {
                 return Err(FieldHoldReason::AmbiguousDescription);
             }
             let mut start = 0;

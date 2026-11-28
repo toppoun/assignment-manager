@@ -183,7 +183,7 @@ struct UpdateArgs<'a> {
     details: &'a TaskDetails,
 }
 
-fn encode_batch(commands: &[SyncCommand]) -> Result<String, SyncError> {
+pub(crate) fn encode_batch(commands: &[SyncCommand]) -> Result<String, SyncError> {
     if commands.is_empty() || commands.len() > MAX_COMMANDS {
         return Err(SyncError::InvalidBatch);
     }

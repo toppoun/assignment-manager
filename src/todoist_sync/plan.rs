@@ -372,7 +372,7 @@ fn canonical_notion_id(id: &str) -> bool {
     normalize_data_source_id(id).as_deref() == Some(id)
 }
 
-fn valid_todoist_id(id: &str) -> bool {
+pub(super) fn valid_todoist_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && !id.starts_with("tmp-")
