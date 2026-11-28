@@ -83,8 +83,9 @@ impl TodoistClient {
         Self::build(origin, token, true, REQUEST_TIMEOUT)
     }
 
-    #[cfg(test)]
-    pub(super) fn for_mock(
+    #[cfg(any(test, feature = "synthetic-https-fixture"))]
+    #[doc(hidden)]
+    pub fn for_mock(
         address: std::net::SocketAddr,
         token: &str,
         timeout: Duration,

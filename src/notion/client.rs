@@ -182,6 +182,19 @@ impl NotionClient {
         Ok(client)
     }
 
+    /// Build a reader for the loopback-only synthetic fixture feature.
+    #[cfg(feature = "synthetic-https-fixture")]
+    #[doc(hidden)]
+    pub fn for_assignment_read_fixture(
+        address: std::net::SocketAddr,
+        token: &str,
+        timeout: Duration,
+    ) -> Result<Self, NotionError> {
+        let mut reader = Self::for_mock(address, token, timeout)?;
+        reader.mock_writes = false;
+        Ok(reader)
+    }
+
     pub(super) fn request(
         &self,
         method: Method,

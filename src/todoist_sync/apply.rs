@@ -3,6 +3,7 @@
 use std::{collections::BTreeSet, path::Path, slice};
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 
 use crate::{
     notion::{
@@ -23,8 +24,13 @@ use super::{
     },
 };
 
+mod reviewed;
 #[cfg(test)]
 mod tests;
+pub use reviewed::{
+    PlanHash, Preview, PreviewPhase, RecoveryDecision, RecoveryPreview, apply_reviewed,
+    policy_fingerprint, preview, verify_target,
+};
 
 pub struct ApplyInput<'a> {
     pub notion: &'a NotionClient,
@@ -53,7 +59,8 @@ pub struct RecoverySend<'a> {
     pub kind: ChangeKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChangeKind {
     Create,
     Update,
@@ -81,12 +88,15 @@ pub enum RunBlock {
     Plan(PlanError),
     Limits(Vec<ExceededLimit>),
     ApprovalDenied,
+    PlanHashMismatch,
+    PlanEncoding,
     PlanChanged,
     Entropy,
     OperationNeedsRecovery,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RecoveryHold {
     NotProcessed,
     ManualReview,
@@ -133,6 +143,7 @@ pub struct ApplyReport {
     pub planned_update: usize,
     pub held_rows: usize,
     pub held_fields: usize,
+    pub repreview_required: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -189,6 +200,7 @@ impl ApplyReport {
                     | RunBlock::IneligibleProject
                     | RunBlock::Limits(_)
                     | RunBlock::ApprovalDenied
+                    | RunBlock::PlanHashMismatch
                     | RunBlock::PlanChanged
             )
         ) {
@@ -226,14 +238,7 @@ fn apply_at<'a>(
             };
         }
     };
-    let mut run = Execution {
-        input,
-        writer,
-        now,
-        report: ApplyReport::default(),
-        attempted: Writes::default(),
-        processed: BTreeSet::new(),
-    };
+    let mut run = Execution::new(input, writer, now);
     run.report.block = run.execute(&mut approve).err();
     // Keep unsent pending operations visible when a budget, approval, or earlier
     // operation interrupted the run. Do not obscure the original failure.
@@ -248,6 +253,58 @@ pub(super) struct Observation {
     account: Account,
     project: Project,
     pub(super) tasks: Vec<Task>,
+}
+
+impl Observation {
+    fn read(input: &ApplyInput<'_>, target: &SyncTarget) -> Result<Self, RunBlock> {
+        if normalize_data_source_id(&input.notion_target.assignments_data_source_id).as_deref()
+            != Some(target.notion_data_source_id.as_str())
+        {
+            return Err(RunBlock::ScopeMismatch);
+        }
+        let account = input.todoist.account().map_err(RunBlock::Todoist)?;
+        if account.id != target.todoist_account_id {
+            return Err(RunBlock::ScopeMismatch);
+        }
+        let project = input
+            .todoist
+            .project(&target.todoist_project_id)
+            .map_err(RunBlock::Todoist)?;
+        if !project.is_active_private_project() {
+            return Err(RunBlock::IneligibleProject);
+        }
+        let notion = input
+            .notion
+            .read_assignment_snapshot(input.notion_target, input.notion_properties)
+            .map_err(RunBlock::Notion)?;
+        let tasks = input
+            .todoist
+            .active_tasks(&target.todoist_project_id)
+            .map_err(RunBlock::Todoist)?;
+        Ok(Self {
+            notion,
+            account,
+            project,
+            tasks,
+        })
+    }
+
+    fn plan(&self, input: &ApplyInput<'_>, state: &SyncState) -> Result<SyncPlan, RunBlock> {
+        plan_sync(PlanInput {
+            target: &state.target,
+            notion: Some(&self.notion),
+            todoist: Some(TodoistSnapshot {
+                account: &self.account,
+                project: &self.project,
+                active_tasks: &self.tasks,
+                confirmed_moves: &[],
+            }),
+            state,
+            settings: input.settings,
+            limits: input.limits,
+        })
+        .map_err(RunBlock::Plan)
+    }
 }
 
 #[derive(Default)]
@@ -272,6 +329,19 @@ struct Execution<'a> {
     report: ApplyReport,
     attempted: Writes,
     processed: BTreeSet<String>,
+}
+
+impl<'a> Execution<'a> {
+    fn new(input: ApplyInput<'a>, writer: StateWriter, now: &'a dyn Fn() -> DateTime<Utc>) -> Self {
+        Self {
+            input,
+            writer,
+            now,
+            report: ApplyReport::default(),
+            attempted: Writes::default(),
+            processed: BTreeSet::new(),
+        }
+    }
 }
 
 impl Execution<'_> {
@@ -362,90 +432,47 @@ impl Execution<'_> {
             if !writes(&refreshed).eq(sends[index..].iter().copied()) {
                 return Err(RunBlock::PlanChanged);
             }
-            let (kind, operation) = match &entry.action {
-                PlanAction::Create(fields) => (
-                    ChangeKind::Create,
-                    IntentOperation::Create {
-                        temp_id: random_uuid()?,
-                        fields: fields.clone(),
-                    },
-                ),
-                PlanAction::Update(changes) => (
-                    ChangeKind::Update,
-                    IntentOperation::Update {
-                        task_id: entry.task_id.clone().ok_or(RunBlock::PlanChanged)?,
-                        changes: changes.clone(),
-                    },
-                ),
-                _ => unreachable!("write entries only"),
-            };
-            let uuid = random_uuid()?;
-            let now = (self.now)();
-            self.writer
-                .prepare(&entry.page_id, &uuid, operation, now)
-                .map_err(RunBlock::State)?;
-            let intent = self.writer.read().intent(&uuid).map_err(RunBlock::State)?;
-            self.dispatch(&intent, kind, false, (self.now)())?;
-            self.processed.insert(entry.page_id.clone());
+            self.dispatch_entry(entry)?;
         }
         Ok(())
     }
 
+    fn dispatch_entry(&mut self, entry: &PlanEntry) -> Result<(), RunBlock> {
+        let (kind, operation) = match &entry.action {
+            PlanAction::Create(fields) => (
+                ChangeKind::Create,
+                IntentOperation::Create {
+                    temp_id: random_uuid()?,
+                    fields: fields.clone(),
+                },
+            ),
+            PlanAction::Update(changes) => (
+                ChangeKind::Update,
+                IntentOperation::Update {
+                    task_id: entry.task_id.clone().ok_or(RunBlock::PlanChanged)?,
+                    changes: changes.clone(),
+                },
+            ),
+            _ => unreachable!("write entries only"),
+        };
+        let uuid = random_uuid()?;
+        let now = (self.now)();
+        self.writer
+            .prepare(&entry.page_id, &uuid, operation, now)
+            .map_err(RunBlock::State)?;
+        let intent = self.writer.read().intent(&uuid).map_err(RunBlock::State)?;
+        self.dispatch(&intent, kind, false, (self.now)())?;
+        self.processed.insert(entry.page_id.clone());
+        Ok(())
+    }
+
     fn observe(&self) -> Result<Observation, RunBlock> {
-        let target = self.writer.read().target();
-        if normalize_data_source_id(&self.input.notion_target.assignments_data_source_id).as_deref()
-            != Some(target.notion_data_source_id.as_str())
-        {
-            return Err(RunBlock::ScopeMismatch);
-        }
-        let account = self.input.todoist.account().map_err(RunBlock::Todoist)?;
-        if account.id != target.todoist_account_id {
-            return Err(RunBlock::ScopeMismatch);
-        }
-        let project = self
-            .input
-            .todoist
-            .project(&target.todoist_project_id)
-            .map_err(RunBlock::Todoist)?;
-        if !project.is_active_private_project() {
-            return Err(RunBlock::IneligibleProject);
-        }
-        let notion = self
-            .input
-            .notion
-            .read_assignment_snapshot(self.input.notion_target, self.input.notion_properties)
-            .map_err(RunBlock::Notion)?;
-        let tasks = self
-            .input
-            .todoist
-            .active_tasks(&target.todoist_project_id)
-            .map_err(RunBlock::Todoist)?;
-        Ok(Observation {
-            notion,
-            account,
-            project,
-            tasks,
-        })
+        Observation::read(&self.input, self.writer.read().target())
     }
 
     fn plan(&self, view: &Observation) -> Result<(SyncState, SyncPlan), RunBlock> {
         let mut state = self.writer.read().plan_state().map_err(RunBlock::State)?;
-        let compute = |state: &SyncState| {
-            plan_sync(PlanInput {
-                target: self.writer.read().target(),
-                notion: Some(&view.notion),
-                todoist: Some(TodoistSnapshot {
-                    account: &view.account,
-                    project: &view.project,
-                    active_tasks: &view.tasks,
-                    confirmed_moves: &[],
-                }),
-                state,
-                settings: self.input.settings,
-                limits: self.input.limits,
-            })
-            .map_err(RunBlock::Plan)
-        };
+        let compute = |state: &SyncState| view.plan(&self.input, state);
         let mut plan = compute(&state)?;
         let mut revoked = false;
         for entry in &plan.entries {
@@ -462,13 +489,18 @@ impl Execution<'_> {
             state = self.writer.read().plan_state().map_err(RunBlock::State)?;
             plan = compute(&state)?;
         }
+        self.filter_processed(&mut plan, view.tasks.len());
+        Ok((state, plan))
+    }
+
+    fn filter_processed(&self, plan: &mut SyncPlan, active: usize) {
         // Never schedule a second operation for a page already dealt with in this run.
         plan.entries
             .retain(|entry| !self.processed.contains(&entry.page_id));
-        plan.counts.create = writes(&plan)
+        plan.counts.create = writes(plan)
             .filter(|e| matches!(e.action, PlanAction::Create(_)))
             .count();
-        plan.counts.update = writes(&plan)
+        plan.counts.update = writes(plan)
             .filter(|e| matches!(e.action, PlanAction::Update(_)))
             .count();
         plan.counts.held = plan
@@ -494,10 +526,9 @@ impl Execution<'_> {
         plan.exceeded_limits = exceeded_limits(
             plan.counts.create,
             plan.counts.update,
-            view.tasks.len(),
+            active,
             self.input.limits,
         );
-        Ok((state, plan))
     }
 
     fn note_plan(&mut self, plan: &SyncPlan, recovery: &[RecoverySend<'_>]) {
@@ -541,21 +572,36 @@ impl Execution<'_> {
         plan: &SyncPlan,
         recovery: &[RecoverySend<'_>],
     ) -> Result<(), RunBlock> {
+        self.check_write_limits(
+            view.tasks.len(),
+            plan.counts.create,
+            plan.counts.update,
+            recovery,
+        )
+    }
+
+    fn check_write_limits(
+        &self,
+        active: usize,
+        creates: usize,
+        updates: usize,
+        recovery: &[RecoverySend<'_>],
+    ) -> Result<(), RunBlock> {
         let writes = self.recovery_writes(recovery);
         let mut limits = exceeded_limits(
-            writes.create + plan.counts.create,
-            writes.update + plan.counts.update,
-            view.tasks.len(),
+            writes.create + creates,
+            writes.update + updates,
+            active,
             self.input.limits,
         );
         // Actual attempts use the run allowance, whereas current capacity only needs
         // to fit the remaining commands. The fresh listing accounts for previous sends.
         limits.retain(|limit| !matches!(limit, ExceededLimit::ProjectCapacity { .. }));
-        let remaining_creates = writes.create - self.attempted.create + plan.counts.create;
+        let remaining_creates = writes.create - self.attempted.create + creates;
         limits.extend(exceeded_limits(
             remaining_creates,
             0,
-            view.tasks.len(),
+            active,
             ChangeLimits {
                 create: usize::MAX,
                 update: usize::MAX,

@@ -18,6 +18,7 @@ mod notion_courses;
 mod recurring;
 #[cfg(test)]
 mod tests;
+mod todoist;
 mod trial;
 mod university;
 #[cfg(windows)]
@@ -53,6 +54,7 @@ enum Command {
     InitState(bool),
     Status(bool),
     Register(Kind),
+    Todoist(todoist::Action),
     Sync(bool),
     #[cfg(target_os = "macos")]
     VerificationDryRun,
@@ -201,6 +203,12 @@ impl Arguments {
             ["init-state", "--fixture"] => Command::InitState(true),
             ["status"] => Command::Status(false),
             ["status", "--fixture"] => Command::Status(true),
+            ["sync", "todoist", options @ ..] if config.is_some() => {
+                Command::Todoist(todoist::Action::parse(options).ok_or(CliError::Usage)?)
+            }
+            ["credentials", "set", "todoist"] if config.is_some() => {
+                Command::Todoist(todoist::Action::RegisterToken)
+            }
             #[cfg(windows)]
             ["sync", "moodle", "--init-state"] if config.is_some() => Command::MoodleLiveInit,
             #[cfg(windows)]
@@ -1050,6 +1058,9 @@ fn execute(args: Arguments) -> Result<u8, CliError> {
     if args.command == Command::Help {
         println!("{USAGE}");
         println!(
+            "Todoist: --config PATH sync todoist <--initialize | --status | --dry-run [--show-plan] | --enable-writes | --disable-writes | --apply --expect-plan-hash HASH | --set-notion-reader>; --config PATH credentials set todoist"
+        );
+        println!(
             "WebClass retained session: university-check webclass --authenticate --allow-university-read\nWebClass retained fetch: append --headless to the courses-only or course-id browser command"
         );
         #[cfg(target_os = "macos")]
@@ -1092,6 +1103,12 @@ fn execute(args: Arguments) -> Result<u8, CliError> {
             "Windows verification courses: --config PATH notion-moodle-courses [check-local | --dry-run | --allow-notion-create | --verify]"
         );
         return Ok(0);
+    }
+    if let Command::Todoist(action) = args.command {
+        return Ok(todoist::run_cli(
+            action,
+            args.config.as_deref().ok_or(CliError::Usage)?,
+        ));
     }
     #[cfg(target_os = "macos")]
     if args.command == Command::RegisterProductionWriter {

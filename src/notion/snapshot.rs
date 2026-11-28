@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, FixedOffset, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::domain::Deadline;
@@ -16,6 +17,8 @@ use super::{
 };
 
 /// Notion property IDs and explicit completion mappings for an assignment source.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssignmentReadProperties {
     pub status: String,
     pub priority: String,

@@ -290,27 +290,34 @@ impl Scenario {
         now: DateTime<Utc>,
         approve: impl FnMut(ApplyProposal<'_>) -> bool,
     ) -> ApplyReport {
+        self.with_clients(notion_script, todoist, |input| {
+            apply_at(input, approve, &|| now)
+        })
+    }
+
+    fn with_clients<T>(
+        &self,
+        notion_script: Vec<notion_mock::Exchange>,
+        todoist: Script,
+        run: impl FnOnce(ApplyInput<'_>) -> T,
+    ) -> T {
         let expected_notion = notion_script.len();
         let (notion, notion_server) = notion_mock::mock(notion_script);
         let (todoist, todoist_server) = todoist_mock::mock(todoist.exchanges);
-        let report = apply_at(
-            ApplyInput {
-                notion: &notion,
-                notion_target: &self.notion_target,
-                notion_properties: &snapshot::read_properties(),
-                todoist: &todoist,
-                state_directory: self.directory.path(),
-                target: &self.target,
-                settings: &self.settings,
-                limits: self.limits,
-            },
-            approve,
-            &|| now,
-        );
-        assert_eq!(notion.read_counts(), (expected_notion, 0), "{report:?}");
+        let result = run(ApplyInput {
+            notion: &notion,
+            notion_target: &self.notion_target,
+            notion_properties: &snapshot::read_properties(),
+            todoist: &todoist,
+            state_directory: self.directory.path(),
+            target: &self.target,
+            settings: &self.settings,
+            limits: self.limits,
+        });
+        assert_eq!(notion.read_counts(), (expected_notion, 0));
         notion_server.join().unwrap();
         todoist_server.finish();
-        report
+        result
     }
 
     fn read(&self) -> StateStore {
@@ -1375,5 +1382,379 @@ fn first_managed_description_appends_to_the_users_text() {
             .managed
             .description_line,
         Some(Some(link(PAGE_A)))
+    );
+}
+
+#[test]
+fn reviewed_preview_is_read_only_and_hash_is_stable_across_input_order_and_time() {
+    let mut case = Scenario::new();
+    case.seed_binding("課題", Some("外れたラベル"), None);
+    case.remote.lock().unwrap().tasks.get_mut(TASK).unwrap()["labels"] = json!([]);
+    let database = case
+        .directory
+        .path()
+        .join(crate::todoist_sync::state::DATABASE_NAME);
+    let before = std::fs::read(&database).unwrap();
+    let rows = vec![
+        snapshot::sync_assignment(PAGE_A, "更新", false, None),
+        snapshot::sync_assignment(MANUAL, "手動課題", false, None),
+    ];
+    let mut script = case.script();
+    script.observe();
+    let a = case.with_clients(
+        snapshot::sync_snapshot(rows.clone(), None),
+        script,
+        |input| reviewed::preview_at(&input, time()).unwrap(),
+    );
+    let mut script = case.script();
+    script.observe();
+    let b = case.with_clients(
+        snapshot::sync_snapshot(rows.iter().rev().cloned().collect(), None),
+        script,
+        |input| reviewed::preview_at(&input, time() + TimeDelta::days(1)).unwrap(),
+    );
+    assert_eq!(a.hash, b.hash);
+    assert_eq!(a.phase, PreviewPhase::NewChanges);
+    assert_eq!(a.plan.counts.update, 1);
+    assert_eq!(a.plan.counts.create, 1);
+    assert_eq!(std::fs::read(&database).unwrap(), before);
+    assert_eq!(
+        case.read().binding(PAGE_A).unwrap().unwrap().managed.labels,
+        Some(BTreeSet::from(["外れたラベル".into()]))
+    );
+    assert!(case.remote.lock().unwrap().commands.is_empty());
+
+    case.limits.update += 1;
+    let mut script = case.script();
+    script.observe();
+    let changed = case.with_clients(snapshot::sync_snapshot(rows, None), script, |input| {
+        reviewed::preview_at(&input, time()).unwrap()
+    });
+    assert_ne!(changed.hash, a.hash);
+}
+
+#[test]
+fn reviewed_hash_mismatch_precedes_readback_and_any_local_ownership_changes() {
+    let case = Scenario::new();
+    case.seed_binding("既存課題", Some("旧"), None);
+    case.remote.lock().unwrap().tasks.get_mut(TASK).unwrap()["labels"] = json!([]);
+    let uuid = "00000000-0000-4000-8000-000000000051";
+    let temp = "00000000-0000-4000-8000-000000000052";
+    let writer = case.writer();
+    writer
+        .prepare(
+            MANUAL,
+            uuid,
+            IntentOperation::Create {
+                temp_id: temp.into(),
+                fields: fields(MANUAL, "手動課題"),
+            },
+            time(),
+        )
+        .unwrap();
+    writer.mark_possible_send(uuid, time()).unwrap();
+    writer
+        .record_remote_success(
+            &CommandResult {
+                uuid: uuid.into(),
+                outcome: CommandOutcome::Created {
+                    task_id: "TaskB".into(),
+                },
+            },
+            time(),
+        )
+        .unwrap();
+    drop(writer);
+    let database = case
+        .directory
+        .path()
+        .join(crate::todoist_sync::state::DATABASE_NAME);
+    let before = std::fs::read(&database).unwrap();
+    let notion = || {
+        snapshot::sync_snapshot(
+            vec![
+                snapshot::sync_assignment(PAGE_A, "既存課題", false, None),
+                snapshot::sync_assignment(MANUAL, "手動課題", false, None),
+            ],
+            None,
+        )
+    };
+    let mut script = case.script();
+    script.observe();
+    let preview = case.with_clients(notion(), script, |input| {
+        reviewed::preview_at(&input, time()).unwrap()
+    });
+    assert_eq!(preview.phase, PreviewPhase::Recovery);
+    assert_eq!(preview.recovery[0].decision, RecoveryDecision::Readback);
+    assert_eq!(std::fs::read(&database).unwrap(), before);
+    let wrong = PlanHash::parse(&format!("todoist-v1:{}", "00".repeat(32))).unwrap();
+    let mut script = case.script();
+    script.observe();
+    let report = case.with_clients(notion(), script, |input| {
+        reviewed::apply_reviewed_at(
+            input,
+            &wrong,
+            |_, _| panic!("hash gate must run first"),
+            &|| time(),
+        )
+    });
+    assert_eq!(report.block, Some(RunBlock::PlanHashMismatch));
+    assert_eq!(report.counts().sent, 0);
+    assert_eq!(std::fs::read(&database).unwrap(), before);
+    assert_eq!(
+        case.read().intent(uuid).unwrap().state(),
+        IntentState::RemoteSucceeded
+    );
+    assert!(
+        case.read()
+            .binding(MANUAL)
+            .unwrap()
+            .unwrap()
+            .managed
+            .content
+            .is_none()
+    );
+    assert!(case.remote.lock().unwrap().requests.is_empty());
+}
+
+#[test]
+fn reviewed_recovery_needs_approval_and_cannot_apply_the_background_plan() {
+    let mut case = Scenario::new();
+    let writer = case.writer();
+    writer
+        .prepare(
+            PAGE_A,
+            UUID,
+            IntentOperation::Create {
+                temp_id: TEMP.into(),
+                fields: fields(PAGE_A, "課題"),
+            },
+            time(),
+        )
+        .unwrap();
+    writer.mark_possible_send(UUID, time()).unwrap();
+    writer.mark_unknown(UUID).unwrap();
+    drop(writer);
+    let notion = || {
+        snapshot::sync_snapshot(
+            vec![
+                snapshot::sync_assignment(PAGE_A, "課題", false, None),
+                snapshot::sync_assignment(MANUAL, "手動課題", false, None),
+            ],
+            None,
+        )
+    };
+    let mut script = case.script();
+    script.observe();
+    let plan = case.with_clients(notion(), script, |input| {
+        reviewed::preview_at(&input, time()).unwrap()
+    });
+    assert_eq!(plan.phase, PreviewPhase::Recovery);
+    assert_eq!(
+        plan.recovery[0].decision,
+        RecoveryDecision::Send(ChangeKind::Create)
+    );
+    let mut script = case.script();
+    script.observe();
+    let denied = case.with_clients(notion(), script, |input| {
+        reviewed::apply_reviewed_at(
+            input,
+            &plan.hash,
+            |_, proposal| {
+                assert!(matches!(proposal, ApplyProposal::Recovery { .. }));
+                false
+            },
+            &|| time(),
+        )
+    });
+    assert_eq!(denied.block, Some(RunBlock::ApprovalDenied));
+    assert_eq!(denied.counts().sent, 0);
+    assert_eq!(
+        case.read().intent(UUID).unwrap().state(),
+        IntentState::Unknown
+    );
+
+    case.limits.create = 0;
+    let mut script = case.script();
+    script.observe();
+    let blocked = case.with_clients(notion(), script, |input| {
+        reviewed::preview_at(&input, time()).unwrap()
+    });
+    assert!(matches!(
+        blocked.exceeded_limits.as_slice(),
+        [ExceededLimit::Create {
+            planned: 1,
+            limit: 0
+        }]
+    ));
+    let mut script = case.script();
+    script.observe();
+    let report = case.with_clients(notion(), script, |input| {
+        reviewed::apply_reviewed_at(input, &blocked.hash, |_, _| panic!("over limit"), &|| {
+            time()
+        })
+    });
+    assert_eq!(report.counts().sent, 0);
+    assert_ne!(plan.hash, blocked.hash);
+
+    case.limits.create = 5;
+    let mut script = case.script();
+    script
+        .observe()
+        .observe()
+        .send(Effect::Success)
+        .readback(TASK_PATH);
+    let mut requests = notion();
+    requests.extend(notion());
+    let report = case.with_clients(requests, script, |input| reviewed::apply_reviewed_at(
+        input, &plan.hash, |_, proposal| {
+            assert!(matches!(proposal, ApplyProposal::Recovery { sends, .. } if sends[0].intent.uuid() == UUID));
+            true
+        }, &|| time(),
+    ));
+    assert_eq!(report.counts().recovered, 1);
+    assert_eq!(report.counts().sent, 1);
+    assert!(report.repreview_required);
+    assert_eq!(case.remote.lock().unwrap().commands[0]["temp_id"], TEMP);
+    assert!(case.read().binding(MANUAL).unwrap().is_none());
+    let mut script = case.script();
+    script.observe();
+    let fresh = case.with_clients(notion(), script, |input| {
+        reviewed::preview_at(&input, time()).unwrap()
+    });
+    assert_eq!(fresh.phase, PreviewPhase::NewChanges);
+    assert_ne!(fresh.hash, plan.hash);
+}
+
+#[test]
+fn reviewed_matching_hash_applies_and_mismatched_source_sends_nothing() {
+    let case = Scenario::new();
+    let mut script = case.script();
+    script.observe();
+    let preview = case.with_clients(source("課題"), script, |input| {
+        reviewed::preview_at(&input, time()).unwrap()
+    });
+    let mut script = case.script();
+    script.observe();
+    let report = case.with_clients(source("別の課題"), script, |input| {
+        reviewed::apply_reviewed_at(
+            input,
+            &preview.hash,
+            |_, _| panic!("changed title"),
+            &|| time(),
+        )
+    });
+    assert_eq!(report.block, Some(RunBlock::PlanHashMismatch));
+    assert!(case.read().pending_intents().unwrap().is_empty());
+
+    let mut script = case.script();
+    script
+        .observe()
+        .observe()
+        .send(Effect::Success)
+        .readback(TASK_PATH);
+    let report = case.with_clients(sources(2, "課題"), script, |input| {
+        reviewed::apply_reviewed_at(
+            input,
+            &preview.hash,
+            |_, proposal| matches!(proposal, ApplyProposal::NewChanges(_)),
+            &|| time(),
+        )
+    });
+    assert_eq!(report.counts().confirmed, 1);
+    let mut script = case.script();
+    script.observe();
+    let fresh = case.with_clients(source("課題"), script, |input| {
+        reviewed::preview_at(&input, time()).unwrap()
+    });
+    assert_eq!(fresh.plan.counts.create, 0);
+    assert_eq!(fresh.plan.counts.update, 0);
+    assert_ne!(fresh.hash, preview.hash);
+}
+
+#[test]
+fn reviewed_preview_does_not_return_a_hash_on_incomplete_acquisition_and_detects_writer_contention()
+{
+    let case = Scenario::new();
+    let mut script = case.script();
+    script.account(ACCOUNT);
+    script.exchanges.push(todoist_mock::reply(
+        "GET",
+        PROJECT_PATH,
+        todoist_mock::project(),
+    ));
+    script
+        .exchanges
+        .push(todoist_mock::reply("GET", TASKS, json!({"results":[]})));
+    let result = case.with_clients(source("課題"), script, |input| {
+        reviewed::preview_at(&input, time())
+    });
+    assert!(matches!(
+        result,
+        Err(RunBlock::Todoist(TodoistError::InvalidResponse))
+    ));
+    let _writer = case.writer();
+    let hash = PlanHash::parse(&format!("todoist-v1:{}", "00".repeat(32))).unwrap();
+    let report = case.with_clients(vec![], case.script(), |input| {
+        reviewed::apply_reviewed_at(input, &hash, |_, _| panic!("writer unavailable"), &|| {
+            time()
+        })
+    });
+    assert_eq!(report.status(), RunStatus::Busy);
+    // Preview remains available during the same writer's lifetime.
+    let mut script = case.script();
+    script.observe();
+    assert!(
+        case.with_clients(source("課題"), script, |input| reviewed::preview_at(
+            &input,
+            time()
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn reviewed_pending_state_and_replay_expiration_change_the_hash_without_mutation() {
+    let case = Scenario::new();
+    let writer = case.writer();
+    writer
+        .prepare(
+            PAGE_A,
+            UUID,
+            IntentOperation::Create {
+                temp_id: TEMP.into(),
+                fields: fields(PAGE_A, "課題"),
+            },
+            time(),
+        )
+        .unwrap();
+    drop(writer);
+    let mut script = case.script();
+    script.observe();
+    let prepared = case.with_clients(source("課題"), script, |input| {
+        reviewed::preview_at(&input, time()).unwrap()
+    });
+    let writer = case.writer();
+    writer.mark_possible_send(UUID, time()).unwrap();
+    drop(writer);
+    let mut script = case.script();
+    script.observe();
+    let now = case.with_clients(source("課題"), script, |input| {
+        reviewed::preview_at(&input, time()).unwrap()
+    });
+    assert_ne!(prepared.hash, now.hash);
+    let mut script = case.script();
+    script.observe();
+    let later = case.with_clients(source("課題"), script, |input| {
+        reviewed::preview_at(&input, time() + TimeDelta::days(13)).unwrap()
+    });
+    assert_ne!(now.hash, later.hash);
+    assert_eq!(
+        later.recovery[0].decision,
+        RecoveryDecision::Hold(RecoveryHold::ReplayExpired)
+    );
+    assert_eq!(
+        case.read().intent(UUID).unwrap().state(),
+        IntentState::MayHaveSent
     );
 }

@@ -12,7 +12,7 @@ use super::{
     PlanInput, SkipReason, SyncPlan, UpdateFields, mapping,
 };
 
-const PROJECT_CAPACITY: usize = 300;
+pub(super) const PROJECT_CAPACITY: usize = 300;
 
 /// Compute a deterministic preview from complete observations and explicit bindings.
 pub fn plan_sync(input: PlanInput<'_>) -> Result<SyncPlan, PlanError> {

@@ -8,7 +8,7 @@ mod intent;
 mod tests;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
     fs::{self, File, OpenOptions, TryLockError},
@@ -31,7 +31,7 @@ pub use intent::{
 
 const APPLICATION_ID: i32 = 0x414d5453; // AMTS
 const SCHEMA_VERSION: i32 = 1;
-const DATABASE_NAME: &str = "todoist-state.sqlite3";
+pub const DATABASE_NAME: &str = "todoist-state.sqlite3";
 const LOCK_NAME: &str = "todoist-state.lock";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +94,22 @@ pub struct BindingRecord {
     pub managed: ConfirmedFields,
 }
 
+#[derive(Serialize)]
+pub struct StoreSummary {
+    pub bindings: usize,
+    pub intents: BTreeMap<IntentState, usize>,
+}
+
+impl StoreSummary {
+    pub fn pending(&self) -> usize {
+        self.intents
+            .iter()
+            .filter(|(state, _)| !matches!(state, IntentState::Failed | IntentState::Confirmed))
+            .map(|(_, count)| count)
+            .sum()
+    }
+}
+
 impl StateStore {
     /// Explicitly publish a new database. An existing file is always refused.
     pub fn initialize(directory: &Path, target: &SyncTarget) -> Result<(), StateError> {
@@ -136,6 +152,48 @@ impl StateStore {
     /// A consistent view of the bindings and pages blocked by unfinished intents.
     pub fn plan_state(&self) -> Result<SyncState, StateError> {
         let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
+        let state = self.plan_state_on(&tx)?;
+        tx.commit().map_err(sql_error)?;
+        Ok(state)
+    }
+
+    pub(super) fn preview_state(&self) -> Result<(SyncState, Vec<IntentRecord>), StateError> {
+        let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
+        let state = self.plan_state_on(&tx)?;
+        let intents = self.pending_intents_on(&tx)?;
+        tx.commit().map_err(sql_error)?;
+        Ok((state, intents))
+    }
+
+    /// Read local counters without modifying the database or claiming the writer.
+    pub fn summary(&self) -> Result<StoreSummary, StateError> {
+        let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
+        let bindings: i64 = tx
+            .query_row("SELECT count(*) FROM bindings", [], |row| row.get(0))
+            .map_err(sql_error)?;
+        let intents = {
+            let mut stmt = tx
+                .prepare("SELECT state, count(*) FROM intents GROUP BY state")
+                .map_err(sql_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(sql_error)?;
+            rows.map(|row| {
+                let (state, count) = row.map_err(sql_error)?;
+                Ok((IntentState::parse(&state)?, count as usize))
+            })
+            .collect::<Result<_, StateError>>()?
+        };
+        tx.commit().map_err(sql_error)?;
+        Ok(StoreSummary {
+            bindings: bindings as usize,
+            intents,
+        })
+    }
+
+    fn plan_state_on(&self, tx: &Connection) -> Result<SyncState, StateError> {
         let bindings = {
             let mut stmt = tx
                 .prepare(&format!("{BINDING_SELECT} ORDER BY page_id"))
@@ -172,7 +230,6 @@ impl StateStore {
             rows.collect::<rusqlite::Result<BTreeSet<_>>>()
                 .map_err(sql_error)?
         };
-        tx.commit().map_err(sql_error)?;
         Ok(SyncState {
             target: self.target.clone(),
             bindings,

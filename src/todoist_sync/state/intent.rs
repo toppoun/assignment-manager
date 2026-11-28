@@ -34,7 +34,8 @@ pub enum IntentOperation {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IntentState {
     Prepared,
     MayHaveSent,
@@ -46,7 +47,7 @@ pub enum IntentState {
 }
 
 impl IntentState {
-    fn parse(value: &str) -> Result<Self, StateError> {
+    pub(super) fn parse(value: &str) -> Result<Self, StateError> {
         Ok(match value {
             "prepared" => Self::Prepared,
             "may_have_sent" => Self::MayHaveSent,
@@ -220,8 +221,14 @@ impl StateStore {
     }
 
     pub fn pending_intents(&self) -> Result<Vec<IntentRecord>, StateError> {
-        let mut stmt = self
-            .conn
+        self.pending_intents_on(&self.conn)
+    }
+
+    pub(super) fn pending_intents_on(
+        &self,
+        conn: &Connection,
+    ) -> Result<Vec<IntentRecord>, StateError> {
+        let mut stmt = conn
             .prepare(&format!(
                 "{INTENT_SELECT} WHERE state NOT IN ('confirmed', 'failed') ORDER BY page_id, uuid"
             ))

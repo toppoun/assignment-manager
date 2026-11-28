@@ -19,7 +19,7 @@ use crate::{
 
 pub use plan::plan_sync;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SyncTarget {
     pub notion_data_source_id: String,
     pub todoist_account_id: String,
@@ -74,22 +74,26 @@ pub struct ManagedFields {
     pub labels: BTreeSet<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MappingSettings {
+    #[serde(default)]
     pub priority_by_option_id: BTreeMap<String, u8>,
     /// None leaves priority unmanaged when the Notion property is empty.
     pub empty_priority: Option<u8>,
     /// Keep disabled until clearing a due date has been verified against Todoist.
+    #[serde(default)]
     pub allow_due_clear: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChangeLimits {
     pub create: usize,
     pub update: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct SyncPlan {
     pub target: SyncTarget,
     pub entries: Vec<PlanEntry>,
@@ -104,7 +108,7 @@ impl SyncPlan {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct PlanCounts {
     pub create: usize,
     pub update: usize,
@@ -114,7 +118,8 @@ pub struct PlanCounts {
     pub held_fields: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ExceededLimit {
     Create {
         planned: usize,
@@ -131,7 +136,7 @@ pub enum ExceededLimit {
     },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct PlanEntry {
     pub page_id: String,
     pub task_id: Option<String>,
@@ -142,7 +147,8 @@ pub struct PlanEntry {
     pub observed_managed_labels: Option<BTreeSet<String>>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PlanAction {
     Create(CreateFields),
     Update(Box<UpdateFields>),
@@ -187,12 +193,14 @@ pub struct LabelChange {
     pub managed_after_confirmation: BTreeSet<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SkipReason {
     CompletedUnlinked,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HoldReason {
     NotionPageNotObserved,
     PendingOperation,
@@ -209,7 +217,8 @@ pub enum HoldReason {
     InvalidPageUrl,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Field {
     Content,
     Due,
@@ -218,13 +227,14 @@ pub enum Field {
     Description,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct HeldField {
     pub field: Field,
     pub reason: FieldHoldReason,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FieldHoldReason {
     MissingBaseline,
     TodoistEdited,
