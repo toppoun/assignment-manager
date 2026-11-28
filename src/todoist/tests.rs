@@ -13,16 +13,16 @@ use serde_json::{Value, json};
 use super::*;
 
 const TOKEN: &str = "synthetic-todoist-credential";
-const PROJECT: &str = "ProjectABC";
+pub(crate) const PROJECT: &str = "ProjectABC";
 const UUID_A: &str = "00000000-0000-4000-8000-000000000001";
 const UUID_B: &str = "00000000-0000-4000-8000-000000000002";
 const UUID_C: &str = "00000000-0000-4000-8000-000000000003";
 const TEMP_A: &str = "00000000-0000-4000-8000-000000000011";
 const TEMP_B: &str = "00000000-0000-4000-8000-000000000012";
 
-struct Request {
-    method: String,
-    url: Url,
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) url: Url,
     headers: HashMap<String, String>,
     body: String,
 }
@@ -62,11 +62,11 @@ impl Request {
         }
     }
 
-    fn query(&self) -> HashMap<String, String> {
+    pub(crate) fn query(&self) -> HashMap<String, String> {
         self.url.query_pairs().into_owned().collect()
     }
 
-    fn form(&self) -> HashMap<String, String> {
+    pub(crate) fn form(&self) -> HashMap<String, String> {
         assert_eq!(
             self.headers["content-type"],
             "application/x-www-form-urlencoded"
@@ -79,13 +79,13 @@ impl Request {
     }
 }
 
-type Exchange = Box<dyn FnOnce(Request, TcpStream) + Send>;
+pub(crate) type Exchange = Box<dyn FnOnce(Request, TcpStream) + Send>;
 
-fn reply(method: &'static str, path: &'static str, data: Value) -> Exchange {
+pub(crate) fn reply(method: &'static str, path: &'static str, data: Value) -> Exchange {
     respond(method, path, 200, "", data.to_string(), |_| {})
 }
 
-fn respond(
+pub(crate) fn respond(
     method: &'static str,
     path: &'static str,
     status: u16,
@@ -105,19 +105,19 @@ fn respond(
     })
 }
 
-struct Mock {
+pub(crate) struct Mock {
     done: mpsc::Sender<()>,
     worker: thread::JoinHandle<()>,
 }
 
 impl Mock {
-    fn finish(self) {
+    pub(crate) fn finish(self) {
         let _ = self.done.send(());
         self.worker.join().unwrap();
     }
 }
 
-fn mock(script: Vec<Exchange>) -> (TodoistClient, Mock) {
+pub(crate) fn mock(script: Vec<Exchange>) -> (TodoistClient, Mock) {
     mock_with_timeout(script, Duration::from_secs(2))
 }
 
@@ -154,7 +154,7 @@ fn mock_with_timeout(script: Vec<Exchange>, timeout: Duration) -> (TodoistClient
     (client, Mock { done, worker })
 }
 
-fn task(id: &str, due: Value) -> Value {
+pub(crate) fn task(id: &str, due: Value) -> Value {
     json!({
         "id": id, "user_id": "12345", "project_id": PROJECT,
         "content": "課題", "description": "手順", "labels": ["大学"], "priority": 3,
@@ -163,11 +163,11 @@ fn task(id: &str, due: Value) -> Value {
     })
 }
 
-fn page(results: Vec<Value>, next_cursor: Option<&str>) -> Value {
+pub(crate) fn page(results: Vec<Value>, next_cursor: Option<&str>) -> Value {
     json!({"results": results, "next_cursor": next_cursor})
 }
 
-fn project() -> Value {
+pub(crate) fn project() -> Value {
     json!({
         "id": PROJECT, "is_archived": false, "is_deleted": false, "is_frozen": false,
         "is_shared": false, "inbox_project": false, "public_key": ""

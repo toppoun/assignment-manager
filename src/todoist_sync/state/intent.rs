@@ -149,12 +149,20 @@ impl IntentRecord {
     /// Positive evidence that the task still has all the expected pre-update values.
     /// The caller also checks the current Notion page and any children or outside edits.
     pub fn matches_update_before(&self, task: &Task) -> bool {
+        self.matches_update(task, Expectation::Before)
+    }
+
+    pub(in crate::todoist_sync) fn matches_update_after(&self, task: &Task) -> bool {
+        self.matches_update(task, Expectation::After)
+    }
+
+    fn matches_update(&self, task: &Task, expectation: Expectation) -> bool {
         let IntentOperation::Update { task_id, changes } = &self.operation else {
             return false;
         };
         task.id == *task_id
             && check_active_task(&self.target, task).is_ok()
-            && matches_update_fields(changes, task, Expectation::Before)
+            && matches_update_fields(changes, task, expectation)
     }
 }
 
@@ -226,6 +234,20 @@ impl StateStore {
 }
 
 impl StateWriter {
+    /// The apply layer has to recheck remote state and approval before calling this.
+    /// Reload the immutable command and check the time bound at the send boundary.
+    pub(in crate::todoist_sync) fn command_for_replay(
+        &self,
+        uuid: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<SyncCommand>, StateError> {
+        let intent = self.read().intent(uuid)?;
+        Ok(
+            (intent.replay_eligibility(now)? == ReplayEligibility::RecheckRequired)
+                .then_some(intent.command),
+        )
+    }
+
     /// Save the exact command payload and expectations before it can be sent.
     pub fn prepare(
         &self,

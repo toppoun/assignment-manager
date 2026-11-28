@@ -7,9 +7,9 @@ use crate::{
 };
 
 use super::{
-    Change, CreateFields, ExceededLimit, Field, FieldHoldReason, HeldField, HoldReason,
-    ManagedFields, MappingSettings, PlanAction, PlanCounts, PlanEntry, PlanError, PlanInput,
-    SkipReason, SyncPlan, UpdateFields, mapping,
+    Binding, Change, ChangeLimits, CreateFields, ExceededLimit, Field, FieldHoldReason, HeldField,
+    HoldReason, ManagedFields, MappingSettings, PlanAction, PlanCounts, PlanEntry, PlanError,
+    PlanInput, SkipReason, SyncPlan, UpdateFields, mapping,
 };
 
 const PROJECT_CAPACITY: usize = 300;
@@ -157,27 +157,12 @@ pub fn plan_sync(input: PlanInput<'_>) -> Result<SyncPlan, PlanError> {
         })
         .collect();
 
-    let mut exceeded_limits = Vec::new();
-    if counts.create > input.limits.create {
-        exceeded_limits.push(ExceededLimit::Create {
-            planned: counts.create,
-            limit: input.limits.create,
-        });
-    }
-    if counts.update > input.limits.update {
-        exceeded_limits.push(ExceededLimit::Update {
-            planned: counts.update,
-            limit: input.limits.update,
-        });
-    }
-    let active = todoist.active_tasks.len();
-    if counts.create > PROJECT_CAPACITY.saturating_sub(active) {
-        exceeded_limits.push(ExceededLimit::ProjectCapacity {
-            active,
-            planned_creates: counts.create,
-            limit: PROJECT_CAPACITY,
-        });
-    }
+    let exceeded_limits = exceeded_limits(
+        counts.create,
+        counts.update,
+        todoist.active_tasks.len(),
+        input.limits,
+    );
     Ok(SyncPlan {
         target: target.clone(),
         entries,
@@ -186,11 +171,59 @@ pub fn plan_sync(input: PlanInput<'_>) -> Result<SyncPlan, PlanError> {
     })
 }
 
+pub(super) fn exceeded_limits(
+    create: usize,
+    update: usize,
+    active: usize,
+    limits: ChangeLimits,
+) -> Vec<ExceededLimit> {
+    let mut exceeded_limits = Vec::new();
+    if create > limits.create {
+        exceeded_limits.push(ExceededLimit::Create {
+            planned: create,
+            limit: limits.create,
+        });
+    }
+    if update > limits.update {
+        exceeded_limits.push(ExceededLimit::Update {
+            planned: update,
+            limit: limits.update,
+        });
+    }
+    if create > PROJECT_CAPACITY.saturating_sub(active) {
+        exceeded_limits.push(ExceededLimit::ProjectCapacity {
+            active,
+            planned_creates: create,
+            limit: PROJECT_CAPACITY,
+        });
+    }
+    exceeded_limits
+}
+
 enum Existing<'a> {
     Unlinked,
     Missing,
     Moved,
     Observed(&'a Task, &'a ManagedFields, bool),
+}
+
+/// Re-evaluate a pending intent against an already validated full observation.
+pub(super) fn recovery_action(
+    page: &NotionAssignmentPage,
+    existing: Option<(&Binding, &Task, bool)>,
+    settings: &MappingSettings,
+) -> PlanAction {
+    let mut entry = PlanEntry {
+        page_id: page.page_id.clone(),
+        task_id: existing.map(|(binding, _, _)| binding.task_id.clone()),
+        action: PlanAction::Unchanged,
+        held_fields: Vec::new(),
+        observed_managed_labels: None,
+    };
+    let existing = existing.map_or(Existing::Unlinked, |(binding, task, has_subtasks)| {
+        Existing::Observed(task, &binding.managed, has_subtasks)
+    });
+    plan_page(page, existing, settings, &mut entry)
 }
 
 fn plan_page(

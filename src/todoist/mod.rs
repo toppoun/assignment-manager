@@ -5,7 +5,7 @@ mod model;
 mod sync;
 pub(crate) use sync::encode_batch;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use client::{TodoistClient, TodoistError};
 pub use model::{Account, DueDate, Project, Task, TaskDue};

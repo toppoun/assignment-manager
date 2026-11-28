@@ -5,7 +5,7 @@ mod course_trial;
 #[cfg(feature = "synthetic-https-fixture")]
 mod moodle_integration;
 mod moodle_live_create;
-mod snapshot;
+pub(crate) mod snapshot;
 pub(super) mod trial_tests;
 #[cfg(target_os = "macos")]
 mod verification_live;
@@ -32,16 +32,16 @@ const A: &str = "00000000-0000-4000-8000-000000000001";
 const A_DB: &str = "00000000-0000-4000-8000-000000000002";
 const C: &str = "00000000-0000-4000-8000-000000000003";
 const C_DB: &str = "00000000-0000-4000-8000-000000000004";
-const PAGE_A: &str = "00000000-0000-4000-8000-000000000005";
+pub(crate) const PAGE_A: &str = "00000000-0000-4000-8000-000000000005";
 const PAGE_B: &str = "00000000-0000-4000-8000-000000000006";
-const MANUAL: &str = "00000000-0000-4000-8000-000000000007";
+pub(crate) const MANUAL: &str = "00000000-0000-4000-8000-000000000007";
 const COURSE: &str = "00000000-0000-4000-8000-000000000008";
 const OLD_COURSE: &str = "00000000-0000-4000-8000-000000000009";
 const PAGE_C: &str = "00000000-0000-4000-8000-00000000000a";
 const PAGE_D: &str = "00000000-0000-4000-8000-00000000000b";
 
 type Inspect = Box<dyn FnOnce(&str, &Value) + Send>;
-struct Exchange {
+pub(crate) struct Exchange {
     method: &'static str,
     path: String,
     status: Option<u16>,
@@ -67,7 +67,7 @@ impl Exchange {
         self
     }
 
-    fn error(
+    pub(crate) fn error(
         method: &'static str,
         path: impl Into<String>,
         status: u16,
@@ -141,19 +141,19 @@ impl Exchange {
     }
 }
 
-struct MockServer {
+pub(crate) struct MockServer {
     finished: mpsc::Sender<()>,
     thread: JoinHandle<()>,
 }
 
 impl MockServer {
-    fn join(self) -> thread::Result<()> {
+    pub(crate) fn join(self) -> thread::Result<()> {
         let _ = self.finished.send(());
         self.thread.join()
     }
 }
 
-fn mock(script: Vec<Exchange>) -> (NotionClient, MockServer) {
+pub(crate) fn mock(script: Vec<Exchange>) -> (NotionClient, MockServer) {
     mock_with_timeout(script, Duration::from_secs(2))
 }
 
@@ -210,7 +210,7 @@ fn serve(
     )
 }
 
-fn target() -> NotionTarget {
+pub(crate) fn target() -> NotionTarget {
     NotionTarget {
         assignments_data_source_id: A.into(),
         courses_data_source_id: C.into(),

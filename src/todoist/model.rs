@@ -36,7 +36,7 @@ fn has_public_link<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D
     String::deserialize(deserializer).map(|key| !key.is_empty())
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Task {
     pub id: String,
     pub user_id: String,

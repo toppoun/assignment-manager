@@ -2,7 +2,7 @@ use super::*;
 
 const ASSIGNMENTS_QUERY: &str = "/v1/data_sources/00000000-0000-4000-8000-000000000001/query";
 
-fn read_properties() -> AssignmentReadProperties {
+pub(crate) fn read_properties() -> AssignmentReadProperties {
     AssignmentReadProperties {
         status: "private".into(),
         priority: "urgency".into(),
@@ -83,6 +83,35 @@ fn course(id: &str, title: &str) -> Value {
         C_DB,
         json!({"正式名":{"id":"title","type":"title","title":[text(title)]}}),
     )
+}
+
+pub(crate) fn sync_assignment(id: &str, title: &str, completed: bool, due: Option<&str>) -> Value {
+    let source_key = key("todoist-sync-synthetic");
+    let mut row = assignment(id, (id != MANUAL).then_some(&source_key), title);
+    row["url"] = json!(format!("https://www.notion.so/{id}"));
+    if id == MANUAL {
+        row["properties"]["取得元"]["select"] = Value::Null;
+    }
+    if !completed {
+        row["properties"]["状態"]["status"] = json!({"id":"todo","name":"進行中"});
+    }
+    row["properties"]["優先度"]["select"] = Value::Null;
+    row["properties"]["期限"]["date"] = due.map_or(Value::Null, |start| json!({"start":start}));
+    row
+}
+
+pub(crate) fn sync_snapshot(mut rows: Vec<Value>, course_title: Option<&str>) -> Vec<Exchange> {
+    let mut script = full_schema();
+    if course_title.is_some() {
+        for row in &mut rows {
+            links(row, &[COURSE], false);
+        }
+    }
+    script.push(query(rows, None));
+    if let Some(title) = course_title {
+        script.push(courses(vec![course(COURSE, title)], None, None));
+    }
+    script
 }
 
 #[test]

@@ -9,7 +9,7 @@ mod course_trial;
 #[cfg(feature = "synthetic-https-fixture")]
 pub mod fixture;
 #[cfg(test)]
-mod http_tests;
+pub(crate) mod http_tests;
 mod inspection;
 mod plan;
 mod reader;

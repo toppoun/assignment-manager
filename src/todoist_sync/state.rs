@@ -186,6 +186,36 @@ impl StateWriter {
         &self.store
     }
 
+    /// Forget claims on labels observed missing, without acquiring claims on current labels.
+    pub(super) fn revoke_missing_labels(
+        &self,
+        page_id: &str,
+        task_id: &str,
+        observed: &BTreeSet<String>,
+    ) -> Result<bool, StateError> {
+        let tx = self.store.conn.unchecked_transaction().map_err(sql_error)?;
+        let binding = find_binding(&tx, page_id)?
+            .filter(|binding| binding.task_id == task_id)
+            .ok_or(StateError::OwnershipConflict)?;
+        let Some(previous) = binding.managed.labels else {
+            return Ok(false);
+        };
+        let retained: BTreeSet<_> = observed.intersection(&previous).cloned().collect();
+        if retained == previous {
+            return Ok(false);
+        }
+        if page_pending(&tx, page_id)? {
+            return Err(StateError::PendingOperation);
+        }
+        tx.execute(
+            "UPDATE bindings SET managed_labels = ?2 WHERE page_id = ?1",
+            params![page_id, encode(&retained)?],
+        )
+        .map_err(sql_error)?;
+        tx.commit().map_err(sql_error)?;
+        Ok(true)
+    }
+
     /// Record an existing correspondence explicitly verified by the caller.
     /// The caller supplies proof of ownership independent of content or links.
     /// A new binding starts with every managed field unconfirmed.
