@@ -9,6 +9,7 @@ pub mod persistence;
 pub mod query;
 pub mod sync;
 pub mod todoist;
+pub mod todoist_sync;
 pub mod university_network;
 pub mod webclass;
 pub mod webclass_auth;
