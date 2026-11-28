@@ -1,0 +1,13 @@
+//! Todoist API v1 transport and models.
+
+mod client;
+mod model;
+mod sync;
+#[cfg(test)]
+mod tests;
+
+pub use client::{TodoistClient, TodoistError};
+pub use model::{Account, DueDate, Project, Task, TaskDue};
+pub use sync::{
+    CommandOutcome, CommandResult, DueChange, FixedDue, SyncCommand, SyncError, TaskDetails,
+};
