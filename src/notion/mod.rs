@@ -13,6 +13,7 @@ mod http_tests;
 mod inspection;
 mod plan;
 mod reader;
+mod snapshot;
 pub mod state;
 #[cfg(test)]
 mod tests;
@@ -46,6 +47,10 @@ pub use plan::{
     NotionSnapshot, PlanAction, PlannedAssignment, plan_sync,
 };
 pub use reader::{CoursePlanCounts, DryRunCounts, DryRunReport};
+pub use snapshot::{
+    AssignmentReadProperties, NotionAssignmentDiagnostic, NotionAssignmentPage,
+    NotionAssignmentSnapshot, NotionCourseReference, NotionReadOption,
+};
 #[cfg(feature = "synthetic-https-fixture")]
 pub use trial::MoodleCreateTarget;
 pub use trial::{TrialAssignment, TrialRole, TrialTarget, VerificationTarget};

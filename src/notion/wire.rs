@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use chrono::{DateTime, NaiveDate, SecondsFormat};
+use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -186,7 +186,7 @@ impl NotionTarget {
         self.ids().map(|(assignments, _)| assignments)
     }
 
-    pub(super) fn ids(&self) -> Result<(String, String), NotionError> {
+    pub(super) fn assignment_and_course_ids(&self) -> Result<(String, String), NotionError> {
         let mut seen = HashSet::new();
         if self.properties.title != "title"
             || self
@@ -206,6 +206,11 @@ impl NotionTarget {
         if assignments == courses {
             return Err(NotionError::Configuration);
         }
+        Ok((assignments, courses))
+    }
+
+    pub(super) fn ids(&self) -> Result<(String, String), NotionError> {
+        let (assignments, courses) = self.assignment_and_course_ids()?;
         if let Some(rules) = &self.course_rules {
             let id = uuid(&rules.data_source_id).ok_or(NotionError::Configuration)?;
             let mut seen = HashSet::new();
@@ -259,6 +264,17 @@ pub(super) fn property<'a>(
         .filter(|prop| prop["id"].as_str() == Some(id));
     let prop = matches.next()?;
     (matches.next().is_none() && prop["type"].as_str() == Some(kind)).then_some(prop)
+}
+
+pub(super) fn schema_property<'a>(
+    properties: &'a Map<String, Value>,
+    id: &str,
+    kind: &str,
+) -> Result<&'a Value, NotionError> {
+    property(properties, id, kind)
+        .map(|prop| &prop[kind])
+        .filter(|value| value.is_object())
+        .ok_or(NotionError::SchemaMismatch)
 }
 
 pub(super) fn relation_targets(relation: &Value, courses: &str, database: &str) -> bool {
@@ -358,10 +374,7 @@ impl Schema {
             if id.is_empty() {
                 return Err(NotionError::SchemaMismatch);
             }
-            let prop = property(properties, id, kind).ok_or(NotionError::SchemaMismatch)?;
-            if !prop[kind].is_object() {
-                return Err(NotionError::SchemaMismatch);
-            }
+            schema_property(properties, id, kind)?;
         }
         let relation = &property(properties, &target.properties.course, "relation")
             .ok_or(NotionError::SchemaMismatch)?["relation"];
@@ -391,15 +404,7 @@ impl Schema {
     }
 
     pub(super) fn page_key(&self, page: &Value) -> Result<Option<SyncKey>, NotionError> {
-        let prop = page_property(page, &self.properties.sync_key, "rich_text")?;
-        let key = text(prop)?;
-        if key.is_empty() {
-            Ok(None)
-        } else {
-            key.parse()
-                .map(Some)
-                .map_err(|_| NotionError::UnsupportedProperty)
-        }
+        page_sync_key(page, &self.properties.sync_key)
     }
 
     /// Return a projection and whether Relation must be retrieved separately.
@@ -559,24 +564,60 @@ pub(super) fn page_property<'a>(
         .ok_or(NotionError::InvalidResponse)
 }
 
+pub(super) fn page_sync_key(page: &Value, id: &str) -> Result<Option<SyncKey>, NotionError> {
+    let key = text(page_property(page, id, "rich_text")?)?;
+    if key.is_empty() {
+        Ok(None)
+    } else {
+        key.parse()
+            .map(Some)
+            .map_err(|_| NotionError::UnsupportedProperty)
+    }
+}
+
 pub(super) fn text(value: &Value) -> Result<String, NotionError> {
     let mut result = String::new();
     for part in value.as_array().ok_or(NotionError::InvalidResponse)? {
         if part["type"] != "text" {
             return Err(NotionError::UnsupportedProperty);
         }
-        result.push_str(
-            part["text"]["content"]
-                .as_str()
-                .ok_or(NotionError::InvalidResponse)?,
-        );
+        result.push_str(text_content(part)?);
     }
     Ok(result)
 }
 
+pub(super) fn display_text(value: &Value) -> Result<String, NotionError> {
+    let mut result = String::new();
+    for part in value.as_array().ok_or(NotionError::InvalidResponse)? {
+        let kind = part["type"].as_str().ok_or(NotionError::InvalidResponse)?;
+        let content = match kind {
+            "text" => text_content(part)?,
+            "mention" | "equation" if part[kind].is_object() => part["plain_text"]
+                .as_str()
+                .ok_or(NotionError::InvalidResponse)?,
+            "mention" | "equation" => return Err(NotionError::InvalidResponse),
+            _ => return Err(NotionError::UnsupportedProperty),
+        };
+        result.push_str(content);
+    }
+    Ok(result)
+}
+
+fn text_content(part: &Value) -> Result<&str, NotionError> {
+    part["text"]["content"]
+        .as_str()
+        .ok_or(NotionError::InvalidResponse)
+}
+
 fn read_deadline(value: &Value) -> Result<Option<Deadline>, NotionError> {
+    read_deadline_with_offset(value).map(|(deadline, _)| deadline)
+}
+
+pub(super) fn read_deadline_with_offset(
+    value: &Value,
+) -> Result<(Option<Deadline>, Option<FixedOffset>), NotionError> {
     if value.is_null() {
-        return Ok(None);
+        return Ok((None, None));
     }
     if !value["end"].is_null() || !value["time_zone"].is_null() {
         return Err(NotionError::UnsupportedProperty);
@@ -585,11 +626,14 @@ fn read_deadline(value: &Value) -> Result<Option<Deadline>, NotionError> {
         .as_str()
         .ok_or(NotionError::InvalidResponse)?;
     if let Ok(date) = NaiveDate::parse_from_str(start, "%Y-%m-%d") {
-        return Ok(Some(Deadline::DateOnly(date)));
+        return Ok((Some(Deadline::DateOnly(date)), None));
     }
     let instant =
         DateTime::parse_from_rfc3339(start).map_err(|_| NotionError::UnsupportedProperty)?;
-    Ok(Some(Deadline::DateTime(instant.to_utc())))
+    Ok((
+        Some(Deadline::DateTime(instant.to_utc())),
+        Some(*instant.offset()),
+    ))
 }
 
 /// The Notion Date property may round a time down to minute precision.

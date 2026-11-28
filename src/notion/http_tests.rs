@@ -5,6 +5,7 @@ mod course_trial;
 #[cfg(feature = "synthetic-https-fixture")]
 mod moodle_integration;
 mod moodle_live_create;
+mod snapshot;
 pub(super) mod trial_tests;
 #[cfg(target_os = "macos")]
 mod verification_live;
