@@ -401,7 +401,7 @@ fn collect_field<T>(
     }
 }
 
-fn canonical_notion_id(id: &str) -> bool {
+pub(super) fn canonical_notion_id(id: &str) -> bool {
     normalize_data_source_id(id).as_deref() == Some(id)
 }
 

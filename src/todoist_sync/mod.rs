@@ -1,6 +1,7 @@
 //! Planning and explicit application of Notion assignments to Todoist.
 
 pub mod apply;
+pub mod completion;
 mod mapping;
 mod plan;
 mod recovery;
