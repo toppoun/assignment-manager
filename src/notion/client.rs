@@ -32,7 +32,7 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
 const REQUEST_INTERVAL: Duration = Duration::from_millis(350);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum NotionError {
     Configuration,
     Authentication,

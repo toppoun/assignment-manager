@@ -278,7 +278,7 @@ pub(super) fn apply_reviewed_at<'a>(
             };
         }
     };
-    let mut run = Execution::new(input, writer, now);
+    let mut run = Execution::new(input, &writer, now);
     run.report.block = run.execute_reviewed(expected, approve).err();
     if run.report.block.is_some() {
         run.report_unprocessed();

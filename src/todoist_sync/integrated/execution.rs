@@ -1,0 +1,727 @@
+//! Reviewed internal apply. The coordinator owns the writer lock across phases
+//! of observation, local intent transitions, remote sends, and readback.
+
+mod preview;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{DateTime, Utc};
+
+use crate::notion::{NotionCompletionWriter, NotionError};
+
+use super::{
+    ApprovalScope, IntegratedAction, IntegratedEntry, IntegratedPlan, IntegratedPlanError,
+    RecoveryOperation,
+};
+use crate::todoist_sync::{
+    PlanAction, PlanEntry,
+    apply::{self, AppliedOperation, MetadataWork, OperationStatus, RunBlock},
+    completion::{
+        CompletionApplyError, CompletionLimits, CompletionOutcome, CompletionRecoveryObservation,
+        CompletionSafetyVerifier, CompletionState, EvidenceKind, NotionCompletionInput,
+        NotionRecoveryAction, Observation, TodoistCompletionInput, TodoistRecoveryAction,
+        notion_apply, todoist_apply,
+    },
+    state::{CompletionOperation, IntentState, StateError, StateStore, StateWriter},
+};
+
+use preview::Capture;
+pub use preview::{IntegratedPlanHash, RecoveryDisposition, Revocation};
+
+#[derive(Clone, Copy)]
+pub struct IntegratedApplyInput<'a> {
+    pub metadata: apply::ApplyInput<'a>,
+    pub notion_writer: Option<&'a NotionCompletionWriter<'a>>,
+    pub safety: Option<&'a dyn CompletionSafetyVerifier>,
+    pub completion_limits: CompletionLimits,
+}
+
+impl<'a> IntegratedApplyInput<'a> {
+    fn todoist_completion(&self, page_id: &'a str) -> TodoistCompletionInput<'a> {
+        TodoistCompletionInput {
+            notion: self.metadata.notion,
+            notion_properties: self.metadata.notion_properties,
+            todoist: self.metadata.todoist,
+            state_directory: self.metadata.state_directory,
+            target: self.metadata.target,
+            page_id,
+            safety: self.safety,
+            #[cfg(test)]
+            active_descendants_fixture: false,
+        }
+    }
+
+    fn notion_completion(&self, page_id: &'a str) -> Option<NotionCompletionInput<'a>> {
+        Some(NotionCompletionInput {
+            writer: self.notion_writer?,
+            notion_properties: self.metadata.notion_properties,
+            todoist: self.metadata.todoist,
+            state_directory: self.metadata.state_directory,
+            target: self.metadata.target,
+            page_id,
+            safety: self.safety,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum IntegratedPhase {
+    Recovery,
+    LocalState,
+    NewWrites,
+    Unchanged,
+}
+
+/// An in-memory review contract. The caller must obtain both the hash and the
+/// explicit scopes through its trusted approval interface.
+pub struct IntegratedApproval {
+    pub hash: IntegratedPlanHash,
+    pub scopes: BTreeSet<ApprovalScope>,
+}
+
+pub struct IntegratedPreview {
+    pub plan: IntegratedPlan,
+    pub hash: IntegratedPlanHash,
+    pub phase: IntegratedPhase,
+    pub recovery: BTreeMap<String, RecoveryDisposition>,
+    /// At most one recovery is executed before requesting another preview.
+    pub selected_recovery: Option<String>,
+    pub required_scopes: BTreeSet<ApprovalScope>,
+    pub recovery_metadata_limits: Vec<crate::todoist_sync::ExceededLimit>,
+    pub recovery_completion_limits: Vec<crate::todoist_sync::completion::ExceededCompletionLimit>,
+    pub label_revocations: Vec<Revocation>,
+}
+
+impl IntegratedPreview {
+    pub fn within_limits(&self) -> bool {
+        self.plan.within_limits()
+            && self.recovery_metadata_limits.is_empty()
+            && self.recovery_completion_limits.is_empty()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum IntegratedBlock {
+    State(StateError),
+    Metadata(RunBlock),
+    Completion(CompletionApplyError),
+    Notion(NotionError),
+    Plan(IntegratedPlanError),
+    Encoding,
+    PlanChanged,
+    ApprovalMissing(BTreeSet<ApprovalScope>),
+    Limits,
+    RecoveryHeld,
+    OperationUnconfirmed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum IntegratedStatus {
+    Unchanged,
+    Held,
+    NotExecuted,
+    BaselineConfirmed,
+    LabelsRevoked,
+    Confirmed,
+    Rejected,
+    OutcomeUnknown,
+    ReadbackPending,
+    StateWriteFailed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct IntegratedOperationReport {
+    pub page_id: String,
+    pub status: IntegratedStatus,
+    pub uuid: Option<String>,
+    /// A live receipt or a durable record of remote success.
+    pub remote_acknowledged: bool,
+    /// Set for a confirmed creation whose completion baseline was read back.
+    pub baseline_confirmed: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct IntegratedApplyReport {
+    pub phase: Option<IntegratedPhase>,
+    pub operations: Vec<IntegratedOperationReport>,
+    pub block: Option<IntegratedBlock>,
+    pub repreview_required: bool,
+}
+
+pub fn preview_integrated(
+    input: IntegratedApplyInput<'_>,
+) -> Result<IntegratedPreview, IntegratedBlock> {
+    preview_at(input, &Utc::now)
+}
+
+pub(in crate::todoist_sync) fn preview_at(
+    input: IntegratedApplyInput<'_>,
+    now: &impl Fn() -> DateTime<Utc>,
+) -> Result<IntegratedPreview, IntegratedBlock> {
+    let store = StateStore::open_read_only(input.metadata.state_directory, input.metadata.target)
+        .map_err(IntegratedBlock::State)?;
+    Ok(Capture::read(input, &store, now)?.preview)
+}
+
+pub fn apply_integrated(
+    input: IntegratedApplyInput<'_>,
+    approval: &IntegratedApproval,
+) -> IntegratedApplyReport {
+    apply_at(input, approval, &Utc::now)
+}
+
+pub(in crate::todoist_sync) fn apply_at(
+    input: IntegratedApplyInput<'_>,
+    approval: &IntegratedApproval,
+    now: &impl Fn() -> DateTime<Utc>,
+) -> IntegratedApplyReport {
+    let mut report = IntegratedApplyReport::default();
+    let result = (|| {
+        let writer = StateStore::open_writer(input.metadata.state_directory, input.metadata.target)
+            .map_err(IntegratedBlock::State)?;
+        let first = Capture::read(input, writer.read(), now)?;
+        let preview = &first.preview;
+        report.phase = Some(preview.phase);
+        report.operations = preview
+            .plan
+            .entries
+            .iter()
+            .map(|entry| {
+                let status = match entry.action {
+                    IntegratedAction::Held(_) => IntegratedStatus::Held,
+                    IntegratedAction::Recover(_)
+                        if preview
+                            .recovery
+                            .get(&entry.page_id)
+                            .is_some_and(|decision| !decision.ready()) =>
+                    {
+                        IntegratedStatus::Held
+                    }
+                    _ if preview
+                        .label_revocations
+                        .iter()
+                        .any(|row| row.page_id == entry.page_id) =>
+                    {
+                        IntegratedStatus::NotExecuted
+                    }
+                    IntegratedAction::Unchanged | IntegratedAction::Skipped(_) => {
+                        IntegratedStatus::Unchanged
+                    }
+                    _ => IntegratedStatus::NotExecuted,
+                };
+                IntegratedOperationReport {
+                    page_id: entry.page_id.clone(),
+                    status,
+                    uuid: None,
+                    remote_acknowledged: false,
+                    baseline_confirmed: false,
+                }
+            })
+            .collect();
+        if preview.hash != approval.hash {
+            return Err(IntegratedBlock::PlanChanged);
+        }
+        if !preview.within_limits() {
+            return Err(IntegratedBlock::Limits);
+        }
+        let missing: BTreeSet<_> = preview
+            .required_scopes
+            .difference(&approval.scopes)
+            .copied()
+            .collect();
+        if !missing.is_empty() {
+            return Err(IntegratedBlock::ApprovalMissing(missing));
+        }
+        match preview.phase {
+            IntegratedPhase::Recovery => {
+                report.repreview_required = true;
+                let Some(page_id) = &preview.selected_recovery else {
+                    for operation in &mut report.operations {
+                        if preview.recovery.contains_key(&operation.page_id) {
+                            operation.status = IntegratedStatus::Held;
+                        }
+                    }
+                    return Err(IntegratedBlock::RecoveryHeld);
+                };
+                let (entry, operation) = preview
+                    .plan
+                    .entries
+                    .iter()
+                    .zip(&mut report.operations)
+                    .find(|(entry, _)| &entry.page_id == page_id)
+                    .expect("selected recovery is a plan entry");
+                run_recovery(input, &writer, entry, &first, operation, now)
+            }
+            IntegratedPhase::LocalState => {
+                report.repreview_required = true;
+                apply_local(&writer, &first, &mut report)
+            }
+            IntegratedPhase::NewWrites => apply_writes(input, &writer, &first, &mut report, now),
+            IntegratedPhase::Unchanged => Ok(()),
+        }
+    })();
+    report.block = result.err();
+    report.repreview_required |= report.block.is_some();
+    report
+}
+
+fn apply_local(
+    writer: &StateWriter,
+    capture: &Capture,
+    report: &mut IntegratedApplyReport,
+) -> Result<(), IntegratedBlock> {
+    let mut revocations = capture.preview.label_revocations.iter().peekable();
+    for (entry, operation) in capture
+        .preview
+        .plan
+        .entries
+        .iter()
+        .zip(&mut report.operations)
+    {
+        match &entry.action {
+            IntegratedAction::InitializeBaseline(agreement)
+            | IntegratedAction::UpdateBaseline(crate::todoist_sync::Change {
+                after: agreement,
+                ..
+            }) => {
+                capture.agree(writer, entry, agreement).inspect_err(|_| {
+                    operation.status = IntegratedStatus::StateWriteFailed;
+                })?;
+                operation.status = IntegratedStatus::BaselineConfirmed;
+                operation.baseline_confirmed = true;
+            }
+            _ if revocations
+                .peek()
+                .is_some_and(|row| row.page_id == entry.page_id) =>
+            {
+                let revocation = revocations.next().unwrap();
+                writer
+                    .revoke_missing_labels(
+                        &revocation.page_id,
+                        &revocation.task_id,
+                        &revocation.retained,
+                    )
+                    .map_err(|error| {
+                        operation.status = IntegratedStatus::StateWriteFailed;
+                        IntegratedBlock::State(error)
+                    })?;
+                operation.status = IntegratedStatus::LabelsRevoked;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn run_recovery(
+    input: IntegratedApplyInput<'_>,
+    writer: &StateWriter,
+    entry: &IntegratedEntry,
+    capture: &Capture,
+    report: &mut IntegratedOperationReport,
+    now: &impl Fn() -> DateTime<Utc>,
+) -> Result<(), IntegratedBlock> {
+    let IntegratedAction::Recover(intent) = &entry.action else {
+        return Err(IntegratedBlock::PlanChanged);
+    };
+    report.uuid = Some(intent.uuid.clone());
+    let preview = &capture.preview;
+    let matches = |observation: &CompletionRecoveryObservation| {
+        matches_recovery_observation(entry, &capture.identity.notion_parent, observation)
+    };
+    match preview.recovery[&entry.page_id] {
+        RecoveryDisposition::Metadata(decision) => {
+            // Re-observe immediately before recovery dispatch and recheck the
+            // decision, capacity and scope using the same capture as preview.
+            let refreshed = Capture::read(input, writer.read(), now)?;
+            if refreshed.preview.hash != preview.hash {
+                return Err(IntegratedBlock::PlanChanged);
+            }
+            let saved = writer
+                .read()
+                .intent(&intent.uuid)
+                .map_err(IntegratedBlock::State)?;
+            record_metadata(
+                apply::dispatch_metadata(
+                    input.metadata,
+                    writer,
+                    MetadataWork::Recovery(&saved, decision),
+                    now,
+                ),
+                report,
+            )
+        }
+        RecoveryDisposition::Todoist(decision) => {
+            let result = todoist_apply::recover_locked(
+                &input.todoist_completion(&entry.page_id),
+                writer,
+                &intent.uuid,
+                |proposal| proposal.action == decision && matches(proposal.observation),
+                now,
+            );
+            record_completion(writer, result, report)
+        }
+        RecoveryDisposition::Notion(decision) => {
+            let result = notion_apply::recover_locked(
+                &input
+                    .notion_completion(&entry.page_id)
+                    .ok_or(IntegratedBlock::RecoveryHeld)?,
+                writer,
+                &intent.uuid,
+                |proposal| proposal.action == decision && matches(proposal.observation),
+                now,
+            );
+            record_completion(writer, result, report)
+        }
+        _ => Err(IntegratedBlock::RecoveryHeld),
+    }
+}
+
+struct CompletedWrite<'a> {
+    approved: &'a IntegratedEntry,
+    task_id: String,
+}
+
+fn apply_writes(
+    input: IntegratedApplyInput<'_>,
+    writer: &StateWriter,
+    first: &Capture,
+    report: &mut IntegratedApplyReport,
+    now: &impl Fn() -> DateTime<Utc>,
+) -> Result<(), IntegratedBlock> {
+    let mut processed: BTreeMap<&str, CompletedWrite<'_>> = BTreeMap::new();
+    let mut expected_active = first.active_ids.clone();
+    for (entry, operation) in first
+        .preview
+        .plan
+        .entries
+        .iter()
+        .zip(&mut report.operations)
+    {
+        if entry.action.approval_scope().is_none() {
+            continue;
+        }
+        let fresh = Capture::read(input, writer.read(), now)?;
+        if processed.is_empty() {
+            if first.preview.hash != fresh.preview.hash {
+                return Err(IntegratedBlock::PlanChanged);
+            }
+        } else {
+            verify_remaining(first, &fresh, &processed, &expected_active)?;
+        }
+        apply_one(input, writer, &fresh, entry, operation, now)?;
+        let bound = writer
+            .read()
+            .binding(&entry.page_id)
+            .map_err(IntegratedBlock::State)?
+            .ok_or(IntegratedBlock::PlanChanged)?;
+        match entry.action {
+            IntegratedAction::CreateTodoist(_) => {
+                expected_active.insert(bound.task_id.clone());
+            }
+            IntegratedAction::CompleteTodoist(_) => {
+                expected_active.remove(&bound.task_id);
+            }
+            _ => {}
+        }
+        processed.insert(
+            &entry.page_id,
+            CompletedWrite {
+                approved: entry,
+                task_id: bound.task_id,
+            },
+        );
+    }
+
+    if processed
+        .values()
+        .any(|write| matches!(write.approved.action, IntegratedAction::CreateTodoist(_)))
+    {
+        // Initialize only the bindings this run actually created, after the
+        // last external write. A new agreement requires another preview.
+        report.repreview_required = true;
+        let fresh = Capture::read(input, writer.read(), now)?;
+        verify_remaining(first, &fresh, &processed, &expected_active)?;
+        for (entry, operation) in fresh
+            .preview
+            .plan
+            .entries
+            .iter()
+            .zip(&mut report.operations)
+        {
+            if processed.get(entry.page_id.as_str()).is_some_and(|write| {
+                matches!(write.approved.action, IntegratedAction::CreateTodoist(_))
+            }) {
+                let IntegratedAction::InitializeBaseline(agreement) = &entry.action else {
+                    return Err(IntegratedBlock::PlanChanged);
+                };
+                fresh.agree(writer, entry, agreement)?;
+                operation.baseline_confirmed = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_remaining(
+    initial: &Capture,
+    fresh: &Capture,
+    processed: &BTreeMap<&str, CompletedWrite<'_>>,
+    expected_active: &BTreeSet<String>,
+) -> Result<(), IntegratedBlock> {
+    if initial.identity != fresh.identity
+        || expected_active != &fresh.active_ids
+        || !fresh.preview.within_limits()
+        || !fresh.preview.recovery.is_empty()
+        || !fresh.preview.label_revocations.is_empty()
+    {
+        return Err(IntegratedBlock::PlanChanged);
+    }
+    let open = |entry: &&IntegratedEntry| !processed.contains_key(entry.page_id.as_str());
+    if !initial.preview.plan.entries.iter().filter(open).eq(fresh
+        .preview
+        .plan
+        .entries
+        .iter()
+        .filter(open))
+    {
+        return Err(IntegratedBlock::PlanChanged);
+    }
+    let matches_processed = fresh.preview.plan.entries.iter().filter_map(|entry| {
+        let prior = processed.get(entry.page_id.as_str())?;
+        Some((entry, prior))
+    });
+    let mut matched = 0;
+    for (entry, prior) in matches_processed {
+        let expected_notion = match &prior.approved.action {
+            IntegratedAction::CompleteNotion { destination, .. } => Observation::Confirmed {
+                state: CompletionState::Complete,
+                evidence: EvidenceKind::NotionStatus {
+                    option_id: destination.complete_option_id.clone(),
+                },
+            },
+            _ => prior.approved.notion.clone(),
+        };
+        let complete = matches!(
+            prior.approved.action,
+            IntegratedAction::CompleteTodoist(_) | IntegratedAction::CompleteNotion { .. }
+        );
+        let Some(current) = &entry.todoist else {
+            return Err(IntegratedBlock::PlanChanged);
+        };
+        let expected_state = if complete {
+            CompletionState::Complete
+        } else {
+            CompletionState::Incomplete
+        };
+        if entry.task_id.as_deref() != Some(prior.task_id.as_str())
+            || entry.notion != expected_notion
+            || !matches!(current.current, Observation::Confirmed { state, .. } if state == expected_state)
+            || (complete
+                && !entry.baseline.as_ref().is_some_and(|baseline| {
+                    baseline.state == expected_state
+                        && baseline.todoist_completed_at == current.completed_at
+                        && notion_option(&entry.notion) == Some(baseline.notion_option_id.as_str())
+                }))
+        {
+            return Err(IntegratedBlock::PlanChanged);
+        }
+        matched += 1;
+    }
+    if matched != processed.len() {
+        return Err(IntegratedBlock::PlanChanged);
+    }
+    Ok(())
+}
+
+fn notion_option(observation: &Observation) -> Option<&str> {
+    match observation {
+        Observation::Confirmed {
+            evidence: EvidenceKind::NotionStatus { option_id },
+            ..
+        } => Some(option_id),
+        _ => None,
+    }
+}
+
+fn matches_recovery_observation(
+    entry: &IntegratedEntry,
+    notion_parent: &str,
+    current: &CompletionRecoveryObservation,
+) -> bool {
+    let known_status = match &entry.notion {
+        Observation::Confirmed {
+            state,
+            evidence: EvidenceKind::NotionStatus { option_id },
+        } => Some((option_id.as_str(), *state == CompletionState::Complete)),
+        _ => None,
+    };
+    known_status.is_some()
+        && current.notion_database_id == notion_parent
+        && current
+            .notion_status
+            .as_ref()
+            .map(|(id, done)| (id.as_str(), *done))
+            == known_status
+        && entry.todoist.as_ref().is_some_and(|task| {
+            task.current == current.todoist
+                && task.completed_at == current.completed_at
+                && task.parent_id == current.parent_id
+                && task.section_id == current.section_id
+        })
+}
+
+fn apply_one(
+    input: IntegratedApplyInput<'_>,
+    writer: &StateWriter,
+    checked: &Capture,
+    entry: &IntegratedEntry,
+    report: &mut IntegratedOperationReport,
+    now: &impl Fn() -> DateTime<Utc>,
+) -> Result<(), IntegratedBlock> {
+    let action = match &entry.action {
+        IntegratedAction::CreateTodoist(fields) => PlanAction::Create(fields.clone()),
+        IntegratedAction::UpdateTodoist(fields) => PlanAction::Update(fields.clone()),
+        IntegratedAction::CompleteTodoist(expectation) => {
+            let result = todoist_apply::apply_locked(
+                &input.todoist_completion(&entry.page_id),
+                writer,
+                None,
+                |proposal| {
+                    &proposal.expectation == expectation
+                        && entry.task_id.as_deref() == Some(&proposal.task_id)
+                        && notion_option(&entry.notion) == Some(&proposal.notion_status_option_id)
+                        && proposal.notion_database_id == checked.identity.notion_parent
+                        && entry
+                            .todoist
+                            .as_ref()
+                            .is_some_and(|evidence| evidence.section_id == proposal.section_id)
+                },
+                now,
+            );
+            return record_completion(writer, result, report);
+        }
+        IntegratedAction::CompleteNotion {
+            expectation,
+            destination,
+        } => {
+            let result = notion_apply::apply_locked(
+                &input
+                    .notion_completion(&entry.page_id)
+                    .ok_or(IntegratedBlock::PlanChanged)?,
+                writer,
+                None,
+                |proposal| {
+                    &proposal.expectation == expectation
+                        && &proposal.writer_target == destination
+                        && entry.task_id.as_deref() == Some(&proposal.task_id)
+                        && notion_option(&entry.notion) == Some(&proposal.before_status_id)
+                        && entry
+                            .todoist
+                            .as_ref()
+                            .and_then(|evidence| evidence.completed_at)
+                            == Some(proposal.todoist_completed_at)
+                        && entry
+                            .todoist
+                            .as_ref()
+                            .is_some_and(|evidence| evidence.section_id == proposal.section_id)
+                },
+                now,
+            );
+            return record_completion(writer, result, report);
+        }
+        _ => return Err(IntegratedBlock::PlanChanged),
+    };
+    let metadata = PlanEntry {
+        page_id: entry.page_id.clone(),
+        task_id: entry.task_id.clone(),
+        action,
+        held_fields: Vec::new(),
+        observed_managed_labels: None,
+    };
+    record_metadata(
+        apply::dispatch_metadata(input.metadata, writer, MetadataWork::New(&metadata), now),
+        report,
+    )
+}
+
+fn record_metadata(
+    (result, outcome): (Option<AppliedOperation>, Result<(), RunBlock>),
+    report: &mut IntegratedOperationReport,
+) -> Result<(), IntegratedBlock> {
+    if let Some(operation) = result {
+        report.uuid = operation.uuid;
+        report.remote_acknowledged = operation.remote_succeeded;
+        report.status = match operation.status {
+            OperationStatus::Confirmed => IntegratedStatus::Confirmed,
+            OperationStatus::Rejected => IntegratedStatus::Rejected,
+            _ if operation.unresolved_outcome => IntegratedStatus::OutcomeUnknown,
+            OperationStatus::StateFailed(_) => IntegratedStatus::StateWriteFailed,
+            _ if operation.remote_succeeded => IntegratedStatus::ReadbackPending,
+            _ => IntegratedStatus::NotExecuted,
+        };
+    } else if matches!(&outcome, Err(RunBlock::State(_))) {
+        report.status = IntegratedStatus::StateWriteFailed;
+    }
+    outcome.map_err(IntegratedBlock::Metadata)?;
+    if report.status != IntegratedStatus::Confirmed {
+        return Err(IntegratedBlock::OperationUnconfirmed);
+    }
+    Ok(())
+}
+
+fn record_completion(
+    writer: &StateWriter,
+    outcome: Result<CompletionOutcome, CompletionApplyError>,
+    report: &mut IntegratedOperationReport,
+) -> Result<(), IntegratedBlock> {
+    match outcome {
+        Ok(CompletionOutcome::Confirmed { uuid, acknowledged }) => {
+            report.uuid = Some(uuid);
+            report.remote_acknowledged = acknowledged;
+            report.status = IntegratedStatus::Confirmed;
+            report.baseline_confirmed = true;
+            Ok(())
+        }
+        Ok(CompletionOutcome::Rejected { uuid }) => {
+            report.uuid = Some(uuid);
+            report.status = IntegratedStatus::Rejected;
+            Err(IntegratedBlock::OperationUnconfirmed)
+        }
+        Ok(CompletionOutcome::Pending {
+            uuid,
+            state,
+            reason,
+        }) => {
+            report.uuid = Some(uuid);
+            report.remote_acknowledged = state == IntentState::RemoteSucceeded;
+            report.status = if report.remote_acknowledged {
+                IntegratedStatus::ReadbackPending
+            } else {
+                IntegratedStatus::OutcomeUnknown
+            };
+            Err(IntegratedBlock::Completion(reason))
+        }
+        Err(error) => {
+            let pending = writer.read().pending_completion_intents();
+            if let Ok(intents) = &pending
+                && let Some(intent) = intents
+                    .iter()
+                    .find(|intent| intent.page_id() == report.page_id)
+            {
+                report.uuid = Some(intent.uuid().into());
+                report.remote_acknowledged = intent.remote_success_at().is_some();
+                report.status = if report.remote_acknowledged {
+                    IntegratedStatus::ReadbackPending
+                } else if intent.first_possible_send_at().is_some() {
+                    IntegratedStatus::OutcomeUnknown
+                } else {
+                    IntegratedStatus::NotExecuted
+                };
+            } else if matches!(error, CompletionApplyError::State(_)) {
+                report.status = IntegratedStatus::StateWriteFailed;
+            }
+            Err(IntegratedBlock::Completion(error))
+        }
+    }
+}

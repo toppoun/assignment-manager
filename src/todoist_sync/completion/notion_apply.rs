@@ -24,7 +24,8 @@ use super::{
     Children, CompletionApplyError, CompletionExpectation, CompletionOutcome,
     CompletionSafetyVerifier, CompletionSide, TodoistCurrent,
     todoist_apply::{
-        Local, Remote, RemoteRead, approval_hash, confirmed, observe_completion, pending,
+        CompletionRecoveryObservation, Local, Remote, RemoteRead, approval_hash, confirmed,
+        observe_completion, pending,
     },
 };
 
@@ -50,11 +51,12 @@ pub struct NotionCompletionProposal {
     pub task_id: String,
     pub before_status_id: String,
     pub todoist_completed_at: DateTime<Utc>,
+    pub section_id: Option<String>,
     pub expectation: CompletionExpectation,
     pub approval: CompletionApproval,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum NotionRecoveryAction {
     Readback,
     FirstSend,
@@ -64,6 +66,7 @@ pub enum NotionRecoveryAction {
 pub struct NotionRecoveryProposal<'a> {
     pub intent: &'a CompletionIntent,
     pub action: NotionRecoveryAction,
+    pub observation: &'a CompletionRecoveryObservation,
 }
 
 pub fn preview_notion_completion(
@@ -91,10 +94,20 @@ fn apply_at(
     now: &impl Fn() -> DateTime<Utc>,
 ) -> Result<CompletionOutcome, CompletionApplyError> {
     let state = StateStore::open_writer(input.state_directory, input.target)?;
+    apply_locked(input, &state, Some(expected), approve, now)
+}
+
+pub(in crate::todoist_sync) fn apply_locked(
+    input: &NotionCompletionInput<'_>,
+    state: &StateWriter,
+    expected: Option<&CompletionApproval>,
+    approve: impl FnOnce(&NotionCompletionProposal) -> bool,
+    now: &impl Fn() -> DateTime<Utc>,
+) -> Result<CompletionOutcome, CompletionApplyError> {
     let local = load_local(input, state.read(), None)?;
     let (current, _) = observe(input, &local, now)?;
     let proposal = proposal(input, &local, &current)?;
-    if &proposal.approval != expected {
+    if expected.is_some_and(|expected| &proposal.approval != expected) {
         return Err(CompletionApplyError::ApprovalMismatch);
     }
     if !approve(&proposal) {
@@ -110,7 +123,7 @@ fn apply_at(
     )?;
     let saved = state.read().completion_intent(&uuid)?;
     let fresh = observe(input, &local, now)?;
-    send_first(input, &state, &local, &saved, fresh, now)
+    send_first(input, state, &local, &saved, fresh, now)
 }
 
 /// Resolve a possibly sent PATCH by observation. An intent still in Prepared
@@ -130,13 +143,47 @@ fn recover_at(
     now: &impl Fn() -> DateTime<Utc>,
 ) -> Result<CompletionOutcome, CompletionApplyError> {
     let state = StateStore::open_writer(input.state_directory, input.target)?;
-    let intent = state.read().completion_intent(uuid)?;
+    recover_locked(input, &state, uuid, approve, now)
+}
+
+fn recovery_intent(
+    input: &NotionCompletionInput<'_>,
+    store: &StateStore,
+    uuid: &str,
+) -> Result<CompletionIntent, CompletionApplyError> {
+    let intent = store.completion_intent(uuid)?;
     if intent.operation() != &operation(input.writer.target())
         || normalize_data_source_id(input.page_id).as_deref() != Some(intent.page_id())
-        || state.read().target().notion_data_source_id != input.writer.target().data_source_id
+        || store.target().notion_data_source_id != input.writer.target().data_source_id
     {
         return Err(CompletionApplyError::ScopeMismatch);
     }
+    Ok(intent)
+}
+
+pub(in crate::todoist_sync) fn preview_recovery(
+    input: &NotionCompletionInput<'_>,
+    store: &StateStore,
+    uuid: &str,
+    now: &impl Fn() -> DateTime<Utc>,
+) -> Result<(NotionRecoveryAction, CompletionRecoveryObservation), CompletionApplyError> {
+    let intent = recovery_intent(input, store, uuid)?;
+    let local = load_local(input, store, Some(&intent))?;
+    let (observed, _) = observe(input, &local, now)?;
+    Ok((
+        recovery_action(input, &local, &intent, &observed),
+        observed.recovery_observation(&local),
+    ))
+}
+
+pub(in crate::todoist_sync) fn recover_locked(
+    input: &NotionCompletionInput<'_>,
+    state: &StateWriter,
+    uuid: &str,
+    approve: impl FnOnce(NotionRecoveryProposal<'_>) -> bool,
+    now: &impl Fn() -> DateTime<Utc>,
+) -> Result<CompletionOutcome, CompletionApplyError> {
+    let intent = recovery_intent(input, state.read(), uuid)?;
     match intent.state() {
         IntentState::Confirmed => return Ok(confirmed(&intent)),
         IntentState::Failed => return Ok(CompletionOutcome::Rejected { uuid: uuid.into() }),
@@ -145,19 +192,23 @@ fn recover_at(
     let local = load_local(input, state.read(), Some(&intent))?;
     let (observed, _) = observe(input, &local, now)?;
     let action = recovery_action(input, &local, &intent, &observed);
+    let observation = observed.recovery_observation(&local);
     if !approve(NotionRecoveryProposal {
         intent: &intent,
         action,
+        observation: &observation,
     }) {
         return Err(CompletionApplyError::ApprovalDenied);
     }
     let fresh = observe(input, &local, now)?;
-    if recovery_action(input, &local, &intent, &fresh.0) != action {
+    if recovery_action(input, &local, &intent, &fresh.0) != action
+        || fresh.0.recovery_observation(&local) != observation
+    {
         return Err(CompletionApplyError::Changed);
     }
     match action {
-        NotionRecoveryAction::Readback => confirm(&state, &local, &intent, &fresh.0),
-        NotionRecoveryAction::FirstSend => send_first(input, &state, &local, &intent, fresh, now),
+        NotionRecoveryAction::Readback => confirm(state, &local, &intent, &fresh.0),
+        NotionRecoveryAction::FirstSend => send_first(input, state, &local, &intent, fresh, now),
         NotionRecoveryAction::Review(reason) => {
             state.require_completion_review(uuid)?;
             Ok(pending(uuid, IntentState::NeedsReview, reason))
@@ -299,6 +350,7 @@ fn proposal(
         task_id: local.binding.task_id.clone(),
         before_status_id: option.clone(),
         todoist_completed_at,
+        section_id: source.section_id.clone(),
         expectation,
         approval: approval(input, local, option, source)?,
     })

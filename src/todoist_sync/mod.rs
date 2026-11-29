@@ -64,7 +64,7 @@ pub struct Binding {
     pub managed: ManagedFields,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize)]
 pub struct ManagedFields {
     pub content: Option<String>,
     /// Outer None is untracked. Some(None) is a confirmed absence of a due date.

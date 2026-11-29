@@ -32,6 +32,7 @@ pub use reviewed::{
     policy_fingerprint, preview, verify_target,
 };
 
+#[derive(Clone, Copy)]
 pub struct ApplyInput<'a> {
     pub notion: &'a NotionClient,
     pub notion_target: &'a NotionTarget,
@@ -238,7 +239,7 @@ fn apply_at<'a>(
             };
         }
     };
-    let mut run = Execution::new(input, writer, now);
+    let mut run = Execution::new(input, &writer, now);
     run.report.block = run.execute(&mut approve).err();
     // Keep unsent pending operations visible when a budget, approval, or earlier
     // operation interrupted the run. Do not obscure the original failure.
@@ -250,13 +251,14 @@ fn apply_at<'a>(
 
 pub(super) struct Observation {
     pub(super) notion: NotionAssignmentSnapshot,
-    account: Account,
-    project: Project,
+    pub(super) notion_parent: String,
+    pub(super) account: Account,
+    pub(super) project: Project,
     pub(super) tasks: Vec<Task>,
 }
 
 impl Observation {
-    fn read(input: &ApplyInput<'_>, target: &SyncTarget) -> Result<Self, RunBlock> {
+    pub(super) fn read(input: &ApplyInput<'_>, target: &SyncTarget) -> Result<Self, RunBlock> {
         if normalize_data_source_id(&input.notion_target.assignments_data_source_id).as_deref()
             != Some(target.notion_data_source_id.as_str())
         {
@@ -273,9 +275,9 @@ impl Observation {
         if !project.is_active_private_project() {
             return Err(RunBlock::IneligibleProject);
         }
-        let notion = input
+        let (notion, notion_parent) = input
             .notion
-            .read_assignment_snapshot(input.notion_target, input.notion_properties)
+            .read_assignment_snapshot_with_parent(input.notion_target, input.notion_properties)
             .map_err(RunBlock::Notion)?;
         let tasks = input
             .todoist
@@ -283,6 +285,7 @@ impl Observation {
             .map_err(RunBlock::Todoist)?;
         Ok(Self {
             notion,
+            notion_parent,
             account,
             project,
             tasks,
@@ -324,7 +327,7 @@ impl Writes {
 
 struct Execution<'a> {
     input: ApplyInput<'a>,
-    writer: StateWriter,
+    writer: &'a StateWriter,
     now: &'a dyn Fn() -> DateTime<Utc>,
     report: ApplyReport,
     attempted: Writes,
@@ -332,7 +335,11 @@ struct Execution<'a> {
 }
 
 impl<'a> Execution<'a> {
-    fn new(input: ApplyInput<'a>, writer: StateWriter, now: &'a dyn Fn() -> DateTime<Utc>) -> Self {
+    fn new(
+        input: ApplyInput<'a>,
+        writer: &'a StateWriter,
+        now: &'a dyn Fn() -> DateTime<Utc>,
+    ) -> Self {
         Self {
             input,
             writer,
@@ -342,6 +349,41 @@ impl<'a> Execution<'a> {
             processed: BTreeSet::new(),
         }
     }
+}
+
+// The integrated coordinator holds the same writer and has matched the exact
+// entry against the latest observation. Keep command preparation/send/readback
+// on the original metadata execution path.
+pub(super) fn dispatch_metadata(
+    input: ApplyInput<'_>,
+    writer: &StateWriter,
+    work: MetadataWork<'_>,
+    now: &dyn Fn() -> DateTime<Utc>,
+) -> (Option<AppliedOperation>, Result<(), RunBlock>) {
+    let mut execution = Execution::new(input, writer, now);
+    let result = match work {
+        MetadataWork::New(entry) => execution.dispatch_entry(entry),
+        MetadataWork::Recovery(intent, RecoveryDecision::Send(kind)) => {
+            execution.dispatch(intent, kind, true, now())
+        }
+        MetadataWork::Recovery(intent, RecoveryDecision::Readback) => {
+            let mut operation = execution.operation(intent, true);
+            operation.remote_succeeded = true;
+            let result = intent
+                .remote_task_id()
+                .ok_or(RunBlock::State(StateError::InvalidDatabase))
+                .and_then(|task_id| execution.read_back(&mut operation, intent.uuid(), task_id));
+            execution.report.operations.push(operation);
+            result
+        }
+        MetadataWork::Recovery(_, RecoveryDecision::Hold(_)) => Err(RunBlock::PlanChanged),
+    };
+    (execution.report.operations.pop(), result)
+}
+
+pub(super) enum MetadataWork<'a> {
+    New(&'a PlanEntry),
+    Recovery(&'a IntentRecord, RecoveryDecision),
 }
 
 impl Execution<'_> {

@@ -41,7 +41,7 @@ const SCHEMA_VERSION: i32 = 2;
 pub const DATABASE_NAME: &str = "todoist-state.sqlite3";
 const LOCK_NAME: &str = "todoist-state.lock";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum StateError {
     InvalidPath,
     MissingDatabase,

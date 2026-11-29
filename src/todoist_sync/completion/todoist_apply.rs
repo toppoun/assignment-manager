@@ -47,7 +47,7 @@ pub struct TodoistCompletionInput<'a> {
     /// Independent proof for facts unavailable from the active-list REST API.
     pub safety: Option<&'a dyn CompletionSafetyVerifier>,
     #[cfg(test)]
-    active_descendants_fixture: bool,
+    pub(in crate::todoist_sync) active_descendants_fixture: bool,
 }
 
 impl TodoistCompletionInput<'_> {
@@ -111,7 +111,7 @@ pub struct TodoistCompletionProposal {
     pub approval: CompletionApproval,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum TodoistRecoveryAction {
     Readback,
     FirstSend,
@@ -122,9 +122,21 @@ pub enum TodoistRecoveryAction {
 pub struct TodoistRecoveryProposal<'a> {
     pub intent: &'a CompletionIntent,
     pub action: TodoistRecoveryAction,
+    pub observation: &'a CompletionRecoveryObservation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Semantically relevant current values independently read by recovery.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CompletionRecoveryObservation {
+    pub notion_database_id: String,
+    pub notion_status: Option<(String, bool)>,
+    pub todoist: super::Observation,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub parent_id: Option<String>,
+    pub section_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum CompletionApplyError {
     State(StateError),
     Notion(NotionError),
@@ -203,10 +215,20 @@ fn apply_at(
     now: &impl Fn() -> DateTime<Utc>,
 ) -> Result<TodoistCompletionOutcome, CompletionApplyError> {
     let writer = StateStore::open_writer(input.state_directory, input.target)?;
+    apply_locked(input, &writer, Some(expected), approve, now)
+}
+
+pub(in crate::todoist_sync) fn apply_locked(
+    input: &TodoistCompletionInput<'_>,
+    writer: &StateWriter,
+    expected: Option<&CompletionApproval>,
+    approve: impl FnOnce(&TodoistCompletionProposal) -> bool,
+    now: &impl Fn() -> DateTime<Utc>,
+) -> Result<TodoistCompletionOutcome, CompletionApplyError> {
     let local = Local::load(input.state_directory, input.page_id, writer.read(), None)?;
     let observed = observe(input, &local, None, now)?;
     let proposal = observed.proposal(input, &local)?;
-    if &proposal.approval != expected {
+    if expected.is_some_and(|expected| &proposal.approval != expected) {
         return Err(CompletionApplyError::ApprovalMismatch);
     }
     if !approve(&proposal) {
@@ -222,7 +244,7 @@ fn apply_at(
     )?;
     let intent = writer.read().completion_intent(&uuid)?;
     let fresh = observe(input, &local, None, now)?;
-    send_first(input, &writer, &local, &intent, &fresh, now)
+    send_first(input, writer, &local, &intent, &fresh, now)
 }
 
 /// Recover one existing Todoist intent, with a separate approval for the
@@ -242,13 +264,47 @@ fn recover_at(
     now: &impl Fn() -> DateTime<Utc>,
 ) -> Result<TodoistCompletionOutcome, CompletionApplyError> {
     let writer = StateStore::open_writer(input.state_directory, input.target)?;
-    let intent = writer.read().completion_intent(uuid)?;
+    recover_locked(input, &writer, uuid, approve, now)
+}
+
+fn recovery_intent(
+    input: &TodoistCompletionInput<'_>,
+    store: &StateStore,
+    uuid: &str,
+) -> Result<CompletionIntent, CompletionApplyError> {
+    let intent = store.completion_intent(uuid)?;
     if !matches!(intent.operation(), CompletionOperation::ToTodoist)
         || crate::notion::normalize_data_source_id(input.page_id).as_deref()
             != Some(intent.page_id())
     {
         return Err(CompletionApplyError::ScopeMismatch);
     }
+    Ok(intent)
+}
+
+pub(in crate::todoist_sync) fn preview_recovery(
+    input: &TodoistCompletionInput<'_>,
+    store: &StateStore,
+    uuid: &str,
+    now: &impl Fn() -> DateTime<Utc>,
+) -> Result<(TodoistRecoveryAction, CompletionRecoveryObservation), CompletionApplyError> {
+    let intent = recovery_intent(input, store, uuid)?;
+    let local = Local::load(input.state_directory, input.page_id, store, Some(&intent))?;
+    let observed = observe(input, &local, intent.first_possible_send_at(), now)?;
+    Ok((
+        recovery_action(input, &local, &intent, &observed, now())?,
+        observed.recovery_observation(&local),
+    ))
+}
+
+pub(in crate::todoist_sync) fn recover_locked(
+    input: &TodoistCompletionInput<'_>,
+    writer: &StateWriter,
+    uuid: &str,
+    approve: impl FnOnce(TodoistRecoveryProposal<'_>) -> bool,
+    now: &impl Fn() -> DateTime<Utc>,
+) -> Result<TodoistCompletionOutcome, CompletionApplyError> {
+    let intent = recovery_intent(input, writer.read(), uuid)?;
     match intent.state() {
         IntentState::Confirmed => return Ok(confirmed(&intent)),
         IntentState::Failed => return Ok(TodoistCompletionOutcome::Rejected { uuid: uuid.into() }),
@@ -262,21 +318,23 @@ fn recover_at(
     )?;
     let observed = observe(input, &local, intent.first_possible_send_at(), now)?;
     let action = recovery_action(input, &local, &intent, &observed, now())?;
+    let observation = observed.recovery_observation(&local);
     if !approve(TodoistRecoveryProposal {
         intent: &intent,
         action,
+        observation: &observation,
     }) {
         return Err(CompletionApplyError::ApprovalDenied);
     }
     let fresh = observe(input, &local, intent.first_possible_send_at(), now)?;
-    if recovery_action(input, &local, &intent, &fresh, now())? != action {
+    if recovery_action(input, &local, &intent, &fresh, now())? != action
+        || fresh.recovery_observation(&local) != observation
+    {
         return Err(CompletionApplyError::Changed);
     }
     match action {
-        TodoistRecoveryAction::Readback => confirm(&writer, &local, &intent, &fresh),
-        TodoistRecoveryAction::FirstSend => {
-            send_first(input, &writer, &local, &intent, &fresh, now)
-        }
+        TodoistRecoveryAction::Readback => confirm(writer, &local, &intent, &fresh),
+        TodoistRecoveryAction::FirstSend => send_first(input, writer, &local, &intent, &fresh, now),
         TodoistRecoveryAction::Replay => {
             let replay = writer
                 .todoist_completion_for_replay(uuid, fresh.readback(&local), now())?
@@ -288,7 +346,7 @@ fn recover_at(
             // A failed replay says nothing about the original outcome.
             finish_send(
                 input,
-                &writer,
+                writer,
                 &local,
                 &replay,
                 acknowledged(uuid, &result),
@@ -687,6 +745,19 @@ fn active_descendants(tasks: &[Task], target: &SyncTarget, task_id: &str) -> Chi
 }
 
 impl Remote {
+    pub(super) fn recovery_observation(&self, local: &Local) -> CompletionRecoveryObservation {
+        let todoist = self.todoist_observation(local);
+        let task = todoist.current.task_context().map(|(task, _, _)| task);
+        CompletionRecoveryObservation {
+            notion_database_id: self.notion.database_id.clone(),
+            notion_status: self.notion.status.clone(),
+            todoist: super::observation::observe_todoist(Some(&todoist.current), false),
+            completed_at: task.and_then(|task| task.completed_at),
+            parent_id: task.and_then(|task| task.parent_id.clone()),
+            section_id: task.and_then(|task| task.section_id.clone()),
+        }
+    }
+
     fn notion_observation(&self) -> NotionObservation<'_> {
         NotionObservation {
             page_id: &self.notion.page_id,

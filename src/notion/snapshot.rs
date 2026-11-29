@@ -148,6 +148,15 @@ impl NotionClient {
         target: &NotionTarget,
         read_properties: &AssignmentReadProperties,
     ) -> Result<NotionAssignmentSnapshot, NotionError> {
+        self.read_assignment_snapshot_with_parent(target, read_properties)
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    pub(crate) fn read_assignment_snapshot_with_parent(
+        &self,
+        target: &NotionTarget,
+        read_properties: &AssignmentReadProperties,
+    ) -> Result<(NotionAssignmentSnapshot, String), NotionError> {
         let (assignments_id, courses_id) = target.assignment_and_course_ids()?;
         let properties = &target.properties;
         let fields = properties.fields().into_iter().chain([
@@ -265,11 +274,14 @@ impl NotionClient {
             }
         }
         assignments.sort_unstable_by(|left, right| left.page_id.cmp(&right.page_id));
-        Ok(NotionAssignmentSnapshot {
-            assignments_data_source_id: assignments_id,
-            courses_data_source_id: courses_id,
-            assignments,
-        })
+        Ok((
+            NotionAssignmentSnapshot {
+                assignments_data_source_id: assignments_id,
+                courses_data_source_id: courses_id,
+                assignments,
+            },
+            assignments_database,
+        ))
     }
 }
 

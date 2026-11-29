@@ -27,6 +27,8 @@ use super::{
     },
 };
 
+pub mod execution;
+
 pub const POLICY_VERSION: &str = "integrated-sync-v1";
 
 pub struct IntegratedPlanInput<'a> {
@@ -54,7 +56,7 @@ pub struct TodoistDetailObservation<'a> {
     pub section_verified: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct IntegratedLimits {
     pub metadata: ChangeLimits,
     pub completion: CompletionLimits,
@@ -83,13 +85,14 @@ impl IntegratedPlan {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct IntegratedEntry {
     pub page_id: String,
     pub task_id: Option<String>,
     pub baseline: Option<Agreement>,
     pub notion: Observation,
     pub todoist: Option<TodoistEvidence>,
+    #[serde(skip)]
     pub history: Vec<CompletionEvidence>,
     pub action: IntegratedAction,
     pub held_fields: Vec<HeldField>,
@@ -97,14 +100,14 @@ pub struct IntegratedEntry {
 }
 
 /// Semantic baseline values. StateStore keeps the read times for freshness checks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Agreement {
     pub state: CompletionState,
     pub notion_option_id: String,
     pub todoist_completed_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum DetailReason {
     MissingFromActiveList,
     MissingBaseline,
@@ -113,7 +116,7 @@ pub enum DetailReason {
     UncertainCurrentState,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct TodoistEvidence {
     pub current: Observation,
     pub completed_at: Option<DateTime<Utc>>,
@@ -128,7 +131,7 @@ pub struct TodoistEvidence {
     pub detail_reasons: Vec<DetailReason>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub enum IntegratedAction {
     CreateTodoist(CreateFields),
     UpdateTodoist(Box<UpdateFields>),
@@ -145,7 +148,7 @@ pub enum IntegratedAction {
     Held(IntegratedHold),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub enum IntegratedHold {
     Metadata(HoldReason),
     MetadataFields,
@@ -153,7 +156,7 @@ pub enum IntegratedHold {
     NotionCompletionTargetMissing,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct RecoveryIntent {
     pub uuid: String,
     pub state: IntentState,
@@ -165,7 +168,7 @@ pub struct RecoveryIntent {
 
 /// Recovery work to hand to the corresponding existing recovery planner. The
 /// saved intent establishes what to reconcile, with no send or replay decision.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub enum RecoveryOperation {
     Metadata {
         intent: IntentOperation,
@@ -180,7 +183,7 @@ pub enum RecoveryOperation {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub enum ApprovalScope {
     MetadataWrite,
     CompleteTodoist,

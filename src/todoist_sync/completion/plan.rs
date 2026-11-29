@@ -50,13 +50,13 @@ pub struct BaselineRecord<'a> {
     pub state: CompletionState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct CompletionLimits {
     pub to_todoist: usize,
     pub to_notion: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum CompletionSide {
     Notion,
     Todoist,
@@ -69,13 +69,13 @@ pub struct CompletionPair {
     pub todoist: CompletionState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct CompletionExpectation {
     pub before: CompletionPair,
     pub after: CompletionPair,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Hold {
     NotionObservation,
     TodoistObservation,
@@ -136,7 +136,7 @@ pub struct CompletionCounts {
     pub recovery_first: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ExceededCompletionLimit {
     pub direction: CompletionSide,
     pub planned: usize,
@@ -161,7 +161,7 @@ impl CompletionPlan {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum CompletionPlanError {
     InvalidInput,
     ScopeMismatch,

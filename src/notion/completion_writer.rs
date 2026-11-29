@@ -61,6 +61,11 @@ impl<'a> NotionCompletionWriter<'a> {
         &self.target
     }
 
+    pub(crate) fn verify_identity(&self) -> Result<(), NotionError> {
+        self.client.require_api_write_origin()?;
+        self.client.verify_bot(&self.target.writer_bot_id)
+    }
+
     pub(crate) fn observe(
         &self,
         page_id: &str,
@@ -73,8 +78,7 @@ impl<'a> NotionCompletionWriter<'a> {
         {
             return Err(NotionError::Configuration);
         }
-        self.client.require_api_write_origin()?;
-        self.client.verify_bot(&self.target.writer_bot_id)?;
+        self.verify_identity()?;
         let observation = self.client.read_scoped_assignment_completion(
             &self.target.data_source_id,
             Some(&self.target.parent_database_id),

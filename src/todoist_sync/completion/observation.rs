@@ -20,7 +20,7 @@ pub enum Read<T> {
     Failed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum ReadFailure {
     Incomplete,
     Failed,
@@ -235,7 +235,7 @@ fn active_agrees(detail: &Task, row: &Task) -> bool {
         && is_recurring(row) == is_recurring(detail)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Children {
     /// Verified across the relevant task tree, including completed children.
     Absent,
@@ -257,28 +257,28 @@ impl Children {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum OutOfScope {
     Moved,
     Deleted,
     Archived,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Unknown {
     Missing,
     NotFound,
     Unclassified,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum EvidenceKind {
     NotionStatus { option_id: String },
     TodoistActive,
     TodoistVerifiedComplete,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum Observation {
     Confirmed {
         state: CompletionState,

@@ -223,7 +223,7 @@ impl NotionClient {
         Ok(())
     }
 
-    pub(super) fn workspace_bot_id(&self) -> Result<String, NotionError> {
+    pub(crate) fn workspace_bot_id(&self) -> Result<String, NotionError> {
         let user: Value = self.read(|| self.request(Method::GET, "/v1/users/me", &[]))?;
         let owner = &user["bot"]["owner"];
         if user["object"] != "user"

@@ -1,9 +1,9 @@
 //! Completion observations, planning, and application for owned assignment bindings.
 
-mod notion_apply;
+pub(super) mod notion_apply;
 mod observation;
 mod plan;
-mod todoist_apply;
+pub(super) mod todoist_apply;
 
 pub(super) use observation::observe_notion;
 pub(super) use plan::exceeded_completion_limits;
@@ -24,8 +24,9 @@ pub use plan::{
     plan_completion,
 };
 pub use todoist_apply::{
-    CompletionApplyError, CompletionOutcome, CompletionSafety, CompletionSafetyCheck,
-    CompletionSafetyVerifier, TodoistCompletionInput, TodoistCompletionOutcome,
-    TodoistCompletionProposal, TodoistRecoveryAction, TodoistRecoveryProposal,
-    apply_todoist_completion, preview_todoist_completion, recover_todoist_completion,
+    CompletionApplyError, CompletionOutcome, CompletionRecoveryObservation, CompletionSafety,
+    CompletionSafetyCheck, CompletionSafetyVerifier, TodoistCompletionInput,
+    TodoistCompletionOutcome, TodoistCompletionProposal, TodoistRecoveryAction,
+    TodoistRecoveryProposal, apply_todoist_completion, preview_todoist_completion,
+    recover_todoist_completion,
 };

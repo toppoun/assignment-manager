@@ -17,6 +17,9 @@ use crate::{
 
 use super::*;
 
+#[path = "../integrated/execution/tests.rs"]
+mod integrated_tests;
+
 const ACCOUNT: &str = "12345";
 const PROJECT: &str = todoist_mock::PROJECT;
 const SYNC: &str = "/api/v1/sync";
@@ -173,6 +176,13 @@ impl Script {
                         (task_id, Some(command["temp_id"].as_str().unwrap()))
                     }
                     "item_update" => (args["id"].as_str().unwrap(), None),
+                    "item_complete" => {
+                        let task_id = args["id"].as_str().unwrap();
+                        let task = remote.tasks.get_mut(task_id).unwrap();
+                        task["checked"] = json!(true);
+                        task["completed_at"] = json!("2026-11-28T02:05:00Z");
+                        (task_id, None)
+                    }
                     other => panic!("unexpected command {other}"),
                 };
                 let task = remote.tasks.get_mut(task_id).unwrap();

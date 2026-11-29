@@ -1,0 +1,589 @@
+use std::{fs, path::PathBuf, time::SystemTime};
+
+use aws_lc_rs::digest::{SHA256, digest};
+use serde::Serialize;
+
+use crate::{
+    notion::NotionCompletionTarget,
+    todoist::{TaskDetail, TodoistError},
+    todoist_sync::{
+        TodoistSnapshot,
+        apply::{ChangeKind, Observation as MetadataObservation, RecoveryDecision, RecoveryHold},
+        completion::{
+            CompletionSafety, CompletionSafetyCheck, NotionCurrent, NotionObservation, Read,
+            exceeded_completion_limits,
+        },
+        integrated::{
+            Agreement, IntegratedLimits, IntegratedPlanInput, TodoistDetailObservation,
+            plan_integrated,
+        },
+        plan::exceeded_limits,
+        recovery,
+        state::{CompletionReadback, DATABASE_NAME, IntegratedState, IntentOperation},
+    },
+};
+
+use super::*;
+
+const HASH_VERSION: &str = "todoist-integrated-v1";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntegratedPlanHash(String);
+
+impl IntegratedPlanHash {
+    pub fn parse(value: &str) -> Option<Self> {
+        let (version, hex) = value.split_once(':')?;
+        (version == HASH_VERSION
+            && hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        .then(|| Self(value.into()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn from_payload(payload: &impl Serialize) -> Result<Self, IntegratedBlock> {
+        let mut bytes = HASH_VERSION.as_bytes().to_vec();
+        bytes.push(0);
+        serde_json::to_writer(&mut bytes, payload).map_err(|_| IntegratedBlock::Encoding)?;
+        let check: String = digest(&SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(Self(format!("{HASH_VERSION}:{check}")))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RecoveryDisposition {
+    Metadata(RecoveryDecision),
+    Todoist(TodoistRecoveryAction),
+    Notion(NotionRecoveryAction),
+    CompletionReadFailed(CompletionApplyError),
+    NotionWriterMissing,
+}
+
+impl RecoveryDisposition {
+    pub(super) fn ready(self) -> bool {
+        matches!(
+            self,
+            Self::Metadata(RecoveryDecision::Readback | RecoveryDecision::Send(_))
+                | Self::Todoist(
+                    TodoistRecoveryAction::Readback
+                        | TodoistRecoveryAction::FirstSend
+                        | TodoistRecoveryAction::Replay
+                )
+                | Self::Notion(NotionRecoveryAction::Readback | NotionRecoveryAction::FirstSend)
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Revocation {
+    pub page_id: String,
+    pub task_id: String,
+    pub before: BTreeSet<String>,
+    pub retained: BTreeSet<String>,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+pub(super) struct Identity {
+    database: (PathBuf, SystemTime),
+    policy: String,
+    notion_reader: String,
+    pub(super) notion_parent: String,
+    notion_writer: Option<NotionCompletionTarget>,
+    todoist_account: String,
+}
+
+pub(super) struct Capture {
+    pub(super) identity: Identity,
+    pub(super) preview: IntegratedPreview,
+    pub(super) active_ids: BTreeSet<String>,
+    shared: MetadataObservation,
+    shared_at: DateTime<Utc>,
+    details: BTreeMap<String, DetailRead>,
+}
+
+struct DetailRead {
+    response: Result<TaskDetail, TodoistError>,
+    observed_at: DateTime<Utc>,
+    safety: CompletionSafety,
+}
+
+impl Capture {
+    pub(super) fn read(
+        input: IntegratedApplyInput<'_>,
+        store: &StateStore,
+        now: &impl Fn() -> DateTime<Utc>,
+    ) -> Result<Self, IntegratedBlock> {
+        let local = store
+            .integrated_plan_state()
+            .map_err(IntegratedBlock::State)?;
+        let shared_at = now();
+        let shared = MetadataObservation::read(&input.metadata, store.target())
+            .map_err(IntegratedBlock::Metadata)?;
+        let identity = read_identity(input, &shared)?;
+        let active_ids = shared.tasks.iter().map(|task| task.id.clone()).collect();
+        let preliminary = make_plan(input, &local, &shared, &[])?;
+        let mut details = BTreeMap::new();
+        for entry in &preliminary.entries {
+            if !entry
+                .todoist
+                .as_ref()
+                .is_some_and(|task| !task.detail_reasons.is_empty())
+            {
+                continue;
+            }
+            let task_id = entry
+                .task_id
+                .as_deref()
+                .expect("detail reads require an owned task");
+            let observed_at = now();
+            if observed_at < shared_at {
+                return Err(IntegratedBlock::Completion(
+                    CompletionApplyError::ClockReversed,
+                ));
+            }
+            let response = input
+                .metadata
+                .todoist
+                .task_detail(&shared.project.id, task_id);
+            let safety = match (
+                input.safety,
+                response
+                    .as_ref()
+                    .ok()
+                    .and_then(|detail| detail.task.as_ref()),
+            ) {
+                (Some(verifier), Some(task))
+                    if task.user_id == shared.account.id
+                        && !task.is_deleted
+                        && task.parent_id.is_none()
+                        && !task.due.as_ref().is_some_and(|due| due.is_recurring) =>
+                {
+                    let first_possible_send_at = match &entry.action {
+                        IntegratedAction::Recover(intent) => intent.first_possible_send_at,
+                        _ => None,
+                    };
+                    verifier.verify(CompletionSafetyCheck {
+                        target: store.target(),
+                        page_id: &entry.page_id,
+                        task_id,
+                        section_id: task.section_id.as_deref(),
+                        first_possible_send_at,
+                        checked_at: now(),
+                    })
+                }
+                _ => CompletionSafety::default(),
+            };
+            details.insert(
+                task_id.to_owned(),
+                DetailRead {
+                    response,
+                    observed_at,
+                    safety,
+                },
+            );
+        }
+        let detail_observations: Vec<_> = details
+            .iter()
+            .map(|(id, detail)| TodoistDetailObservation {
+                task_id: id,
+                detail: detail.response.as_ref().map_err(|error| *error),
+                children: detail.safety.children,
+                section_verified: detail.safety.section_verified,
+            })
+            .collect();
+        let plan = if details.is_empty() {
+            preliminary
+        } else {
+            make_plan(input, &local, &shared, &detail_observations)?
+        };
+        let recovery = recovery_decisions(input, store, &shared, &local, &plan, now);
+        let selected_recovery = recovery
+            .iter()
+            .find(|(_, decision)| decision.ready())
+            .map(|(id, _)| id.clone());
+        let label_revocations = label_revocations(&local, &plan);
+        let phase = if !recovery.is_empty() {
+            IntegratedPhase::Recovery
+        } else if !label_revocations.is_empty()
+            || plan.entries.iter().any(|entry| {
+                matches!(
+                    entry.action,
+                    IntegratedAction::InitializeBaseline(_) | IntegratedAction::UpdateBaseline(_)
+                )
+            })
+        {
+            IntegratedPhase::LocalState
+        } else if plan
+            .entries
+            .iter()
+            .any(|entry| entry.action.approval_scope().is_some())
+        {
+            IntegratedPhase::NewWrites
+        } else {
+            IntegratedPhase::Unchanged
+        };
+        let required_scopes = match phase {
+            IntegratedPhase::Recovery => plan
+                .entries
+                .iter()
+                .filter(|entry| Some(&entry.page_id) == selected_recovery.as_ref())
+                .filter_map(|entry| entry.action.approval_scope())
+                .collect(),
+            IntegratedPhase::NewWrites => plan
+                .entries
+                .iter()
+                .filter_map(|entry| entry.action.approval_scope())
+                .collect(),
+            IntegratedPhase::LocalState if !label_revocations.is_empty() => {
+                BTreeSet::from([ApprovalScope::MetadataWrite])
+            }
+            _ => BTreeSet::new(),
+        };
+        let (recovery_metadata_limits, recovery_completion_limits) =
+            recovery_limits(&plan, recovery.values().copied());
+        let bindings: BTreeMap<_, _> = local
+            .state
+            .bindings
+            .iter()
+            .map(|binding| {
+                (
+                    binding.page_id.as_str(),
+                    (binding.task_id.as_str(), &binding.managed),
+                )
+            })
+            .collect();
+        let hash = IntegratedPlanHash::from_payload(&(
+            &identity,
+            &plan.target,
+            plan.policy_version,
+            &plan.notion_status_property_id,
+            &plan.limits,
+            plan.project_capacity,
+            &active_ids,
+            &bindings,
+            &plan.entries,
+            &plan.exceeded_metadata_limits,
+            &plan.exceeded_completion_limits,
+            &recovery,
+            &recovery_metadata_limits,
+            &recovery_completion_limits,
+            (
+                &label_revocations,
+                phase,
+                &selected_recovery,
+                &required_scopes,
+            ),
+        ))?;
+        Ok(Self {
+            identity,
+            preview: IntegratedPreview {
+                plan,
+                hash,
+                phase,
+                recovery,
+                selected_recovery,
+                required_scopes,
+                recovery_metadata_limits,
+                recovery_completion_limits,
+                label_revocations,
+            },
+            active_ids,
+            shared,
+            shared_at,
+            details,
+        })
+    }
+
+    /// The shared snapshot validates the Notion page and parent. Completion
+    /// baseline work additionally requires a reconciled individual Todoist GET.
+    pub(super) fn agree(
+        &self,
+        writer: &StateWriter,
+        entry: &IntegratedEntry,
+        agreement: &Agreement,
+    ) -> Result<(), IntegratedBlock> {
+        let task_id = entry
+            .task_id
+            .as_deref()
+            .ok_or(IntegratedBlock::PlanChanged)?;
+        let detail = self
+            .details
+            .get(task_id)
+            .ok_or(IntegratedBlock::PlanChanged)?;
+        let row = self.shared.tasks.iter().find(|task| task.id == task_id);
+        writer
+            .agree_completion(CompletionReadback {
+                target: writer.read().target(),
+                notion: NotionObservation {
+                    page_id: &entry.page_id,
+                    current: NotionCurrent::Status {
+                        state: agreement.state,
+                        option_id: &agreement.notion_option_id,
+                    },
+                },
+                notion_observed_at: self.shared_at,
+                todoist_task_id: task_id,
+                todoist_detail: detail.response.as_ref().map_err(|error| *error),
+                todoist_detail_observed_at: detail.observed_at,
+                todoist_active_entry: Read::Complete(row),
+                todoist_active_observed_at: self.shared_at,
+                children: detail.safety.children,
+                section_verified: detail.safety.section_verified,
+            })
+            .map_err(IntegratedBlock::State)
+    }
+}
+
+fn read_identity(
+    input: IntegratedApplyInput<'_>,
+    shared: &MetadataObservation,
+) -> Result<Identity, IntegratedBlock> {
+    let metadata = input.metadata;
+    let policy = apply::policy_fingerprint(
+        metadata.target,
+        metadata.notion_target,
+        metadata.notion_properties,
+        metadata.settings,
+        metadata.limits,
+    )
+    .map_err(IntegratedBlock::Metadata)?;
+    let path = fs::canonicalize(metadata.state_directory.join(DATABASE_NAME))
+        .map_err(|_| IntegratedBlock::State(StateError::Io))?;
+    let created = fs::metadata(&path)
+        .and_then(|metadata| metadata.created())
+        .map_err(|_| IntegratedBlock::State(StateError::Io))?;
+    let notion_reader = metadata
+        .notion
+        .workspace_bot_id()
+        .map_err(IntegratedBlock::Notion)?;
+    let notion_writer = input
+        .notion_writer
+        .map(|writer| {
+            writer.verify_identity().map_err(IntegratedBlock::Notion)?;
+            if writer.target().parent_database_id != shared.notion_parent {
+                return Err(IntegratedBlock::PlanChanged);
+            }
+            Ok(writer.target().clone())
+        })
+        .transpose()?;
+    Ok(Identity {
+        database: (path, created),
+        policy,
+        notion_reader,
+        notion_parent: shared.notion_parent.clone(),
+        notion_writer,
+        todoist_account: shared.account.id.clone(),
+    })
+}
+
+fn make_plan(
+    input: IntegratedApplyInput<'_>,
+    local: &IntegratedState,
+    shared: &MetadataObservation,
+    details: &[TodoistDetailObservation<'_>],
+) -> Result<IntegratedPlan, IntegratedBlock> {
+    plan_integrated(IntegratedPlanInput {
+        target: &local.state.target,
+        notion: Some(&shared.notion),
+        todoist: Some(TodoistSnapshot {
+            account: &shared.account,
+            project: &shared.project,
+            active_tasks: &shared.tasks,
+            confirmed_moves: &[],
+        }),
+        todoist_details: details,
+        history: None,
+        local,
+        settings: input.metadata.settings,
+        notion_properties: input.metadata.notion_properties,
+        notion_completion_target: input.notion_writer.map(NotionCompletionWriter::target),
+        limits: IntegratedLimits {
+            metadata: input.metadata.limits,
+            completion: input.completion_limits,
+        },
+    })
+    .map_err(IntegratedBlock::Plan)
+}
+
+fn label_revocations(local: &IntegratedState, plan: &IntegratedPlan) -> Vec<Revocation> {
+    let bindings: BTreeMap<_, _> = local
+        .state
+        .bindings
+        .iter()
+        .map(|binding| (binding.page_id.as_str(), binding))
+        .collect();
+    plan.entries
+        .iter()
+        .filter_map(|entry| {
+            let retained = entry.observed_managed_labels.as_ref()?;
+            let binding = bindings.get(entry.page_id.as_str())?;
+            (retained != &binding.managed.labels).then(|| Revocation {
+                page_id: entry.page_id.clone(),
+                task_id: binding.task_id.clone(),
+                before: binding.managed.labels.clone(),
+                retained: retained.clone(),
+            })
+        })
+        .collect()
+}
+
+fn recovery_decisions(
+    input: IntegratedApplyInput<'_>,
+    store: &StateStore,
+    shared: &MetadataObservation,
+    local: &IntegratedState,
+    plan: &IntegratedPlan,
+    now: &impl Fn() -> DateTime<Utc>,
+) -> BTreeMap<String, RecoveryDisposition> {
+    let metadata: BTreeMap<_, _> = local
+        .metadata_intents
+        .iter()
+        .map(|intent| (intent.uuid(), intent))
+        .collect();
+    plan.entries
+        .iter()
+        .filter_map(|entry| {
+            let IntegratedAction::Recover(intent) = &entry.action else {
+                return None;
+            };
+            let decision = match &intent.operation {
+                RecoveryOperation::Metadata { .. } => {
+                    let saved = metadata[intent.uuid.as_str()];
+                    let decision = if saved.state() == IntentState::RemoteSucceeded {
+                        RecoveryDecision::Readback
+                    } else if !metadata_recovery_allowed(entry, saved.operation()) {
+                        RecoveryDecision::Hold(RecoveryHold::CurrentPlanDiffers)
+                    } else {
+                        match recovery::recheck(
+                            saved,
+                            shared,
+                            &local.state,
+                            input.metadata.settings,
+                            now(),
+                        ) {
+                            Ok(kind) => RecoveryDecision::Send(kind),
+                            Err(reason) => RecoveryDecision::Hold(reason),
+                        }
+                    };
+                    RecoveryDisposition::Metadata(decision)
+                }
+                RecoveryOperation::Completion {
+                    intent: CompletionOperation::ToTodoist,
+                    ..
+                } => {
+                    match todoist_apply::preview_recovery(
+                        &input.todoist_completion(&entry.page_id),
+                        store,
+                        &intent.uuid,
+                        now,
+                    ) {
+                        Ok((action, observation)) => checked_recovery(
+                            entry,
+                            shared,
+                            RecoveryDisposition::Todoist(action),
+                            &observation,
+                        ),
+                        Err(error) => RecoveryDisposition::CompletionReadFailed(error),
+                    }
+                }
+                RecoveryOperation::Completion {
+                    intent: CompletionOperation::ToNotion { .. },
+                    ..
+                } => match input.notion_completion(&entry.page_id) {
+                    Some(completion) => {
+                        match notion_apply::preview_recovery(&completion, store, &intent.uuid, now)
+                        {
+                            Ok((action, observation)) => checked_recovery(
+                                entry,
+                                shared,
+                                RecoveryDisposition::Notion(action),
+                                &observation,
+                            ),
+                            Err(error) => RecoveryDisposition::CompletionReadFailed(error),
+                        }
+                    }
+                    None => RecoveryDisposition::NotionWriterMissing,
+                },
+            };
+            Some((entry.page_id.clone(), decision))
+        })
+        .collect()
+}
+
+fn checked_recovery(
+    entry: &IntegratedEntry,
+    shared: &MetadataObservation,
+    decision: RecoveryDisposition,
+    observation: &CompletionRecoveryObservation,
+) -> RecoveryDisposition {
+    if decision.ready() && !matches_recovery_observation(entry, &shared.notion_parent, observation)
+    {
+        RecoveryDisposition::CompletionReadFailed(CompletionApplyError::Changed)
+    } else {
+        decision
+    }
+}
+
+fn metadata_recovery_allowed(entry: &IntegratedEntry, operation: &IntentOperation) -> bool {
+    matches!(
+        entry.notion,
+        Observation::Confirmed {
+            state: CompletionState::Incomplete,
+            ..
+        }
+    ) && match operation {
+        IntentOperation::Create { .. } => entry.task_id.is_none(),
+        IntentOperation::Update { .. } => {
+            entry
+                .baseline
+                .as_ref()
+                .is_some_and(|baseline| baseline.state == CompletionState::Incomplete)
+                && entry.todoist.as_ref().is_some_and(|task| {
+                    matches!(
+                        task.current,
+                        Observation::Confirmed {
+                            state: CompletionState::Incomplete,
+                            ..
+                        }
+                    )
+                })
+        }
+    }
+}
+
+fn recovery_limits(
+    plan: &IntegratedPlan,
+    recovery: impl Iterator<Item = RecoveryDisposition>,
+) -> (
+    Vec<crate::todoist_sync::ExceededLimit>,
+    Vec<crate::todoist_sync::completion::ExceededCompletionLimit>,
+) {
+    let (mut create, mut update, mut todoist, mut notion) = (0, 0, 0, 0);
+    for decision in recovery {
+        match decision {
+            RecoveryDisposition::Metadata(RecoveryDecision::Send(ChangeKind::Create)) => {
+                create += 1
+            }
+            RecoveryDisposition::Metadata(RecoveryDecision::Send(ChangeKind::Update)) => {
+                update += 1
+            }
+            RecoveryDisposition::Todoist(
+                TodoistRecoveryAction::FirstSend | TodoistRecoveryAction::Replay,
+            ) => todoist += 1,
+            RecoveryDisposition::Notion(NotionRecoveryAction::FirstSend) => notion += 1,
+            _ => {}
+        }
+    }
+    (
+        exceeded_limits(create, update, plan.active_tasks, plan.limits.metadata),
+        exceeded_completion_limits(todoist, notion, plan.limits.completion),
+    )
+}

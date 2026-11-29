@@ -50,7 +50,7 @@ struct CompletedPage {
 }
 
 /// A sanitized error. No remote messages, response bodies, or credentials are retained.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum TodoistError {
     Configuration,
     InvalidInput,
