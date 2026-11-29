@@ -125,6 +125,8 @@ assignment-manager --config .\todoist.synthetic.json sync todoist --recover --ex
 
 ## 障害復旧とバックアップ
 
+`state_journal_recovery_required` は、読み取り専用の `--status` や `--dry-run` では SQLite のロールバックができないことを示します。既存の `--disable-writes` で API 接続なしにローカル回復と承認解除ができます。`--apply` と `--recover` も SQLite が回復を要求した場合だけ Writer ロックの下で回復し、その後に通常のハッシュ・承認・復旧条件を確認します。DB と journal の保全、再試行条件、停止条件は復旧ガイドに従ってください。 [hot rollback journal からの復旧](TODOIST-STATE-RECOVERY.md#異常終了後に-hot-rollback-journal-が残った場合)
+
 1. 適用を止め、`--disable-writes` で承認を解除します。DB を開けない場合は全接続を停止した上で、承認ファイルを隔離します。
 2. [バックアップ・復旧手順](TODOIST-STATE-RECOVERY.md) に沿い、別ディレクトリで復元を確認します。承認ファイルは復元対象から除外します。
 3. バックアップ以降の書き込みと UUID を照合します。未解決操作は元の意図を保持し、対象を確認しながら復旧します。

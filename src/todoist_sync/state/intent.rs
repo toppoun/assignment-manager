@@ -20,6 +20,11 @@ use super::{
     valid_todoist_id,
 };
 
+#[cfg(test)]
+use crate::todoist_sync::process_checkpoint::{
+    Checkpoint, CommitBoundary, IntentTable, before_commit, reached,
+};
+
 const REPLAY_WINDOW: TimeDelta = TimeDelta::days(13);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,7 +297,17 @@ impl StateWriter {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'prepared')",
             params![uuid, page_id, kind, temp_id, task_id, encode(&operation)?, command_json, prepared_at],
         ).map_err(sql_error)?;
-        tx.commit().map_err(sql_error)
+        #[cfg(test)]
+        let probe = before_commit(&tx, CommitBoundary::Prepared, IntentTable::Metadata, uuid);
+        let commit = tx.commit();
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            probe.record(&commit);
+        }
+        commit.map_err(sql_error)?;
+        #[cfg(test)]
+        reached(Checkpoint::Prepared);
+        Ok(())
     }
 
     /// Commit the first possible send before handing the caller the command.
@@ -315,7 +330,21 @@ impl StateWriter {
             params![uuid, first],
         )
         .map_err(sql_error)?;
-        tx.commit().map_err(sql_error)?;
+        #[cfg(test)]
+        let probe = before_commit(
+            &tx,
+            CommitBoundary::MayHaveSent,
+            IntentTable::Metadata,
+            uuid,
+        );
+        let commit = tx.commit();
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            probe.record(&commit);
+        }
+        commit.map_err(sql_error)?;
+        #[cfg(test)]
+        reached(Checkpoint::MayHaveSent);
         record.state = IntentState::MayHaveSent;
         record.first_possible_send_at = Some(at);
         Ok(FirstSend {
@@ -361,6 +390,8 @@ impl StateWriter {
         result: &CommandResult,
         at: DateTime<Utc>,
     ) -> Result<(), StateError> {
+        #[cfg(test)]
+        reached(Checkpoint::BeforeReceipt);
         let received_at = timestamp(at)?;
         let tx = self.store.conn.unchecked_transaction().map_err(sql_error)?;
         let record = find_intent(&tx, self.store.target(), &result.uuid)?;
@@ -406,7 +437,22 @@ impl StateWriter {
             "UPDATE intents SET state='remote_succeeded', remote_task_id=?2, remote_success_at=?3 WHERE uuid=?1",
             params![record.uuid, task_id, received_at],
         ).map_err(sql_error)?;
-        tx.commit().map_err(sql_error)
+        #[cfg(test)]
+        let probe = before_commit(
+            &tx,
+            CommitBoundary::RemoteSucceeded,
+            IntentTable::Metadata,
+            &result.uuid,
+        );
+        let commit = tx.commit();
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            probe.record(&commit);
+        }
+        commit.map_err(sql_error)?;
+        #[cfg(test)]
+        reached(Checkpoint::AfterReceipt);
+        Ok(())
     }
 
     /// Check the fresh task against every sent field before advancing baselines.
@@ -442,7 +488,17 @@ impl StateWriter {
             params![uuid, confirmed_at],
         )
         .map_err(sql_error)?;
-        tx.commit().map_err(sql_error)
+        #[cfg(test)]
+        let probe = before_commit(&tx, CommitBoundary::Confirmed, IntentTable::Metadata, uuid);
+        let commit = tx.commit();
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            probe.record(&commit);
+        }
+        commit.map_err(sql_error)?;
+        #[cfg(test)]
+        reached(Checkpoint::Confirmed);
+        Ok(())
     }
 }
 

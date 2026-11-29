@@ -17,7 +17,7 @@ mod completion_commands;
 mod probe;
 mod write_probe;
 
-const TOKEN: &str = "synthetic-todoist-credential";
+pub(crate) const TOKEN: &str = "synthetic-todoist-credential";
 pub(crate) const PROJECT: &str = "ProjectABC";
 const UUID_A: &str = "00000000-0000-4000-8000-000000000001";
 const UUID_B: &str = "00000000-0000-4000-8000-000000000002";
@@ -29,11 +29,11 @@ pub(crate) struct Request {
     pub(crate) method: String,
     pub(crate) url: Url,
     headers: HashMap<String, String>,
-    body: String,
+    pub(crate) body: String,
 }
 
 impl Request {
-    fn read(stream: &mut TcpStream) -> Self {
+    pub(crate) fn read(stream: &mut TcpStream) -> Self {
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -53,7 +53,6 @@ impl Request {
             let (key, value) = line.split_once(':').unwrap();
             headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
         }
-        assert_eq!(headers["authorization"], format!("Bearer {TOKEN}"));
         let length = headers
             .get("content-length")
             .map_or(0, |size| size.parse().unwrap());
@@ -65,6 +64,10 @@ impl Request {
             headers,
             body: String::from_utf8(body).unwrap(),
         }
+    }
+
+    pub(crate) fn authenticates(&self, token: &str) -> bool {
+        self.headers["authorization"] == format!("Bearer {token}")
     }
 
     pub(crate) fn query(&self) -> HashMap<String, String> {
@@ -148,6 +151,7 @@ fn mock_with_timeout(script: Vec<Exchange>, timeout: Duration) -> (TodoistClient
             };
             stream.set_nonblocking(false).unwrap();
             let request = Request::read(&mut stream);
+            assert!(request.authenticates(TOKEN));
             exchange(request, stream);
         }
         let _ = receiver.recv_timeout(Duration::from_secs(5));

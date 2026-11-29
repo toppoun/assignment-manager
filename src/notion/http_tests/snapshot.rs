@@ -26,7 +26,7 @@ pub(crate) fn assignment_schema() -> Value {
     schema
 }
 
-fn course_schema() -> Value {
+pub(crate) fn course_schema() -> Value {
     source(
         C,
         C_DB,

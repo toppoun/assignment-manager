@@ -72,6 +72,63 @@ struct Remote {
     receipts: BTreeMap<String, (Value, Value)>,
 }
 
+impl Remote {
+    fn apply_command(&mut self, command: &Value) -> Value {
+        let uuid = command["uuid"].as_str().unwrap();
+        if let Some((sent, receipt)) = self.receipts.get(uuid) {
+            assert_eq!(command, sent, "UUID was reused with a different payload");
+            receipt.clone()
+        } else {
+            let args = command["args"].as_object().unwrap();
+            let (task_id, temp) = match command["type"].as_str().unwrap() {
+                "item_add" => {
+                    assert_eq!(args["project_id"], PROJECT);
+                    let task_id = [TASK, "TaskB", "TaskC"]
+                        .into_iter()
+                        .find(|id| !self.tasks.contains_key(*id))
+                        .expect("fixture task capacity");
+                    let mut task = todoist_mock::task(task_id, Value::Null);
+                    task["priority"] = json!(1);
+                    self.tasks.insert(task_id.into(), task);
+                    (task_id, Some(command["temp_id"].as_str().unwrap()))
+                }
+                "item_update" => (args["id"].as_str().unwrap(), None),
+                "item_complete" => {
+                    let task_id = args["id"].as_str().unwrap();
+                    let task = self.tasks.get_mut(task_id).unwrap();
+                    task["checked"] = json!(true);
+                    task["completed_at"] = json!("2026-11-28T02:05:00Z");
+                    (task_id, None)
+                }
+                other => panic!("unexpected command {other}"),
+            };
+            let task = self.tasks.get_mut(task_id).unwrap();
+            for (name, value) in args {
+                match name.as_str() {
+                    "content" | "description" | "labels" | "priority" => task[name] = value.clone(),
+                    "due" => {
+                        task[name] = if value.is_null() {
+                            Value::Null
+                        } else {
+                            json!({"date": value["date"], "is_recurring": false})
+                        }
+                    }
+                    "id" | "project_id" => {}
+                    "auto_parse_labels" => assert_eq!(value, false),
+                    other => panic!("unexpected field {other}"),
+                }
+            }
+            let mut response = json!({"sync_status":{uuid:"ok"}});
+            if let Some(temp) = temp {
+                response["temp_id_mapping"] = json!({temp:task_id});
+            }
+            self.receipts
+                .insert(uuid.into(), (command.clone(), response.clone()));
+            response
+        }
+    }
+}
+
 enum Effect {
     Success,
     Reject,
@@ -157,61 +214,7 @@ impl Script {
                 reply(stream, &json!({"sync_status":{uuid:{"error_code":20}}}));
                 return;
             }
-            let response = if let Some((sent, receipt)) = remote.receipts.get(uuid) {
-                assert_eq!(&command, sent, "UUID was reused with a different payload");
-                receipt.clone()
-            } else {
-                let args = command["args"].as_object().unwrap();
-                let (task_id, temp) = match command["type"].as_str().unwrap() {
-                    "item_add" => {
-                        assert_eq!(args["project_id"], PROJECT);
-                        let task_id = if remote.tasks.contains_key(TASK) {
-                            "TaskB"
-                        } else {
-                            TASK
-                        };
-                        let mut task = todoist_mock::task(task_id, Value::Null);
-                        task["priority"] = json!(1);
-                        remote.tasks.insert(task_id.into(), task);
-                        (task_id, Some(command["temp_id"].as_str().unwrap()))
-                    }
-                    "item_update" => (args["id"].as_str().unwrap(), None),
-                    "item_complete" => {
-                        let task_id = args["id"].as_str().unwrap();
-                        let task = remote.tasks.get_mut(task_id).unwrap();
-                        task["checked"] = json!(true);
-                        task["completed_at"] = json!("2026-11-28T02:05:00Z");
-                        (task_id, None)
-                    }
-                    other => panic!("unexpected command {other}"),
-                };
-                let task = remote.tasks.get_mut(task_id).unwrap();
-                for (name, value) in args {
-                    match name.as_str() {
-                        "content" | "description" | "labels" | "priority" => {
-                            task[name] = value.clone()
-                        }
-                        "due" => {
-                            task[name] = if value.is_null() {
-                                Value::Null
-                            } else {
-                                json!({"date": value["date"], "is_recurring": false})
-                            }
-                        }
-                        "id" | "project_id" => {}
-                        "auto_parse_labels" => assert_eq!(value, false),
-                        other => panic!("unexpected field {other}"),
-                    }
-                }
-                let mut response = json!({"sync_status":{uuid:"ok"}});
-                if let Some(temp) = temp {
-                    response["temp_id_mapping"] = json!({temp:task_id});
-                }
-                remote
-                    .receipts
-                    .insert(uuid.into(), (command.clone(), response.clone()));
-                response
-            };
+            let response = remote.apply_command(&command);
             if !matches!(effect, Effect::DropAfterApply) {
                 reply(stream, &response);
             }

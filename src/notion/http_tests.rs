@@ -157,6 +157,14 @@ pub(crate) fn mock(script: Vec<Exchange>) -> (NotionClient, MockServer) {
     mock_with_timeout(script, Duration::from_secs(2))
 }
 
+pub(crate) fn loopback_client(
+    address: std::net::SocketAddr,
+    token: &str,
+    timeout: Duration,
+) -> NotionClient {
+    NotionClient::for_mock(address, token, timeout).unwrap()
+}
+
 fn mock_with_timeout(script: Vec<Exchange>, timeout: Duration) -> (NotionClient, MockServer) {
     serve(TcpListener::bind("127.0.0.1:0").unwrap(), script, timeout)
 }

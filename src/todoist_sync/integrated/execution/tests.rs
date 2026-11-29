@@ -27,6 +27,9 @@ use crate::{
 
 use super::*;
 
+#[path = "crash_tests.rs"]
+mod crash_tests;
+
 const BOT: &str = "00000000-0000-4000-8000-000000000099";
 const OTHER_BOT: &str = "00000000-0000-4000-8000-000000000098";
 const PARENT: &str = "00000000-0000-4000-8000-000000000002";

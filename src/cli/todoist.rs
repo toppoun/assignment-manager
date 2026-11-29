@@ -144,6 +144,7 @@ impl Failure {
                 exit: 4,
             },
             StateError::MissingDatabase => Self::blocked("state_missing"),
+            StateError::JournalRecoveryRequired => Self::blocked("state_journal_recovery_required"),
             StateError::AlreadyInitialized => Self::blocked("already_initialized"),
             StateError::MigrationRequired => Self::blocked("state_migration_required"),
             StateError::ScopeMismatch => Self::blocked("scope_mismatch"),
@@ -368,8 +369,8 @@ fn run(
     writer_client: impl FnOnce(&Settings) -> Result<NotionClient, Failure>,
     confirm: impl FnOnce(&Settings, ApprovalScope) -> bool,
 ) -> Result<Response, Failure> {
-    let read =
-        || StateStore::open_read_only(&config.directory, &config.target).map_err(Failure::state);
+    let open_read_only = || StateStore::open_read_only(&config.directory, &config.target);
+    let read = || open_read_only().map_err(Failure::state);
     let writer =
         || StateStore::open_writer(&config.directory, &config.target).map_err(Failure::state);
     match action {
@@ -485,7 +486,24 @@ fn run(
             ))
         }
         Action::Apply(ref hash) | Action::Recover(ref hash) => {
-            read()?;
+            match open_read_only() {
+                Ok(_) => {}
+                Err(StateError::JournalRecoveryRequired) => {
+                    // SQLite rolls back under the Writer lock before any remote access.
+                    // The regular apply path takes the lock again to review and execute.
+                    let recovered = StateStore::open_writer(&config.directory, &config.target)
+                        .map_err(|error| match error {
+                            StateError::Io
+                            | StateError::Database
+                            | StateError::JournalRecoveryRequired => {
+                                Failure::failed("state_journal_recovery_failed")
+                            }
+                            _ => Failure::state(error),
+                        })?;
+                    drop(recovered);
+                }
+                Err(error) => return Err(Failure::state(error)),
+            }
             reader_bot(config)?;
             let clients = clients(config)?;
             let writer_client = if config.directions.to_notion {

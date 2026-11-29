@@ -43,6 +43,7 @@ const LOCK_NAME: &str = "todoist-state.lock";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum StateError {
+    JournalRecoveryRequired,
     InvalidPath,
     MissingDatabase,
     AlreadyInitialized,
@@ -577,6 +578,11 @@ fn check_active_task(target: &SyncTarget, task: &Task) -> Result<(), StateError>
 
 fn sql_error(error: rusqlite::Error) -> StateError {
     match error {
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK =>
+        {
+            StateError::JournalRecoveryRequired
+        }
         rusqlite::Error::SqliteFailure(code, _) => match code.code {
             ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => StateError::Busy,
             ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => StateError::InvalidDatabase,

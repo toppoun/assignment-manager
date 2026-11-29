@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use super::journal::{database, interrupt_sql, journal_path};
 use super::*;
 
 const A: &str = "00000000-0000-4000-8000-000000000001";
@@ -280,6 +281,230 @@ impl Remote {
 
 fn data_source(id: &str, database: &str, properties: Value) -> Value {
     json!({"object":"data_source","id":id,"in_trash":false,"parent":{"type":"database_id","database_id":database},"properties":properties})
+}
+
+#[test]
+fn cli_hot_journal_create_recovery_requires_review_and_reuses_the_uuid() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = settings(&temp.path().join("synthetic.json"), &config_json());
+    let bridge = Bridge::start();
+    let clients = |config: &Settings| bridge.clients(config);
+    run(Action::Initialize, &config, clients, no_prompt).unwrap();
+    run(
+        Action::Enable(ApprovalScope::MetadataWrite),
+        &config,
+        clients,
+        |_| true,
+    )
+    .unwrap();
+    let preview = || {
+        let (_, review) = run(
+            Action::DryRun { detail: false },
+            &config,
+            clients,
+            no_prompt,
+        )
+        .unwrap();
+        IntegratedPlanHash::parse(review["plan_hash"].as_str().unwrap()).unwrap()
+    };
+    let stale = preview();
+    bridge.remote.lock().unwrap().lose_first_receipt = true;
+    assert_eq!(
+        run(Action::Apply(stale.clone()), &config, clients, no_prompt)
+            .unwrap()
+            .0,
+        5
+    );
+    // Reproduce the durable state at the interrupted receipt transaction, before
+    // the sender had a chance to mark a dropped response Unknown.
+    rusqlite::Connection::open(database(&config))
+        .unwrap()
+        .execute(
+            "UPDATE intents SET state='may_have_sent' WHERE state='unknown'",
+            [],
+        )
+        .unwrap();
+    let store = || StateStore::open_read_only(&config.directory, &config.target).unwrap();
+    let pending = store().pending_intents().unwrap().pop().unwrap();
+    let review = preview();
+    let spill = || {
+        interrupt_sql(
+            &config,
+            "INSERT INTO bindings (page_id, task_id, linked_at)
+             SELECT page_id, 'SyntheticTask', first_possible_send_at FROM intents;
+         UPDATE intents SET state='remote_succeeded', remote_task_id='SyntheticTask',
+                            remote_success_at=first_possible_send_at;",
+        )
+    };
+
+    spill();
+    let (exit, refused) = run(Action::Apply(stale), &config, clients, no_prompt).unwrap();
+    assert_eq!(
+        (exit, refused["error"].as_str()),
+        (2, Some("plan_hash_mismatch"))
+    );
+    assert!(!journal_path(&config).exists());
+    assert!(store().binding(PAGE).unwrap().is_none());
+    let restored = store().intent(pending.uuid()).unwrap();
+    assert_eq!(
+        restored.state(),
+        assignment_manager::todoist_sync::state::IntentState::MayHaveSent
+    );
+    assert_eq!(restored.command_json(), pending.command_json());
+
+    spill();
+    let (exit, refused) =
+        run(Action::Recover(review.clone()), &config, clients, no_prompt).unwrap();
+    assert_eq!(
+        (exit, refused["error"].as_str()),
+        (2, Some("approval_missing"))
+    );
+    assert_eq!(refused["missing_approvals"], json!(["metadata_recovery"]));
+    assert!(!journal_path(&config).exists());
+    let original = bridge.remote.lock().unwrap().commands.clone();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0]["uuid"], pending.uuid());
+    assert_eq!(
+        serde_json::from_str::<Vec<Value>>(pending.command_json()).unwrap(),
+        original
+    );
+
+    run(
+        Action::Enable(ApprovalScope::MetadataRecovery),
+        &config,
+        clients,
+        |_| true,
+    )
+    .unwrap();
+    spill();
+    let (exit, recovered) = run(Action::Recover(review), &config, clients, no_prompt).unwrap();
+    assert_eq!(exit, 0, "{recovered}");
+    assert_eq!(recovered["counts"]["recovered"], 1);
+    assert_eq!(recovered["repreview_required"], true);
+    assert!(!journal_path(&config).exists());
+    assert_eq!(
+        store().binding(PAGE).unwrap().unwrap().task_id,
+        "SyntheticTask"
+    );
+    assert!(store().pending_intents().unwrap().is_empty());
+    assert_eq!(
+        bridge.remote.lock().unwrap().commands,
+        [original[0].clone(), original[0].clone()]
+    );
+    bridge.finish();
+    temp.close().unwrap();
+}
+
+#[test]
+fn cli_hot_journal_preserves_notion_receipt_before_loading_clients() {
+    use assignment_manager::todoist_sync::{
+        completion::{Children, CompletionState, NotionCurrent, NotionObservation, Read},
+        state::{CompletionApproval, CompletionOperation, CompletionReadback, IntentState},
+    };
+    use chrono::{TimeDelta, Utc};
+
+    let temp = tempfile::tempdir().unwrap();
+    let config = settings(
+        &temp.path().join("synthetic.json"),
+        &with_completion(config_json()),
+    );
+    let bridge = Bridge::start();
+    create_bound(&bridge, &config);
+    let now = Utc::now() + TimeDelta::seconds(1);
+    {
+        let mut remote = bridge.remote.lock().unwrap();
+        remote.notion_done = true;
+        let task = remote.task.as_mut().unwrap();
+        task["checked"] = json!(true);
+        task["completed_at"] = json!(now);
+    }
+    let detail = bridge
+        .clients(&config)
+        .unwrap()
+        .todoist
+        .task_detail(&config.target.todoist_project_id, "SyntheticTask")
+        .unwrap();
+    let readback = |at| CompletionReadback {
+        target: &config.target,
+        notion: NotionObservation {
+            page_id: PAGE,
+            current: NotionCurrent::Status {
+                state: CompletionState::Incomplete,
+                option_id: "todo",
+            },
+        },
+        notion_observed_at: at,
+        todoist_task_id: "SyntheticTask",
+        todoist_detail: Ok(&detail),
+        todoist_detail_observed_at: at,
+        todoist_active_entry: Read::Complete(None),
+        todoist_active_observed_at: at,
+        children: Children::VerifiedCompleteHierarchy,
+        section_verified: true,
+    };
+    let uuid = "00000000-0000-4000-8000-000000000099";
+    let receipt = now + TimeDelta::seconds(4);
+    {
+        let writer = StateStore::open_writer(&config.directory, &config.target).unwrap();
+        // This CLI fixture stops before credentials. The integrated 5B-2
+        // Notion fixture separately exercises the real PATCH and readback.
+        writer
+            .prepare_completion(
+                uuid,
+                CompletionOperation::ToNotion {
+                    parent_database_id: DB.into(),
+                    writer_bot_id: WRITER.into(),
+                    property_id: "status".into(),
+                    complete_option_id: "done".into(),
+                },
+                CompletionApproval {
+                    version: 2,
+                    plan_hash: "00".repeat(32),
+                },
+                readback(now),
+                now + TimeDelta::seconds(1),
+            )
+            .unwrap();
+        writer
+            .mark_completion_possible_send(
+                uuid,
+                readback(now + TimeDelta::seconds(2)),
+                now + TimeDelta::seconds(3),
+            )
+            .unwrap();
+        writer.record_completion_success(uuid, receipt).unwrap();
+    }
+    interrupt_sql(&config, "UPDATE completion_intents SET state='confirmed', confirmed_at=remote_success_at;
+        UPDATE completion_baselines SET evidence_json=json_set(evidence_json,
+             '$.pair.notion', 'complete', '$.pair.todoist', 'complete', '$.notion_option_id', 'done',
+             '$.todoist_completed_at', (SELECT json_extract(before_json, '$.todoist_completed_at') FROM completion_intents));");
+    let (_, unavailable) = run(
+        Action::Recover(hash()),
+        &config,
+        |_| Err(Failure::blocked("fixture_stop_before_credentials")),
+        no_prompt,
+    )
+    .unwrap_err()
+    .response();
+    assert_eq!(unavailable["error"], "fixture_stop_before_credentials");
+    assert!(!journal_path(&config).exists());
+    let store = StateStore::open_read_only(&config.directory, &config.target).unwrap();
+    assert_eq!(
+        store
+            .completion_baseline(PAGE)
+            .unwrap()
+            .unwrap()
+            .as_plan_record()
+            .state,
+        CompletionState::Incomplete
+    );
+    let intent = store.completion_intent(uuid).unwrap();
+    assert_eq!(intent.state(), IntentState::RemoteSucceeded);
+    assert_eq!(intent.remote_success_at(), Some(receipt));
+    assert_eq!(bridge.remote.lock().unwrap().commands.len(), 1);
+    drop(store);
+    bridge.finish();
+    temp.close().unwrap();
 }
 
 #[test]

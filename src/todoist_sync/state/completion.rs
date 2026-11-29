@@ -26,6 +26,11 @@ use super::{
     sql_error, timestamp, valid_todoist_id,
 };
 
+#[cfg(test)]
+use crate::todoist_sync::process_checkpoint::{
+    Checkpoint, CommitBoundary, IntentTable, before_commit, reached,
+};
+
 const COMPLETE_PAIR: CompletionPair = CompletionPair {
     notion: Complete,
     todoist: Complete,
@@ -477,7 +482,17 @@ impl StateWriter {
             params![uuid, binding.page_id, binding.task_id, encode(&operation)?, encode(&approval)?,
                 encode(&before)?, prepared_at],
         ).map_err(sql_error)?;
-        tx.commit().map_err(sql_error)
+        #[cfg(test)]
+        let probe = before_commit(&tx, CommitBoundary::Prepared, IntentTable::Completion, uuid);
+        let commit = tx.commit();
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            probe.record(&commit);
+        }
+        commit.map_err(sql_error)?;
+        #[cfg(test)]
+        reached(Checkpoint::Prepared);
+        Ok(())
     }
 
     /// Commit the first possible send before returning the immutable operation.
@@ -509,7 +524,21 @@ impl StateWriter {
             "UPDATE completion_intents SET state='may_have_sent', first_possible_send_at=?2 WHERE uuid=?1",
             params![uuid, first],
         ).map_err(sql_error)?;
-        tx.commit().map_err(sql_error)?;
+        #[cfg(test)]
+        let probe = before_commit(
+            &tx,
+            CommitBoundary::MayHaveSent,
+            IntentTable::Completion,
+            uuid,
+        );
+        let commit = tx.commit();
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            probe.record(&commit);
+        }
+        commit.map_err(sql_error)?;
+        #[cfg(test)]
+        reached(Checkpoint::MayHaveSent);
         intent.state = IntentState::MayHaveSent;
         intent.first_possible_send_at = Some(at);
         Ok(FirstCompletionSend {
@@ -598,6 +627,8 @@ impl StateWriter {
         uuid: &str,
         at: DateTime<Utc>,
     ) -> Result<(), StateError> {
+        #[cfg(test)]
+        reached(Checkpoint::BeforeReceipt);
         let received = timestamp(at)?;
         let tx = self.store.conn.unchecked_transaction().map_err(sql_error)?;
         let intent = find_intent(&tx, &self.store.target, uuid)?;
@@ -620,7 +651,22 @@ impl StateWriter {
             "UPDATE completion_intents SET state='remote_succeeded', remote_success_at=?2 WHERE uuid=?1",
             params![uuid, received],
         ).map_err(sql_error)?;
-        tx.commit().map_err(sql_error)
+        #[cfg(test)]
+        let probe = before_commit(
+            &tx,
+            CommitBoundary::RemoteSucceeded,
+            IntentTable::Completion,
+            uuid,
+        );
+        let commit = tx.commit();
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            probe.record(&commit);
+        }
+        commit.map_err(sql_error)?;
+        #[cfg(test)]
+        reached(Checkpoint::AfterReceipt);
+        Ok(())
     }
 
     /// Atomically record agreement and resolve a possibly sent operation.
@@ -663,7 +709,22 @@ impl StateWriter {
             params![uuid, timestamp(evidence.latest())?],
         )
         .map_err(sql_error)?;
-        tx.commit().map_err(sql_error)
+        #[cfg(test)]
+        let probe = before_commit(
+            &tx,
+            CommitBoundary::Confirmed,
+            IntentTable::Completion,
+            uuid,
+        );
+        let commit = tx.commit();
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            probe.record(&commit);
+        }
+        commit.map_err(sql_error)?;
+        #[cfg(test)]
+        reached(Checkpoint::Confirmed);
+        Ok(())
     }
 }
 

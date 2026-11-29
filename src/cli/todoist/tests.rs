@@ -1,5 +1,6 @@
 use super::*;
 
+mod journal;
 #[cfg(feature = "synthetic-https-fixture")]
 mod loopback;
 

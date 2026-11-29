@@ -5,6 +5,8 @@ pub mod completion;
 pub mod integrated;
 mod mapping;
 mod plan;
+#[cfg(test)]
+mod process_checkpoint;
 mod recovery;
 pub mod state;
 #[cfg(test)]
