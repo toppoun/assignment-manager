@@ -223,7 +223,7 @@ fn is_recurring(task: &Task) -> bool {
     task.due.as_ref().is_some_and(|due| due.is_recurring)
 }
 
-fn active_agrees(detail: &Task, row: &Task) -> bool {
+pub(super) fn active_agrees(detail: &Task, row: &Task) -> bool {
     row.id == detail.id
         && row.project_id == detail.project_id
         && row.user_id == detail.user_id
@@ -241,19 +241,15 @@ pub enum Children {
     Absent,
     Present,
     Unknown,
-    /// Only the complete active hierarchy was verified in a loopback fixture.
-    #[cfg(test)]
+    /// No unfinished descendants in a fully validated active hierarchy.
     NoActiveDescendants,
+    /// The completed source and its ancestry were reconciled for a Notion write.
+    VerifiedCompleteHierarchy,
 }
 
 impl Children {
     pub(in crate::todoist_sync) fn permits_first_send(self) -> bool {
-        match self {
-            Self::Absent => true,
-            #[cfg(test)]
-            Self::NoActiveDescendants => true,
-            Self::Present | Self::Unknown => false,
-        }
+        matches!(self, Self::Absent | Self::NoActiveDescendants)
     }
 }
 

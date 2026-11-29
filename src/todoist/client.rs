@@ -52,6 +52,16 @@ struct CompletedPage {
     next_cursor: Option<String>,
 }
 
+#[derive(Deserialize, PartialEq, Eq)]
+pub(crate) struct Section {
+    id: String,
+    user_id: String,
+    project_id: String,
+    updated_at: Option<DateTime<Utc>>,
+    is_archived: bool,
+    is_deleted: bool,
+}
+
 /// A sanitized error. No remote messages, response bodies, or credentials are retained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum TodoistError {
@@ -119,16 +129,6 @@ impl TodoistClient {
         let origin =
             Url::parse(&format!("http://{address}")).map_err(|_| TodoistError::Configuration)?;
         Self::build(origin, token, false, timeout)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_loopback_fixture(&self) -> bool {
-        self.origin.scheme() == "http"
-            && self.origin.host_str().is_some_and(|host| {
-                host.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-            })
     }
 
     fn build(
@@ -242,6 +242,29 @@ impl TodoistClient {
             task_id: task_id.into(),
             task: (task.project_id == project_id).then_some(task),
         })
+    }
+
+    pub(crate) fn active_section(
+        &self,
+        project_id: &str,
+        account_id: &str,
+        section_id: &str,
+    ) -> Result<Section, TodoistError> {
+        check_id(project_id)?;
+        check_id(account_id)?;
+        check_id(section_id)?;
+        let section: Section = self.read(Instant::now() + READ_BUDGET, || {
+            self.request(Method::GET, &["sections", section_id], &[])
+        })?;
+        if section.id != section_id
+            || section.project_id != project_id
+            || section.user_id != account_id
+            || section.is_archived
+            || section.is_deleted
+        {
+            return Err(TodoistError::UnexpectedResource);
+        }
+        Ok(section)
     }
 
     /// Return a complete project-scoped list, including when it is empty.

@@ -1,7 +1,9 @@
 use super::*;
 use crate::{
     todoist::{SyncCommand, TaskDetail, TaskDetails, encode_batch},
-    todoist_sync::completion::{Children, CompletionState, NotionCurrent, NotionObservation, Read},
+    todoist_sync::completion::{
+        APPROVAL_VERSION, Children, CompletionState, NotionCurrent, NotionObservation, Read,
+    },
 };
 use CompletionState::{Complete, Incomplete};
 
@@ -15,7 +17,7 @@ fn at(seconds: i64) -> DateTime<Utc> {
 
 fn approval() -> CompletionApproval {
     CompletionApproval {
-        version: 1,
+        version: APPROVAL_VERSION,
         plan_hash: "a".repeat(64),
     }
 }

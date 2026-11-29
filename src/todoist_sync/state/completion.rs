@@ -10,9 +10,11 @@ use crate::{
     todoist_sync::{
         SyncState, SyncTarget,
         completion::{
-            BaselineRecord, Children, CompletionExpectation, CompletionPair,
+            APPROVAL_VERSION, BaselineRecord, Children, CompletionExpectation, CompletionPair,
+            CompletionSide,
             CompletionState::{Complete, Incomplete},
             NotionCurrent, NotionObservation, Read, TodoistCurrent, TodoistObservation,
+            structure_hold,
         },
     },
 };
@@ -137,6 +139,13 @@ impl CompletionOperation {
                 notion: Incomplete,
                 todoist: Complete,
             },
+        }
+    }
+
+    fn destination(&self) -> CompletionSide {
+        match self {
+            Self::ToTodoist => CompletionSide::Todoist,
+            Self::ToNotion { .. } => CompletionSide::Notion,
         }
     }
 
@@ -419,7 +428,7 @@ impl StateWriter {
         if page_pending(&tx, &binding.page_id)? {
             return Err(StateError::PendingOperation);
         }
-        let evidence = readback.evidence(&self.store.target, &binding, false)?;
+        let evidence = readback.evidence(&self.store.target, &binding, None)?;
         if evidence.pair.notion != evidence.pair.todoist {
             return Err(StateError::ReadbackMismatch);
         }
@@ -452,7 +461,8 @@ impl StateWriter {
             return Err(StateError::PendingOperation);
         }
         let baseline = incomplete_baseline(&tx, &binding.page_id)?;
-        let before = readback.evidence(&self.store.target, &binding, true)?;
+        let before =
+            readback.evidence(&self.store.target, &binding, Some(operation.destination()))?;
         if before.pair != operation.expected_before() {
             return Err(StateError::ReadbackMismatch);
         }
@@ -481,12 +491,16 @@ impl StateWriter {
         let first = timestamp(at)?;
         let tx = self.store.conn.unchecked_transaction().map_err(sql_error)?;
         let mut intent = find_intent(&tx, &self.store.target, uuid)?;
-        if intent.state != IntentState::Prepared {
+        if intent.state != IntentState::Prepared || intent.approval.version != APPROVAL_VERSION {
             return Err(StateError::InvalidTransition);
         }
         let binding = intent_binding(&tx, &intent, &readback)?;
         incomplete_baseline(&tx, &binding.page_id)?;
-        let current = readback.evidence(&self.store.target, &binding, true)?;
+        let current = readback.evidence(
+            &self.store.target,
+            &binding,
+            Some(intent.operation.destination()),
+        )?;
         if current.earliest() <= intent.prepared_at || at < current.latest() {
             return Err(StateError::InvalidTimestamp);
         }
@@ -515,8 +529,9 @@ impl StateWriter {
     ) -> Result<Option<CompletionIntent>, StateError> {
         let tx = self.store.conn.unchecked_transaction().map_err(sql_error)?;
         let mut intent = find_intent(&tx, &self.store.target, uuid)?;
-        if intent.recovery(now)?
-            != CompletionRecovery::TodoistReplay(ReplayEligibility::RecheckRequired)
+        if intent.approval.version != APPROVAL_VERSION
+            || intent.recovery(now)?
+                != CompletionRecovery::TodoistReplay(ReplayEligibility::RecheckRequired)
         {
             return Ok(None);
         }
@@ -529,7 +544,8 @@ impl StateWriter {
         }
         let binding = intent_binding(&tx, &intent, &readback)?;
         incomplete_baseline(&tx, &binding.page_id)?;
-        let current = readback.evidence(&self.store.target, &binding, true)?;
+        let current =
+            readback.evidence(&self.store.target, &binding, Some(CompletionSide::Todoist))?;
         if current.earliest() <= first || now < current.latest() {
             return Err(StateError::InvalidTimestamp);
         }
@@ -629,7 +645,7 @@ impl StateWriter {
             .first_possible_send_at
             .ok_or(StateError::InvalidTransition)?;
         let binding = intent_binding(&tx, &intent, &readback)?;
-        let evidence = readback.evidence(&self.store.target, &binding, false)?;
+        let evidence = readback.evidence(&self.store.target, &binding, None)?;
         if evidence.earliest() <= intent.remote_success_at.unwrap_or(first) {
             return Err(StateError::InvalidTimestamp);
         }
@@ -656,7 +672,7 @@ impl CompletionReadback<'_> {
         self,
         target: &SyncTarget,
         binding: &BindingRecord,
-        require_structure: bool,
+        destination: Option<CompletionSide>,
     ) -> Result<CompletionObservationRecord, StateError> {
         if &normalized_target(self.target)? != target {
             return Err(StateError::ScopeMismatch);
@@ -684,11 +700,8 @@ impl CompletionReadback<'_> {
         };
         let (task, children, section_verified) =
             current.task_context().ok_or(StateError::ReadbackMismatch)?;
-        if require_structure
-            && (task.parent_id.is_some()
-                || task.due.as_ref().is_some_and(|due| due.is_recurring)
-                || !children.permits_first_send()
-                || (task.section_id.is_some() && !section_verified))
+        if destination
+            .is_some_and(|side| structure_hold(task, children, section_verified, side).is_some())
         {
             return Err(StateError::ReadbackMismatch);
         }

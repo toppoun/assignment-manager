@@ -93,8 +93,6 @@ impl<'a> IntegratedApplyInput<'a> {
             target: self.metadata.target,
             page_id,
             safety: self.safety,
-            #[cfg(test)]
-            active_descendants_fixture: false,
         }
     }
 
@@ -106,7 +104,6 @@ impl<'a> IntegratedApplyInput<'a> {
             state_directory: self.metadata.state_directory,
             target: self.metadata.target,
             page_id,
-            safety: self.safety,
         })
     }
 }
@@ -716,10 +713,10 @@ fn apply_one(
                             .as_ref()
                             .and_then(|evidence| evidence.completed_at)
                             == Some(proposal.todoist_completed_at)
-                        && entry
-                            .todoist
-                            .as_ref()
-                            .is_some_and(|evidence| evidence.section_id == proposal.section_id)
+                        && entry.todoist.as_ref().is_some_and(|evidence| {
+                            evidence.parent_id == proposal.parent_id
+                                && evidence.section_id == proposal.section_id
+                        })
                 },
                 now,
             );

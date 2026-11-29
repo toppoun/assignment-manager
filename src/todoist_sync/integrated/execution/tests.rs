@@ -10,8 +10,7 @@ use crate::{
     todoist::{Task, TaskDetail},
     todoist_sync::{
         completion::{
-            Children, CompletionLimits, CompletionSafety, CompletionSafetyCheck,
-            CompletionSafetyVerifier, CompletionState, NotionCurrent, NotionObservation, Read,
+            Children, CompletionLimits, CompletionState, NotionCurrent, NotionObservation, Read,
         },
         integrated::{
             ApprovalScope, IntegratedAction,
@@ -33,17 +32,6 @@ const OTHER_BOT: &str = "00000000-0000-4000-8000-000000000098";
 const PARENT: &str = "00000000-0000-4000-8000-000000000002";
 const TITLE: &str = "合成課題";
 
-struct Proof;
-impl CompletionSafetyVerifier for Proof {
-    fn verify(&self, _check: CompletionSafetyCheck<'_>) -> CompletionSafety {
-        CompletionSafety {
-            children: Children::Absent,
-            section_verified: true,
-            ..CompletionSafety::default()
-        }
-    }
-}
-
 fn bot(id: &str) -> notion_mock::Exchange {
     notion_mock::Exchange::json(
         "GET",
@@ -64,7 +52,6 @@ struct Fixture<'a> {
     todoist: Script,
     writer: bool,
     managed: bool,
-    proof: bool,
     patches: usize,
 }
 
@@ -76,7 +63,6 @@ impl<'a> Fixture<'a> {
             todoist: case.script(),
             writer: false,
             managed: false,
-            proof: false,
             patches: 0,
         }
     }
@@ -165,9 +151,7 @@ impl<'a> Fixture<'a> {
                 limits: self.case.limits,
             },
             notion_writer: writer.as_ref(),
-            safety: self
-                .proof
-                .then_some(&Proof as &dyn CompletionSafetyVerifier),
+            safety: None,
             completion_limits: CompletionLimits {
                 to_todoist: 3,
                 to_notion: 3,
@@ -343,7 +327,6 @@ fn integrated_completion_to_todoist_keeps_the_existing_send_and_readback() {
     case.seed_binding("旧題", None, None);
     open_baseline(&case);
     let mut script = Fixture::new(&case);
-    script.proof = true;
     let rows = [row(PAGE_A, TITLE, true)];
     for _ in 0..3 {
         script.capture(&rows, &[TASK_PATH]);
@@ -378,7 +361,6 @@ fn integrated_completion_to_notion_measures_one_status_only_patch() {
     let mut script = Fixture::new(&case);
     script.writer = true;
     script.managed = true;
-    script.proof = true;
     let rows = [row(PAGE_A, TITLE, false)];
     for _ in 0..3 {
         script.capture(&rows, &[TASK_PATH]);
@@ -407,13 +389,55 @@ fn integrated_completion_to_notion_measures_one_status_only_patch() {
 }
 
 #[test]
-fn integrated_review_policy_keeps_a_disabled_direction_held_even_with_proof() {
+fn integrated_capture_reuses_a_bound_ancestor_observation() {
+    const ANCESTOR: &str = "SyntheticAncestor";
+    const ANCESTOR_PATH: &str = "/api/v1/tasks/SyntheticAncestor";
+    let case = Scenario::new();
+    case.seed_binding(TITLE, None, None);
+    open_baseline(&case);
+    let ancestor = todoist_mock::task(ANCESTOR, Value::Null);
+    case.writer()
+        .link_verified(
+            MANUAL,
+            &serde_json::from_value(ancestor.clone()).unwrap(),
+            time(),
+        )
+        .unwrap();
+    set_complete(&case, "2026-11-28T03:00:00Z");
+    {
+        let mut remote = case.remote.lock().unwrap();
+        remote.tasks.get_mut(TASK).unwrap()["parent_id"] = json!(ANCESTOR);
+        let mut ancestor = ancestor;
+        ancestor["checked"] = json!(true);
+        ancestor["completed_at"] = json!("2026-11-28T04:00:00Z");
+        remote.tasks.insert(ANCESTOR.into(), ancestor);
+    }
+    let rows = [row(PAGE_A, TITLE, false), row(MANUAL, "親タスク", false)];
+    let mut script = Fixture::new(&case);
+    script.writer = true;
+    script.capture(&rows, &[TASK_PATH, ANCESTOR_PATH]);
+    script.run((5, 5), |input| {
+        let preview = preview_integrated(input).unwrap();
+        let entry = preview
+            .plan
+            .entries
+            .iter()
+            .find(|entry| entry.page_id == PAGE_A)
+            .unwrap();
+        assert!(matches!(
+            entry.action,
+            IntegratedAction::CompleteNotion { .. }
+        ));
+    });
+}
+
+#[test]
+fn integrated_review_policy_keeps_a_disabled_direction_held() {
     let case = Scenario::new();
     case.seed_binding(TITLE, None, None);
     open_baseline(&case);
     let mut script = Fixture::new(&case);
     script.managed = true;
-    script.proof = true;
     let rows = [row(PAGE_A, TITLE, true)];
     script
         .capture(&rows, &[TASK_PATH])
@@ -474,7 +498,6 @@ fn integrated_mixed_completion_and_create_keep_both_direction_and_metadata_appro
     open_baseline(&case);
     let rows = [row(PAGE_A, TITLE, true), row(MANUAL, "別の課題", false)];
     let mut script = Fixture::new(&case);
-    script.proof = true;
     for _ in 0..3 {
         script.capture(&rows, &[TASK_PATH]);
     }
@@ -620,7 +643,6 @@ fn integrated_missing_scope_or_limit_blocks_the_whole_batch() {
     open_baseline(&case);
     let rows = [row(PAGE_A, TITLE, true), row(MANUAL, "別の課題", false)];
     let mut script = Fixture::new(&case);
-    script.proof = true;
     for _ in 0..4 {
         script.capture(&rows, &[TASK_PATH]);
     }
@@ -772,44 +794,24 @@ fn integrated_local_save_failure_stops_and_readback_recovery_has_priority() {
 }
 
 #[test]
-fn integrated_todoist_completion_requires_independent_structure_proof() {
-    let case = Scenario::new();
-    case.seed_binding(TITLE, None, None);
-    open_baseline(&case);
-    let rows = [row(PAGE_A, TITLE, true)];
-    let mut script = Fixture::new(&case);
-    script
-        .capture(&rows, &[TASK_PATH])
-        .capture(&rows, &[TASK_PATH]);
-    script.run((8, 8), |input| {
-        let preview = preview_integrated(input).unwrap();
-        assert_eq!(preview.phase, IntegratedPhase::Unchanged);
-        assert!(preview.required_scopes.is_empty());
-        assert_eq!(
-            apply_integrated(input, &approve(&preview)).operations[0].status,
-            IntegratedStatus::Held
-        );
-    });
-    assert!(case.remote.lock().unwrap().commands.is_empty());
-}
-
-#[test]
 fn integrated_hash_binds_completed_at_notion_option_and_directional_scope() {
     let case = Scenario::new();
     case.seed_binding(TITLE, None, None);
     open_baseline(&case);
     let mut script = Fixture::new(&case);
     script.writer = true;
-    script.proof = true;
     let rows = [row(PAGE_A, TITLE, false)];
     let mut other = rows.clone();
     other[0]["properties"]["状態"]["status"]["id"] = json!("other");
-    for _ in 0..3 {
-        script.capture(&rows, &[TASK_PATH]);
-    }
+    script
+        .capture(&rows, &[TASK_PATH])
+        .capture(&rows, &[TASK_PATH]);
+    script.writer = false;
+    script.capture(&rows, &[TASK_PATH]);
+    script.writer = true;
     script.capture(&other, &[TASK_PATH]);
     set_complete(&case, "2026-11-28T03:00:00Z");
-    script.run((20, 16), |input| {
+    script.run((19, 16), |input| {
         let original = preview_integrated(input).unwrap();
         assert_eq!(
             original.required_scopes,
@@ -820,7 +822,7 @@ fn integrated_hash_binds_completed_at_notion_option_and_directional_scope() {
         assert_eq!(original.required_scopes, later.required_scopes);
         assert_ne!(original.hash, later.hash);
         let held = preview_integrated(IntegratedApplyInput {
-            safety: None,
+            notion_writer: None,
             ..input
         })
         .unwrap();
@@ -893,7 +895,6 @@ fn integrated_completion_recovery_confirms_both_directions_without_resending() {
         }
         let mut script = Fixture::new(&case);
         script.writer = to_notion;
-        script.proof = true;
         let rows = [row(PAGE_A, TITLE, !to_notion)];
         for _ in 0..3 {
             script.capture(&rows, &[TASK_PATH]);
@@ -924,7 +925,6 @@ fn integrated_completion_recovery_confirms_both_directions_without_resending() {
         assert_eq!(pending.len(), 1);
         let mut script = Fixture::new(&case);
         script.writer = to_notion;
-        script.proof = true;
         let rows = [
             row(PAGE_A, TITLE, true),
             row(MANUAL, "復旧中の新規候補", false),

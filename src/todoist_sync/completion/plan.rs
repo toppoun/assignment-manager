@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 
-use crate::todoist::Project;
+use crate::todoist::{Project, Task};
 
 use super::{
     Children, CompletionEvidence, CompletionState, History, NotionObservation, Observation, Read,
@@ -270,7 +270,9 @@ pub fn plan_completion(
                 if !valid_todoist_id(parent) || parent == &task.id {
                     return Err(CompletionPlanError::InvalidInput);
                 }
-                observed_parents.insert(parent.as_str());
+                if matches!(observation.current, TodoistCurrent::Active { .. }) {
+                    observed_parents.insert(parent.as_str());
+                }
             }
             if task
                 .section_id
@@ -321,17 +323,25 @@ pub fn plan_completion(
             CompletionAction::RecoverFirst
         } else {
             let action = compare(baseline, &notion, &todoist);
-            if matches!(
-                action,
-                CompletionAction::CompleteTodoist(_) | CompletionAction::CompleteNotion(_)
-            ) {
-                match structure_hold(current_task, observed_parents.contains(task_id)) {
-                    Some(reason) => CompletionAction::Held(reason),
-                    None => action,
-                }
-            } else {
-                action
-            }
+            let destination = match action {
+                CompletionAction::CompleteTodoist(_) => Some(CompletionSide::Todoist),
+                CompletionAction::CompleteNotion(_) => Some(CompletionSide::Notion),
+                _ => None,
+            };
+            destination
+                .and_then(|destination| {
+                    let Some((task, mut children, section_verified)) =
+                        current_task.and_then(TodoistCurrent::task_context)
+                    else {
+                        return Some(Hold::UnverifiedStructure);
+                    };
+                    if destination == CompletionSide::Todoist && observed_parents.contains(task_id)
+                    {
+                        children = Children::Present;
+                    }
+                    structure_hold(task, children, section_verified, destination)
+                })
+                .map_or(action, CompletionAction::Held)
         };
         match action {
             CompletionAction::CompleteTodoist(_) => counts.to_todoist += 1,
@@ -434,20 +444,30 @@ fn compare(baseline: Baseline, notion: &Observation, todoist: &Observation) -> C
     }
 }
 
-fn structure_hold(current: Option<&TodoistCurrent<'_>>, observed_child: bool) -> Option<Hold> {
-    let Some((task, children, section_verified)) = current.and_then(TodoistCurrent::task_context)
-    else {
-        return Some(Hold::UnverifiedStructure);
-    };
+pub(in crate::todoist_sync) fn structure_hold(
+    task: &Task,
+    children: Children,
+    section_verified: bool,
+    destination: CompletionSide,
+) -> Option<Hold> {
     if task.due.as_ref().is_some_and(|due| due.is_recurring) {
-        Some(Hold::RecurringTask)
-    } else if task.parent_id.is_some() {
-        Some(Hold::HasParent)
-    } else if observed_child || children == Children::Present {
-        Some(Hold::HasChildren)
-    } else if !children.permits_first_send() || (task.section_id.is_some() && !section_verified) {
-        Some(Hold::UnverifiedStructure)
-    } else {
-        None
+        return Some(Hold::RecurringTask);
     }
+    let verified = match destination {
+        CompletionSide::Todoist => {
+            if task.parent_id.is_some() {
+                return Some(Hold::HasParent);
+            }
+            if children == Children::Present {
+                return Some(Hold::HasChildren);
+            }
+            children.permits_first_send()
+        }
+        CompletionSide::Notion => {
+            children == Children::VerifiedCompleteHierarchy
+                || (children == Children::Absent && task.parent_id.is_none())
+        }
+    };
+    (!verified || (task.section_id.is_some() && !section_verified))
+        .then_some(Hold::UnverifiedStructure)
 }

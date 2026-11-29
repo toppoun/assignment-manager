@@ -1,12 +1,18 @@
 //! Completion observations, planning, and application for owned assignment bindings.
 
+pub(super) mod hierarchy;
 pub(super) mod notion_apply;
 mod observation;
 mod plan;
 pub(super) mod todoist_apply;
 
 pub(super) use observation::observe_notion;
-pub(super) use plan::exceeded_completion_limits;
+pub(super) use plan::{exceeded_completion_limits, structure_hold};
+
+pub(super) const APPROVAL_VERSION: u32 = 2;
+
+/// Policy adopted from the Phase 3E-3 initial-send observations.
+pub const API_VALIDATION_POLICY: &str = "verified_initial_completion_v1";
 
 pub use notion_apply::{
     NotionCompletionInput, NotionCompletionProposal, NotionRecoveryAction, NotionRecoveryProposal,

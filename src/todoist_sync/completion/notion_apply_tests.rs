@@ -15,10 +15,7 @@ use crate::{
     todoist::{TaskDetail, tests as todoist_mock},
     todoist_sync::{
         Change, UpdateFields,
-        completion::{
-            CompletionSafety, CompletionSafetyCheck, CompletionState, NotionCurrent,
-            NotionObservation, Read,
-        },
+        completion::{Children, CompletionState, NotionCurrent, NotionObservation, Read},
         state::{CompletionReadback, DATABASE_NAME, IntentOperation, StateError},
     },
 };
@@ -46,21 +43,6 @@ fn clock(start: i64) -> impl Fn() -> DateTime<Utc> {
         let value = counter.get();
         counter.set(value + 1);
         at(value)
-    }
-}
-
-struct Proof;
-
-impl CompletionSafetyVerifier for Proof {
-    fn verify(&self, check: CompletionSafetyCheck<'_>) -> CompletionSafety {
-        assert_eq!(check.target.todoist_account_id, ACCOUNT);
-        assert_eq!(check.task_id, TASK);
-        assert_eq!(check.page_id, PAGE_A);
-        CompletionSafety {
-            children: Children::Absent,
-            section_verified: false,
-            ..Default::default()
-        }
     }
 }
 
@@ -255,6 +237,10 @@ impl Script {
             vec![]
         };
         self.read_todoist(active, Some(todoist));
+        self.notion_read(notion_option);
+    }
+
+    fn notion_read(&mut self, notion_option: &str) {
         self.notion.extend([
             bot(BOT),
             get_schema(status_schema()),
@@ -333,7 +319,6 @@ impl Script {
             state_directory: case.directory.path(),
             target: &case.target,
             page_id: PAGE_A,
-            safety: Some(&Proof),
         });
         notion_server.join().unwrap();
         todoist_server.finish();
@@ -398,6 +383,45 @@ fn approved_status_patch_is_limited_to_the_saved_property_and_option() {
     let intent = case.read().completion_intent(&uuid).unwrap();
     assert_eq!(intent.state(), IntentState::Confirmed);
     assert_eq!(intent.approval(), &proposal.approval);
+    assert_eq!(case.baseline(), CompletionState::Complete);
+    assert_eq!(case.patches.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_completed_subtask_with_a_verified_parent_can_update_notion() {
+    let case = Case::new();
+    let mut source = task(true);
+    source["parent_id"] = json!("SyntheticParent");
+    let mut parent = task(true);
+    parent["id"] = json!("SyntheticParent");
+    let mut child = task(false);
+    child["id"] = json!("ManualChild");
+    child["parent_id"] = json!(TASK);
+    let read = |script: &mut Script, option| {
+        script.read_todoist(vec![child.clone()], Some(source.clone()));
+        script.todoist.push(todoist_mock::reply(
+            "GET",
+            "/api/v1/tasks/SyntheticParent",
+            parent.clone(),
+        ));
+        script.notion_read(option);
+    };
+    let mut preview = Script::default();
+    read(&mut preview, "todo");
+    let proposal = preview.run(&case, preview_notion_completion).unwrap();
+    assert_eq!(proposal.parent_id.as_deref(), Some("SyntheticParent"));
+    let mut apply = Script::default();
+    read(&mut apply, "todo");
+    read(&mut apply, "todo");
+    apply.patch(&case, Effect::Acknowledge);
+    read(&mut apply, "done");
+    assert!(matches!(
+        apply.apply(&case, &proposal.approval).unwrap(),
+        CompletionOutcome::Confirmed {
+            acknowledged: true,
+            ..
+        }
+    ));
     assert_eq!(case.baseline(), CompletionState::Complete);
     assert_eq!(case.patches.lock().unwrap().len(), 1);
 }
@@ -554,30 +578,94 @@ fn disappeared_deleted_or_ineligible_todoist_sources_do_not_prove_completion() {
     deleted["is_deleted"] = json!(true);
     let mut recurring = task(true);
     recurring["due"] = json!({"date":"2026-12-01","is_recurring":true});
-    let mut subtask = task(true);
-    subtask["parent_id"] = json!("SyntheticParent");
-    let mut child = task(false);
-    child["id"] = json!("ManualChild");
-    child["parent_id"] = json!(TASK);
     for (active, detail) in [
         (vec![], None),
         (vec![], Some(moved)),
         (vec![], Some(deleted)),
         (vec![], Some(recurring)),
-        (vec![], Some(subtask)),
-        (vec![child], Some(task(true))),
     ] {
         let mut script = Script::default();
         script.read_todoist(active, detail);
-        script.notion.extend([
-            bot(BOT),
-            get_schema(status_schema()),
-            get_page(notion_page("todo")),
-        ]);
+        script.notion_read("todo");
         assert!(matches!(
             script.run(&case, preview_notion_completion),
             Err(CompletionApplyError::Held(_))
         ));
+    }
+}
+
+#[test]
+fn unavailable_or_out_of_scope_ancestor_holds_before_the_notion_patch() {
+    const PARENT_PATH: &str = "/api/v1/tasks/SyntheticParent";
+    let mut source = task(true);
+    source["parent_id"] = json!("SyntheticParent");
+    let mut parent = task(true);
+    parent["id"] = json!("SyntheticParent");
+    let mut wrong_project = parent.clone();
+    wrong_project["project_id"] = json!("OutsideProject");
+    let mut wrong_account = parent.clone();
+    wrong_account["user_id"] = json!("OtherAccount");
+    let mut inconsistent_section = parent.clone();
+    inconsistent_section["section_id"] = json!("OtherSection");
+    let mut sectional_source = source.clone();
+    sectional_source["section_id"] = json!("SectionA");
+    for (current, ancestor, sectioned) in [
+        (
+            source.clone(),
+            todoist_mock::respond("GET", PARENT_PATH, 404, "", "{}".into(), |_| {}),
+            false,
+        ),
+        (
+            source.clone(),
+            todoist_mock::reply("GET", PARENT_PATH, wrong_project),
+            false,
+        ),
+        (
+            source.clone(),
+            todoist_mock::reply("GET", PARENT_PATH, wrong_account),
+            false,
+        ),
+        (
+            sectional_source,
+            todoist_mock::reply("GET", PARENT_PATH, inconsistent_section),
+            true,
+        ),
+    ] {
+        let case = Case::new();
+        let mut preview = Script::default();
+        preview.read_todoist(vec![], Some(source.clone()));
+        preview
+            .todoist
+            .push(todoist_mock::reply("GET", PARENT_PATH, parent.clone()));
+        preview.notion_read("todo");
+        let approval = preview
+            .run(&case, preview_notion_completion)
+            .unwrap()
+            .approval;
+        let mut apply = Script::default();
+        apply.read_todoist(vec![], Some(source.clone()));
+        apply
+            .todoist
+            .push(todoist_mock::reply("GET", PARENT_PATH, parent.clone()));
+        apply.notion_read("todo");
+        apply.read_todoist(vec![], Some(current));
+        apply.todoist.push(ancestor);
+        if sectioned {
+            apply.todoist.push(todoist_mock::reply(
+                "GET", "/api/v1/sections/SectionA",
+                json!({"id":"SectionA","project_id":PROJECT,"user_id":ACCOUNT,"is_archived":false,"is_deleted":false}),
+            ));
+        }
+        apply.notion_read("todo");
+        assert!(matches!(
+            apply.apply(&case, &approval),
+            Err(CompletionApplyError::Held(
+                super::super::Hold::UnverifiedStructure
+            ))
+        ));
+        assert_eq!(case.unresolved().first_possible_send_at(), None);
+        assert_eq!(case.baseline(), CompletionState::Incomplete);
+        assert!(case.patches.lock().unwrap().is_empty());
     }
 }
 
@@ -828,6 +916,39 @@ fn an_unsent_intent_requires_separate_approval_and_uses_its_saved_uuid() {
         }
     );
     assert_eq!(case.patches.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn legacy_notion_intent_holds_its_first_send_and_confirms_only_by_readback() {
+    let case = Case::new();
+    let mut script = Script::default();
+    script.before();
+    script.after();
+    script.run(&case, |input| {
+        let now = clock(100);
+        let state = case.state_writer();
+        let local = load_local(input, state.read(), None).unwrap();
+        let (before, _) = observe(input, &local, &now).unwrap();
+        let original = approval(input, &local, "todo", completed_source(&local, &before).unwrap(),
+            LEGACY_APPROVAL_VERSION).unwrap();
+        state.prepare_completion(OP_UUID, operation(input.writer.target()), original,
+            before.readback(&local), now()).unwrap();
+        let old = state.read().completion_intent(OP_UUID).unwrap();
+        assert_eq!(recovery_action(input, &local, &old, &before),
+            NotionRecoveryAction::Review(CompletionApplyError::ApprovalMismatch));
+        let marked_at = now();
+        case.connection().execute(
+            "UPDATE completion_intents SET state='unknown', first_possible_send_at=?2 WHERE uuid=?1",
+            params![OP_UUID, marked_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)],
+        ).unwrap();
+        let old = state.read().completion_intent(OP_UUID).unwrap();
+        let (after, _) = observe(input, &local, &now).unwrap();
+        assert_eq!(recovery_action(input, &local, &old, &after), NotionRecoveryAction::Readback);
+        assert!(matches!(confirm(&state, &local, &old, &after).unwrap(),
+            CompletionOutcome::Confirmed { acknowledged: false, .. }));
+    });
+    assert_eq!(case.baseline(), CompletionState::Complete);
+    assert!(case.patches.lock().unwrap().is_empty());
 }
 
 #[test]

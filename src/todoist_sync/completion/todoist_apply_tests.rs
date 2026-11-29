@@ -39,9 +39,9 @@ impl CompletionSafetyVerifier for Proof {
         assert_eq!(check.target.notion_data_source_id, SOURCE);
         CompletionSafety {
             children: Children::Absent,
-            section_verified: false,
             no_intervening_completion_or_reopen: self.replay
                 && check.first_possible_send_at.is_some(),
+            no_intervening_hierarchy_change: self.replay && check.first_possible_send_at.is_some(),
         }
     }
 }
@@ -172,7 +172,6 @@ struct Script {
     notion: Vec<notion_mock::Exchange>,
     todoist: Vec<todoist_mock::Exchange>,
     sent: Arc<Mutex<Vec<Value>>>,
-    active_descendants_fixture: bool,
 }
 
 enum Effect {
@@ -185,13 +184,6 @@ enum Effect {
 }
 
 impl Script {
-    fn active_descendants_fixture() -> Self {
-        Self {
-            active_descendants_fixture: true,
-            ..Self::default()
-        }
-    }
-
     fn project(&mut self, project: Value) {
         self.todoist.push(todoist_mock::respond(
             "POST",
@@ -234,10 +226,25 @@ impl Script {
                 },
             ));
         }
+        let section = detail
+            .as_ref()
+            .and_then(|row| row["section_id"].as_str())
+            .map(str::to_owned);
         self.todoist.push(match detail {
             Some(row) => todoist_mock::reply("GET", TASK_PATH, row),
             None => todoist_mock::respond("GET", TASK_PATH, 404, "", "{}".into(), |_| {}),
         });
+        if let Some(section) = section {
+            let (path, project) = match section.as_str() {
+                "SectionA" => ("/api/v1/sections/SectionA", todoist_mock::PROJECT),
+                "UnverifiedSection" => ("/api/v1/sections/UnverifiedSection", "WrongProject"),
+                _ => panic!("unexpected section {section}"),
+            };
+            self.todoist.push(todoist_mock::reply(
+                "GET", path,
+                json!({"id":section,"project_id":project,"user_id":ACCOUNT,"is_archived":false,"is_deleted":false}),
+            ));
+        }
         self.notion
             .extend(snapshot::completion_page(notion_done, notion_moved));
     }
@@ -333,7 +340,6 @@ impl Script {
             target: &case.target,
             page_id: PAGE_A,
             safety,
-            active_descendants_fixture: self.active_descendants_fixture,
         });
         todoist_server.finish();
         notion_server.join().unwrap();
@@ -809,6 +815,70 @@ fn unsent_intent_can_resume_only_under_fresh_recovery_approval() {
 }
 
 #[test]
+fn legacy_intent_can_confirm_by_readback_but_cannot_send_under_the_new_policy() {
+    let case = Case::new();
+    let mut script = Script::default();
+    script.before();
+    script.before();
+    script.before();
+    script.after();
+    script.run(&case, None, |input| {
+        let now = clock(100);
+        let writer = StateStore::open_writer(input.state_directory, input.target).unwrap();
+        let local = Local::load(input.state_directory, input.page_id, writer.read(), None).unwrap();
+        let before = observe(input, &local, None, &now).unwrap();
+        let approval = before
+            .approval(input, &local, LEGACY_APPROVAL_VERSION)
+            .unwrap();
+        let uuid = random_uuid().unwrap();
+        writer
+            .prepare_completion(
+                &uuid,
+                CompletionOperation::ToTodoist,
+                approval,
+                before.readback(&local),
+                now(),
+            )
+            .unwrap();
+        let prepared = writer.read().completion_intent(&uuid).unwrap();
+        let fresh = observe(input, &local, None, &now).unwrap();
+        assert_eq!(
+            recovery_action(input, &local, &prepared, &fresh, now()),
+            Ok(TodoistRecoveryAction::Review(
+                CompletionApplyError::ApprovalMismatch
+            ))
+        );
+
+        // Reproduce a persisted send marker written by the previous version.
+        assert!(matches!(writer.mark_completion_possible_send(&uuid, fresh.readback(&local), now()),
+            Err(StateError::InvalidTransition)));
+        let marked_at = now();
+        case.conn().execute(
+            "UPDATE completion_intents SET state='unknown', first_possible_send_at=?2 WHERE uuid=?1",
+            rusqlite::params![uuid, marked_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)],
+        ).unwrap();
+        let old = writer.read().completion_intent(&uuid).unwrap();
+        let rechecked = observe(input, &local, old.first_possible_send_at(), &now).unwrap();
+        let mut active = rechecked.readback(&local);
+        active.children = Children::Absent;
+        assert!(writer.todoist_completion_for_replay(&uuid, active, now()).unwrap().is_none());
+        let after = observe(input, &local, old.first_possible_send_at(), &now).unwrap();
+        assert_eq!(
+            recovery_action(input, &local, &old, &after, now()),
+            Ok(TodoistRecoveryAction::Readback)
+        );
+        assert!(matches!(
+            confirm(&writer, &local, &old, &after).unwrap(),
+            TodoistCompletionOutcome::Confirmed {
+                acknowledged: false,
+                ..
+            }
+        ));
+    });
+    assert_eq!(case.baseline(), CompletionState::Complete);
+}
+
+#[test]
 fn newly_detected_manual_child_in_later_page_blocks_send() {
     let case = Case::new();
     let approval = case.preview();
@@ -825,16 +895,12 @@ fn newly_detected_manual_child_in_later_page_blocks_send() {
 }
 
 #[test]
-fn recurring_subtasks_and_unknown_child_coverage_are_held() {
+fn recurring_tasks_and_subtasks_are_held() {
     let case = Case::new();
     let mut parent = task();
     parent["parent_id"] = json!("OtherParent");
     let recurring = todoist_mock::task(TASK, json!({"date":"2026-12-01","is_recurring":true}));
-    for (row, reason) in [
-        (parent, Hold::HasParent),
-        (recurring, Hold::RecurringTask),
-        (task(), Hold::UnverifiedStructure),
-    ] {
+    for (row, reason) in [(parent, Hold::HasParent), (recurring, Hold::RecurringTask)] {
         let mut script = Script::default();
         script.read(vec![vec![row.clone()]], Some(row), true, false);
         assert!(
@@ -878,31 +944,44 @@ fn active_child(id: &str, parent: &str) -> Value {
 }
 
 #[test]
-fn loopback_fixture_can_plan_and_complete_without_full_tree_proof() {
-    for previously_completed_child in [false, true] {
+fn initial_send_without_independent_full_tree_proof() {
+    for (previously_completed_descendants, in_section) in
+        [(false, false), (true, false), (false, true)]
+    {
         let case = Case::new();
-        let mut project_tasks = vec![task()];
-        if previously_completed_child {
-            let mut child = completed();
-            child["id"] = json!("CompletedChild");
-            child["parent_id"] = json!(TASK);
-            project_tasks.push(child);
+        let mut target = task();
+        let mut after = completed();
+        if in_section {
+            target["section_id"] = json!("SectionA");
+            after["section_id"] = json!("SectionA");
+        }
+        let mut project_tasks = vec![target.clone()];
+        if previously_completed_descendants {
+            for (id, parent) in [
+                ("CompletedChild", TASK),
+                ("CompletedGrandchild", "CompletedChild"),
+            ] {
+                let mut child = completed();
+                child["id"] = json!(id);
+                child["parent_id"] = json!(parent);
+                project_tasks.push(child);
+            }
         }
         let active: Vec<_> = project_tasks
             .into_iter()
             .filter(|row| row["checked"] == false)
             .collect();
-        let mut preview = Script::active_descendants_fixture();
-        preview.read(vec![active.clone()], Some(task()), true, false);
+        let mut preview = Script::default();
+        preview.read(vec![active.clone()], Some(target.clone()), true, false);
         let proposal = preview
             .run(&case, None, preview_todoist_completion)
             .unwrap();
 
-        let mut apply = Script::active_descendants_fixture();
-        apply.read(vec![active.clone()], Some(task()), true, false);
-        apply.read(vec![active], Some(task()), true, false);
+        let mut apply = Script::default();
+        apply.read(vec![active.clone()], Some(target.clone()), true, false);
+        apply.read(vec![active], Some(target), true, false);
         apply.send(&case, Effect::Acknowledge);
-        apply.after();
+        apply.read(vec![vec![]], Some(after), true, false);
         let outcome = apply
             .run(&case, None, |input| {
                 apply_at(input, &proposal.approval, |_| true, &clock(100))
@@ -932,7 +1011,7 @@ fn active_hierarchy_detects_transitive_descendants_and_ignores_other_valid_trees
 
     let unrelated = [target.clone(), other.clone(), other_child.clone()];
     assert_eq!(
-        active_descendants(&unrelated, &case.target, TASK),
+        ActiveHierarchy::new(&case.target, &unrelated).active_children(TASK),
         Children::NoActiveDescendants
     );
     let tree = [
@@ -943,15 +1022,15 @@ fn active_hierarchy_detects_transitive_descendants_and_ignores_other_valid_trees
         other,
     ];
     assert_eq!(
-        active_descendants(&tree, &case.target, TASK),
+        ActiveHierarchy::new(&case.target, &tree).active_children(TASK),
         Children::Present
     );
     assert_eq!(
-        active_descendants(&[target, grandchild], &case.target, TASK),
+        ActiveHierarchy::new(&case.target, &[target, grandchild]).active_children(TASK),
         Children::Unknown
     );
 
-    let mut script = Script::active_descendants_fixture();
+    let mut script = Script::default();
     script.read(
         vec![
             vec![task()],
@@ -971,7 +1050,7 @@ fn active_hierarchy_detects_transitive_descendants_and_ignores_other_valid_trees
 }
 
 #[test]
-fn fixture_holds_incomplete_or_inconsistent_hierarchies() {
+fn initial_send_holds_incomplete_or_inconsistent_hierarchies() {
     let case = Case::new();
     let mut completed_row = completed();
     completed_row["id"] = json!("UnexpectedCompleted");
@@ -988,7 +1067,7 @@ fn fixture_holds_incomplete_or_inconsistent_hierarchies() {
         vec![task(), completed_row],
         vec![task(), wrong_account],
     ] {
-        let mut script = Script::active_descendants_fixture();
+        let mut script = Script::default();
         script.read(vec![rows], Some(task()), true, false);
         assert!(matches!(
             script.run(
@@ -999,7 +1078,7 @@ fn fixture_holds_incomplete_or_inconsistent_hierarchies() {
             Err(CompletionApplyError::Held(Hold::UnverifiedStructure))
         ));
     }
-    let mut contradictory = Script::active_descendants_fixture();
+    let mut contradictory = Script::default();
     contradictory.read(
         vec![vec![task()]],
         Some(active_child(TASK, "DifferentParent")),
@@ -1012,7 +1091,7 @@ fn fixture_holds_incomplete_or_inconsistent_hierarchies() {
     ));
 
     for shape in ["missing_parent_key", "incomplete_pages", "duplicate_id"] {
-        let mut script = Script::active_descendants_fixture();
+        let mut script = Script::default();
         script.project(todoist_mock::project());
         let expected = if shape == "duplicate_id" {
             script.todoist.push(todoist_mock::reply(
@@ -1054,7 +1133,7 @@ fn fixture_holds_incomplete_or_inconsistent_hierarchies() {
 }
 
 #[test]
-fn fixture_still_holds_subtasks_recurring_tasks_and_unverified_sections() {
+fn initial_send_holds_subtasks_recurring_tasks_and_unverified_sections() {
     let case = Case::new();
     let parent = todoist_mock::task("OtherParent", Value::Null);
     let subtask = active_child(TASK, "OtherParent");
@@ -1066,7 +1145,7 @@ fn fixture_still_holds_subtasks_recurring_tasks_and_unverified_sections() {
         (vec![recurring.clone()], recurring, Hold::RecurringTask),
         (vec![section.clone()], section, Hold::UnverifiedStructure),
     ] {
-        let mut script = Script::active_descendants_fixture();
+        let mut script = Script::default();
         script.read(vec![rows], Some(detail), true, false);
         assert!(matches!(
             script.run(&case, None, preview_todoist_completion),
@@ -1076,14 +1155,14 @@ fn fixture_still_holds_subtasks_recurring_tasks_and_unverified_sections() {
 }
 
 #[test]
-fn fixture_rechecks_new_manual_children_immediately_before_send() {
+fn initial_send_rechecks_new_manual_children_immediately_before_send() {
     let case = Case::new();
-    let mut preview = Script::active_descendants_fixture();
+    let mut preview = Script::default();
     preview.before();
     let proposal = preview
         .run(&case, None, preview_todoist_completion)
         .unwrap();
-    let mut apply = Script::active_descendants_fixture();
+    let mut apply = Script::default();
     apply.before();
     apply.read(
         vec![vec![task()], vec![active_child("NewManualChild", TASK)]],
@@ -1106,73 +1185,25 @@ fn fixture_rechecks_new_manual_children_immediately_before_send() {
 }
 
 #[test]
-fn fixture_evidence_and_approval_cannot_authorize_the_normal_path() {
-    let case = Case::new();
-    let mut preview = Script::active_descendants_fixture();
-    preview.before();
-    let proposal = preview
-        .run(&case, None, preview_todoist_completion)
-        .unwrap();
-
-    let mut regular = Script::default();
-    regular.before();
-    assert!(matches!(
-        regular.run(&case, None, preview_todoist_completion),
-        Err(CompletionApplyError::Held(Hold::UnverifiedStructure))
-    ));
-    let mut regular = Script::default();
-    regular.before();
-    assert_eq!(
-        regular.apply(&case, &proposal.approval),
-        Err(CompletionApplyError::ApprovalMismatch)
-    );
-    assert!(
-        case.store()
-            .pending_completion_intents()
-            .unwrap()
-            .is_empty()
-    );
-
-    // Construct the non-loopback client with a synthetic token and test the
-    // policy gate before it can issue any request.
-    let (notion, server) = notion_mock::mock(vec![]);
-    let todoist = TodoistClient::new("synthetic-no-network").unwrap();
-    let input = TodoistCompletionInput {
-        notion: &notion,
-        notion_properties: &case.properties,
-        todoist: &todoist,
-        state_directory: case.directory.path(),
-        target: &case.target,
-        page_id: PAGE_A,
-        safety: None,
-        active_descendants_fixture: true,
-    };
-    assert_eq!(
-        input.approval_domain(),
-        Err(CompletionApplyError::ScopeMismatch)
-    );
-    server.join().unwrap();
-}
-
-#[test]
 fn active_hierarchy_absence_cannot_authorize_replay_even_with_timeline_proof() {
     struct TimelineProof;
     impl CompletionSafetyVerifier for TimelineProof {
         fn verify(&self, _: CompletionSafetyCheck<'_>) -> CompletionSafety {
             CompletionSafety {
                 no_intervening_completion_or_reopen: true,
-                ..Default::default()
+                no_intervening_hierarchy_change: true,
+                children: Children::Unknown,
             }
         }
     }
 
     let case = Case::new();
-    let mut preview = Script::active_descendants_fixture();
+    let mut preview = Script::default();
     preview.before();
     let proposal = preview
         .run(&case, None, preview_todoist_completion)
         .unwrap();
-    let mut apply = Script::active_descendants_fixture();
+    let mut apply = Script::default();
     apply.before();
     apply.before();
     apply.send(&case, Effect::Disconnect);
@@ -1221,7 +1252,7 @@ fn active_hierarchy_absence_cannot_authorize_replay_even_with_timeline_proof() {
             Err(StateError::ReadbackMismatch)
         ));
     }
-    let mut recovery = Script::active_descendants_fixture();
+    let mut recovery = Script::default();
     recovery.before();
     recovery.before();
     assert_eq!(

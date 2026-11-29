@@ -27,15 +27,14 @@ use crate::{
 };
 
 use super::{
-    Children, CompletionAction, CompletionExpectation, CompletionLimits, CompletionPlanError,
-    CompletionPlanInput, CompletionSide, CompletionState, Hold, NotionCurrent, NotionObservation,
-    NotionRead, Read, TodoistCurrent, TodoistObservation, TodoistRead, plan_completion,
+    APPROVAL_VERSION, Children, CompletionAction, CompletionExpectation, CompletionLimits,
+    CompletionPlanError, CompletionPlanInput, CompletionSide, CompletionState, Hold, NotionCurrent,
+    NotionObservation, NotionRead, Read, TodoistCurrent, TodoistObservation, TodoistRead,
+    hierarchy::{ActiveHierarchy, verify_section},
+    plan_completion,
 };
 
-const APPROVAL_VERSION: u32 = 1;
-
-#[cfg(test)]
-const ACTIVE_DESCENDANTS_FIXTURE_DOMAIN: &str = "todoist-completion-active-descendants-fixture";
+pub(super) const LEGACY_APPROVAL_VERSION: u32 = 1;
 
 pub struct TodoistCompletionInput<'a> {
     pub notion: &'a NotionClient,
@@ -44,24 +43,8 @@ pub struct TodoistCompletionInput<'a> {
     pub state_directory: &'a Path,
     pub target: &'a SyncTarget,
     pub page_id: &'a str,
-    /// Independent proof for facts unavailable from the active-list REST API.
+    /// Independent evidence required only for a possibly sent command's replay.
     pub safety: Option<&'a dyn CompletionSafetyVerifier>,
-    #[cfg(test)]
-    pub(in crate::todoist_sync) active_descendants_fixture: bool,
-}
-
-impl TodoistCompletionInput<'_> {
-    fn approval_domain(&self) -> Result<&'static str, CompletionApplyError> {
-        #[cfg(test)]
-        if self.active_descendants_fixture {
-            return if self.todoist.is_loopback_fixture() {
-                Ok(ACTIVE_DESCENDANTS_FIXTURE_DOMAIN)
-            } else {
-                Err(CompletionApplyError::ScopeMismatch)
-            };
-        }
-        Ok("todoist-completion")
-    }
 }
 
 pub struct CompletionSafetyCheck<'a> {
@@ -74,22 +57,15 @@ pub struct CompletionSafetyCheck<'a> {
 }
 
 pub struct CompletionSafety {
-    /// Must cover completed and archived descendants as well as active ones.
+    /// Must cover completed and archived descendants as well as active ones
+    /// throughout the interval since the first possible send.
     pub children: Children,
-    pub section_verified: bool,
     /// Requires authoritative coverage of state changes from the first possible
     /// send through this check, including manual completions and reopenings.
     pub no_intervening_completion_or_reopen: bool,
-}
-
-impl Default for CompletionSafety {
-    fn default() -> Self {
-        Self {
-            children: Children::Unknown,
-            section_verified: false,
-            no_intervening_completion_or_reopen: false,
-        }
-    }
+    /// Covers changes to the task's parent, descendants, and section over the
+    /// same interval, including changes that were later reversed.
+    pub no_intervening_hierarchy_change: bool,
 }
 
 /// A positive result must be based on independent, current evidence for this
@@ -388,14 +364,12 @@ fn recovery_action(
         | CompletionRecovery::TodoistReplay(ReplayEligibility::RecheckRequired) => {
             if let Err(reason) = remote
                 .proposal(input, local)
-                .and_then(|_| remote.check_approval(input, local, intent))
+                .and_then(|_| remote.check_send_approval(input, local, intent))
             {
                 reason
             } else if intent.state() == IntentState::Prepared {
                 return Ok(FirstSend);
-            } else if remote.safety.children == Children::Absent
-                && remote.safety.no_intervening_completion_or_reopen
-            {
+            } else if remote.replay_verified {
                 return Ok(Replay);
             } else {
                 CompletionApplyError::ReplaySafetyUnverified
@@ -415,7 +389,7 @@ fn send_first(
     now: &impl Fn() -> DateTime<Utc>,
 ) -> Result<TodoistCompletionOutcome, CompletionApplyError> {
     fresh.proposal(input, local)?;
-    fresh.check_approval(input, local, intent)?;
+    fresh.check_send_approval(input, local, intent)?;
     let first =
         writer.mark_completion_possible_send(intent.uuid(), fresh.readback(local), now())?;
     let command = first
@@ -563,15 +537,16 @@ pub(super) struct Remote {
     detail_at: DateTime<Utc>,
     pub(super) notion: AssignmentCompletion,
     notion_at: DateTime<Utc>,
-    safety: CompletionSafety,
-    approval_domain: &'static str,
+    children: Children,
+    section_verified: bool,
+    active_hierarchy_rooted: bool,
+    replay_verified: bool,
 }
 
 pub(super) struct RemoteRead<'a> {
     pub(super) todoist: &'a TodoistClient,
     pub(super) safety: Option<&'a dyn CompletionSafetyVerifier>,
     pub(super) destination: CompletionSide,
-    pub(super) approval_domain: &'static str,
 }
 
 fn observe(
@@ -585,7 +560,6 @@ fn observe(
             todoist: input.todoist,
             safety: input.safety,
             destination: CompletionSide::Todoist,
-            approval_domain: input.approval_domain()?,
         },
         local,
         first_possible_send_at,
@@ -634,114 +608,69 @@ pub(super) fn observe_completion<T>(
     let detail = read
         .todoist
         .task_detail(&project.id, &local.binding.task_id);
+    let hierarchy = ActiveHierarchy::new(&local.target, &active_tasks);
+    let task = detail.as_ref().ok().and_then(|detail| detail.task.as_ref());
+    let mut children = match (read.destination, task) {
+        (CompletionSide::Notion, Some(task))
+            if !task.due.as_ref().is_some_and(|due| due.is_recurring) =>
+        {
+            hierarchy.verify_completed(task, |id| read.todoist.task_detail(&project.id, id))
+        }
+        (CompletionSide::Todoist, _) => hierarchy.active_children(&local.binding.task_id),
+        _ => Children::Unknown,
+    };
+    let section_verified =
+        task.is_some_and(|task| verify_section(read.todoist, &local.target, task));
     let notion_at = now();
     let (notion, notion_context) = read_notion().map_err(CompletionApplyError::Notion)?;
     let checked_at = now();
     if !(active_at <= detail_at && detail_at <= notion_at && notion_at <= checked_at) {
         return Err(CompletionApplyError::ClockReversed);
     }
-    let mut safety = match (
-        read.safety,
-        detail.as_ref().ok().and_then(|detail| detail.task.as_ref()),
-    ) {
-        (Some(verifier), Some(task))
-            if task.checked == (read.destination == CompletionSide::Notion)
+    let replay_verified = match (read.safety, task, first_possible_send_at) {
+        (Some(verifier), Some(task), Some(first))
+            if read.destination == CompletionSide::Todoist
+                && children == Children::NoActiveDescendants
+                && task.user_id == account.id
+                && !task.checked
                 && !task.is_deleted
-                && task.parent_id.is_none()
-                && !task.due.as_ref().is_some_and(|due| due.is_recurring)
-                && task.user_id == account.id =>
+                && task.completed_at.is_none()
+                && !task.due.as_ref().is_some_and(|due| due.is_recurring) =>
         {
-            verifier.verify(CompletionSafetyCheck {
+            let proof = verifier.verify(CompletionSafetyCheck {
                 target: &local.target,
                 page_id: &local.binding.page_id,
                 task_id: &task.id,
                 section_id: task.section_id.as_deref(),
-                first_possible_send_at,
+                first_possible_send_at: Some(first),
                 checked_at,
-            })
+            });
+            proof.children == Children::Absent
+                && proof.no_intervening_completion_or_reopen
+                && proof.no_intervening_hierarchy_change
         }
-        _ => CompletionSafety::default(),
+        _ => false,
     };
-    if active_tasks
-        .iter()
-        .any(|task| task.parent_id.as_deref() == Some(&local.binding.task_id))
-    {
-        safety.children = Children::Present;
+    if replay_verified {
+        children = Children::Absent;
     }
-    #[cfg(test)]
-    if read.approval_domain == ACTIVE_DESCENDANTS_FIXTURE_DOMAIN
-        && safety.children != Children::Present
-    {
-        let active_evidence =
-            active_descendants(&active_tasks, &local.target, &local.binding.task_id);
-        // Preserve full-tree proof for replay only when the active graph also agrees.
-        if active_evidence != Children::NoActiveDescendants || safety.children != Children::Absent {
-            safety.children = active_evidence;
-        }
-    }
-    let active = active_tasks
-        .into_iter()
-        .find(|task| task.id == local.binding.task_id);
     Ok((
         Remote {
             account,
             project,
-            active,
+            active: hierarchy.active_task(&local.binding.task_id).cloned(),
             active_at,
             detail,
             detail_at,
             notion,
             notion_at,
-            safety,
-            approval_domain: read.approval_domain,
+            children,
+            section_verified,
+            active_hierarchy_rooted: hierarchy.rooted(),
+            replay_verified,
         },
         notion_context,
     ))
-}
-
-#[cfg(test)]
-fn active_descendants(tasks: &[Task], target: &SyncTarget, task_id: &str) -> Children {
-    use std::collections::HashMap;
-
-    let mut by_parent: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut pending = Vec::new();
-    let mut target_is_root = false;
-    // active_tasks has already validated unique IDs and project coverage.
-    for task in tasks {
-        if task.user_id != target.todoist_account_id
-            || task.project_id != target.todoist_project_id
-            || task.checked
-            || task.is_deleted
-            || task.completed_at.is_some()
-        {
-            return Children::Unknown;
-        }
-        if let Some(parent) = task.parent_id.as_deref() {
-            by_parent.entry(parent).or_default().push(&task.id);
-        } else {
-            let is_target = task.id == task_id;
-            target_is_root |= is_target;
-            pending.push((task.id.as_str(), is_target));
-        }
-    }
-
-    let mut reached = 0;
-    let mut has_descendants = false;
-    while let Some((id, under_target)) = pending.pop() {
-        reached += 1;
-        if let Some(children) = by_parent.remove(id) {
-            has_descendants |= under_target;
-            pending.extend(children.into_iter().map(|child| (child, under_target)));
-        }
-    }
-    if has_descendants {
-        Children::Present
-    } else if !target_is_root || reached != tasks.len() {
-        // An omitted ancestor or a cycle leaves at least one row without a root.
-        Children::Unknown
-    } else {
-        Children::NoActiveDescendants
-    }
 }
 
 impl Remote {
@@ -781,8 +710,8 @@ impl Remote {
             &local.binding.task_id,
             self.detail.as_ref().map_err(|err| *err),
             Read::Complete(self.active.as_ref()),
-            self.safety.children,
-            self.safety.section_verified,
+            self.children,
+            self.section_verified,
         )
     }
 
@@ -796,8 +725,8 @@ impl Remote {
             todoist_detail_observed_at: self.detail_at,
             todoist_active_entry: Read::Complete(self.active.as_ref()),
             todoist_active_observed_at: self.active_at,
-            children: self.safety.children,
-            section_verified: self.safety.section_verified,
+            children: self.children,
+            section_verified: self.section_verified,
         }
     }
 
@@ -807,8 +736,9 @@ impl Remote {
             .as_ref()
             .is_some_and(|(option, done)| *done && option == &intent.before().notion_option_id)
             && matches!(self.todoist_observation(local).current, TodoistCurrent::VerifiedComplete(complete)
-                if complete.task.parent_id.is_none())
-            && self.safety.children != Children::Present
+                if complete.task.parent_id.is_none()
+                    && (complete.task.section_id.is_none() || self.section_verified))
+            && self.active_hierarchy_rooted
     }
 
     pub(super) fn expectation(
@@ -880,7 +810,7 @@ impl Remote {
             task_id: local.binding.task_id.clone(),
             section_id: section_id.map(str::to_owned),
             expectation,
-            approval: self.approval(input, local)?,
+            approval: self.approval(input, local, APPROVAL_VERSION)?,
         })
     }
 
@@ -907,26 +837,42 @@ impl Remote {
         local: &Local,
         intent: &CompletionIntent,
     ) -> Result<(), CompletionApplyError> {
-        if &self.approval(input, local)? != intent.approval() {
+        let version = intent.approval().version;
+        if !matches!(version, LEGACY_APPROVAL_VERSION | APPROVAL_VERSION)
+            || &self.approval(input, local, version)? != intent.approval()
+        {
             return Err(CompletionApplyError::ApprovalMismatch);
         }
         Ok(())
+    }
+
+    fn check_send_approval(
+        &self,
+        input: &TodoistCompletionInput<'_>,
+        local: &Local,
+        intent: &CompletionIntent,
+    ) -> Result<(), CompletionApplyError> {
+        if intent.approval().version != APPROVAL_VERSION {
+            return Err(CompletionApplyError::ApprovalMismatch);
+        }
+        self.check_approval(input, local, intent)
     }
 
     fn approval(
         &self,
         input: &TodoistCompletionInput<'_>,
         local: &Local,
+        version: u32,
     ) -> Result<CompletionApproval, CompletionApplyError> {
         let (option, section) = self.approval_fields(local)?;
         let properties = input.notion_properties;
         let completed: BTreeSet<_> = properties.completed_status_ids.iter().collect();
         let incomplete: BTreeSet<_> = properties.incomplete_status_ids.iter().collect();
         approval_hash(
-            APPROVAL_VERSION,
+            version,
             (
-                self.approval_domain,
-                APPROVAL_VERSION,
+                "todoist-completion",
+                version,
                 "item_complete",
                 &local.database,
                 &local.target,

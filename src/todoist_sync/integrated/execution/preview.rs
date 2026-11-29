@@ -10,8 +10,9 @@ use crate::{
         TodoistSnapshot,
         apply::{ChangeKind, Observation as MetadataObservation, RecoveryDecision, RecoveryHold},
         completion::{
-            CompletionSafety, CompletionSafetyCheck, NotionCurrent, NotionObservation, Read,
+            API_VALIDATION_POLICY, Children, NotionCurrent, NotionObservation, Read,
             exceeded_completion_limits,
+            hierarchy::{ActiveHierarchy, verify_section},
         },
         integrated::{
             Agreement, IntegratedLimits, IntegratedPlanInput, TodoistDetailObservation,
@@ -25,7 +26,7 @@ use crate::{
 
 use super::*;
 
-const HASH_VERSION: &str = "todoist-integrated-v1";
+const HASH_VERSION: &str = "todoist-integrated-v2";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegratedPlanHash(String);
@@ -114,7 +115,8 @@ pub(super) struct Capture {
 struct DetailRead {
     response: Result<TaskDetail, TodoistError>,
     observed_at: DateTime<Utc>,
-    safety: CompletionSafety,
+    children: Children,
+    section_verified: bool,
 }
 
 impl Capture {
@@ -142,8 +144,23 @@ impl Capture {
             .map_err(IntegratedBlock::Metadata)?;
         let identity = read_identity(input, &shared, reader)?;
         let active_ids = shared.tasks.iter().map(|task| task.id.clone()).collect();
+        let hierarchy = ActiveHierarchy::new(store.target(), &shared.tasks);
         let preliminary = make_plan(input, &local, &shared, &[])?;
         let mut details = BTreeMap::new();
+        // A completed ancestor can also be an owned task with its own plan row.
+        // Reuse its individual result, including failures, across this capture.
+        let mut observations = BTreeMap::new();
+        let mut read_detail = |id: &str| {
+            observations
+                .entry(id.to_owned())
+                .or_insert_with(|| {
+                    (
+                        now(),
+                        input.metadata.todoist.task_detail(&shared.project.id, id),
+                    )
+                })
+                .clone()
+        };
         for entry in &preliminary.entries {
             if !entry
                 .todoist
@@ -156,50 +173,42 @@ impl Capture {
                 .task_id
                 .as_deref()
                 .expect("detail reads require an owned task");
-            let observed_at = now();
+            let (observed_at, response) = read_detail(task_id);
             if observed_at < shared_at {
                 return Err(IntegratedBlock::Completion(
                     CompletionApplyError::ClockReversed,
                 ));
             }
-            let response = input
-                .metadata
-                .todoist
-                .task_detail(&shared.project.id, task_id);
-            let safety = match (
-                input.safety,
-                response
-                    .as_ref()
-                    .ok()
-                    .and_then(|detail| detail.task.as_ref()),
-            ) {
-                (Some(verifier), Some(task))
-                    if task.user_id == shared.account.id
-                        && !task.is_deleted
-                        && task.parent_id.is_none()
-                        && !task.due.as_ref().is_some_and(|due| due.is_recurring) =>
-                {
-                    let first_possible_send_at = match &entry.action {
-                        IntegratedAction::Recover(intent) => intent.first_possible_send_at,
-                        _ => None,
-                    };
-                    verifier.verify(CompletionSafetyCheck {
-                        target: store.target(),
-                        page_id: &entry.page_id,
-                        task_id,
-                        section_id: task.section_id.as_deref(),
-                        first_possible_send_at,
-                        checked_at: now(),
-                    })
-                }
-                _ => CompletionSafety::default(),
-            };
+            let task = response
+                .as_ref()
+                .ok()
+                .and_then(|detail| detail.task.as_ref())
+                .filter(|task| {
+                    let recovering_completion = matches!(&entry.action, IntegratedAction::Recover(intent)
+                        if matches!(intent.operation, RecoveryOperation::Completion { .. }));
+                    let completion_candidate = entry.baseline.as_ref().is_some_and(|baseline| {
+                        baseline.state == CompletionState::Incomplete
+                            && matches!(&entry.notion, Observation::Confirmed { state, .. }
+                                if (*state == CompletionState::Complete) != task.checked)
+                    });
+                    recovering_completion || completion_candidate
+                });
+            let children = task
+                .filter(|task| {
+                    task.checked && !task.due.as_ref().is_some_and(|due| due.is_recurring)
+                })
+                .map_or(Children::Unknown, |task| {
+                    hierarchy.verify_completed(task, |id| read_detail(id).1)
+                });
+            let section_verified = task
+                .is_some_and(|task| verify_section(input.metadata.todoist, store.target(), task));
             details.insert(
                 task_id.to_owned(),
                 DetailRead {
                     response,
                     observed_at,
-                    safety,
+                    children,
+                    section_verified,
                 },
             );
         }
@@ -208,8 +217,8 @@ impl Capture {
             .map(|(id, detail)| TodoistDetailObservation {
                 task_id: id,
                 detail: detail.response.as_ref().map_err(|error| *error),
-                children: detail.safety.children,
-                section_verified: detail.safety.section_verified,
+                children: detail.children,
+                section_verified: detail.section_verified,
             })
             .collect();
         let mut plan = if details.is_empty() {
@@ -279,7 +288,7 @@ impl Capture {
         let hash = IntegratedPlanHash::from_payload(&(
             &identity,
             &plan.target,
-            plan.policy_version,
+            (plan.policy_version, API_VALIDATION_POLICY),
             &plan.notion_status_property_id,
             &plan.limits,
             plan.project_capacity,
@@ -351,8 +360,8 @@ impl Capture {
                 todoist_detail_observed_at: detail.observed_at,
                 todoist_active_entry: Read::Complete(row),
                 todoist_active_observed_at: self.shared_at,
-                children: detail.safety.children,
-                section_verified: detail.safety.section_verified,
+                children: detail.children,
+                section_verified: detail.section_verified,
             })
             .map_err(IntegratedBlock::State)
     }
@@ -586,7 +595,24 @@ fn checked_recovery(
     decision: RecoveryDisposition,
     observation: &CompletionRecoveryObservation,
 ) -> RecoveryDisposition {
-    if decision.ready() && !matches_recovery_observation(entry, &shared.notion_parent, observation)
+    let structure_matches = match decision {
+        RecoveryDisposition::Todoist(
+            TodoistRecoveryAction::FirstSend | TodoistRecoveryAction::Replay,
+        ) => entry.todoist.as_ref().is_some_and(|task| {
+            task.children.permits_first_send()
+                && (task.section_id.is_none() || task.section_verified)
+        }),
+        RecoveryDisposition::Notion(
+            NotionRecoveryAction::FirstSend | NotionRecoveryAction::Readback,
+        ) => entry.todoist.as_ref().is_some_and(|task| {
+            task.children == Children::VerifiedCompleteHierarchy
+                && (task.section_id.is_none() || task.section_verified)
+        }),
+        _ => true,
+    };
+    if decision.ready()
+        && (!structure_matches
+            || !matches_recovery_observation(entry, &shared.notion_parent, observation))
     {
         RecoveryDisposition::CompletionReadFailed(CompletionApplyError::Changed)
     } else {

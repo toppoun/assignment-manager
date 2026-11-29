@@ -650,6 +650,24 @@ fn an_observed_unowned_child_blocks_completion_of_its_owned_parent() {
     .unwrap();
     assert_eq!(plan.entries.len(), 1);
     assert_eq!(plan.entries[0].action, Held(Hold::HasChildren));
+
+    let child = finished_task(&child);
+    let grandchild = Task {
+        id: "ManualGrandchild".into(),
+        parent_id: Some(child.id.clone()),
+        ..child.clone()
+    };
+    let plan = plan_completion(fixture.input(
+        &[notion(PAGE, Complete)],
+        &[
+            active(&fixture.task),
+            verified_complete(&child),
+            verified_complete(&grandchild),
+        ],
+        &[baseline(Incomplete)],
+    ))
+    .unwrap();
+    assert!(matches!(plan.entries[0].action, CompleteTodoist(_)));
 }
 
 #[test]
@@ -996,7 +1014,7 @@ fn missing_wrong_identity_and_moved_tasks_are_not_completion_evidence() {
 }
 
 #[test]
-fn recurring_and_hierarchy_observations_never_become_automatic_completion_actions() {
+fn recurrence_or_unverified_hierarchy_holds_automatic_completion() {
     use serde_json::json;
     let fixture = Fixture::new();
     let mut recurring = task_json(false, None);
@@ -1035,14 +1053,14 @@ fn recurring_and_hierarchy_observations_never_become_automatic_completion_action
             Children::Present,
             Incomplete,
             Some(Complete),
-            Hold::HasChildren,
+            Hold::UnverifiedStructure,
         ),
         (
             None,
             Children::Absent,
             Incomplete,
             Some(Complete),
-            Hold::HasParent,
+            Hold::UnverifiedStructure,
         ),
         (
             None,

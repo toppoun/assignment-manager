@@ -18,7 +18,8 @@ use super::{
         CompletionLimits, CompletionPlanError, CompletionPlanInput, CompletionState, EvidenceKind,
         ExceededCompletionLimit, History, Hold, NotionCurrent, NotionObservation, NotionRead,
         Observation, OutOfScope, Read, ReadFailure, TodoistCurrent, TodoistObservation,
-        TodoistRead, exceeded_completion_limits, observe_notion, plan_completion,
+        TodoistRead, exceeded_completion_limits, hierarchy::ActiveHierarchy, observe_notion,
+        plan_completion,
     },
     plan::{PROJECT_CAPACITY, exceeded_limits, valid_todoist_id},
     plan_sync,
@@ -29,7 +30,7 @@ use super::{
 
 pub mod execution;
 
-pub const POLICY_VERSION: &str = "integrated-sync-v1";
+pub const POLICY_VERSION: &str = "integrated-sync-v2";
 
 pub struct IntegratedPlanInput<'a> {
     pub target: &'a SyncTarget,
@@ -50,8 +51,8 @@ pub struct IntegratedPlanInput<'a> {
 pub struct TodoistDetailObservation<'a> {
     pub task_id: &'a str,
     pub detail: Result<&'a TaskDetail, TodoistError>,
-    /// Independent current evidence. A complete active list can prove presence,
-    /// while absence requires coverage of completed and archived descendants.
+    /// Verified ancestry for a currently completed source. Active hierarchy
+    /// evidence is computed from the full project snapshot by the planner.
     pub children: Children,
     pub section_verified: bool,
 }
@@ -453,23 +454,14 @@ impl DetailCoverage {
 }
 
 fn bound_todoist_reads<'a>(
-    target: &SyncTarget,
+    target: &'a SyncTarget,
     todoist: &TodoistSnapshot<'a>,
     state: &'a super::SyncState,
     pages: &BTreeMap<&str, &NotionCurrent<'_>>,
     baselines: &BTreeMap<&str, &super::state::AgreedCompletion>,
     details: &[TodoistDetailObservation<'a>],
 ) -> Result<Vec<(TodoistObservation<'a>, DetailCoverage)>, IntegratedPlanError> {
-    let active: BTreeMap<_, _> = todoist
-        .active_tasks
-        .iter()
-        .map(|task| (task.id.as_str(), task))
-        .collect();
-    let parents: BTreeSet<_> = todoist
-        .active_tasks
-        .iter()
-        .filter_map(|task| task.parent_id.as_deref())
-        .collect();
+    let hierarchy = ActiveHierarchy::new(target, todoist.active_tasks);
     let moves: BTreeSet<_> = todoist
         .confirmed_moves
         .iter()
@@ -489,6 +481,9 @@ fn bound_todoist_reads<'a>(
             return Err(IntegratedPlanError::DuplicateTodoistDetail);
         }
     }
+    let detail_conflict = details
+        .iter()
+        .any(|detail| hierarchy.contradicts_active(detail.task_id, detail.detail));
 
     Ok(state
         .bindings
@@ -496,7 +491,7 @@ fn bound_todoist_reads<'a>(
         .map(|binding| {
             let task_id = binding.task_id.as_str();
             let page_id = binding.page_id.as_str();
-            let row = active.get(task_id).copied();
+            let row = hierarchy.active_task(task_id);
             let notion = pages.get(page_id).copied();
             let baseline = baselines.get(page_id).map(|row| row.evidence().pair.notion);
             let mut reasons = Vec::new();
@@ -530,14 +525,10 @@ fn bound_todoist_reads<'a>(
             let detail = by_id.get(task_id).copied();
             let mut current = match detail {
                 Some(read) => {
-                    let children = if parents.contains(task_id) {
-                        Children::Present
-                    } else {
-                        match read.children {
-                            #[cfg(test)]
-                            Children::NoActiveDescendants => Children::Unknown,
-                            children => children,
-                        }
+                    let children = match row {
+                        _ if detail_conflict => Children::Unknown,
+                        Some(_) => hierarchy.active_children(task_id),
+                        None => read.children,
                     };
                     TodoistObservation::from_task_detail(
                         target,
@@ -552,11 +543,7 @@ fn bound_todoist_reads<'a>(
                 None if moves.contains(task_id) => TodoistCurrent::OutOfScope(OutOfScope::Moved),
                 None if reasons.is_empty() => TodoistCurrent::Active {
                     task: row.expect("an active row is required without an individual GET"),
-                    children: if parents.contains(task_id) {
-                        Children::Present
-                    } else {
-                        Children::Unknown
-                    },
+                    children: Children::Unknown,
                     section_verified: false,
                 },
                 None => TodoistCurrent::Failed(ReadFailure::Incomplete),

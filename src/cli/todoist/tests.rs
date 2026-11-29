@@ -62,7 +62,7 @@ fn no_prompt(_: &Settings) -> bool {
 }
 
 fn hash() -> IntegratedPlanHash {
-    IntegratedPlanHash::parse(&format!("todoist-integrated-v1:{}", "00".repeat(32))).unwrap()
+    IntegratedPlanHash::parse(&format!("todoist-integrated-v2:{}", "00".repeat(32))).unwrap()
 }
 
 #[test]
@@ -86,6 +86,11 @@ fn cli_requires_config_and_rejects_legacy_hash_and_old_apply_spelling() {
             "--apply",
             "--expect-plan-hash",
             &format!("todoist-v1:{}", "ab".repeat(32)),
+        ],
+        vec![
+            "--apply",
+            "--expect-plan-hash",
+            &format!("todoist-integrated-v1:{}", "ab".repeat(32)),
         ],
         vec!["--enable-writes", "--scope", "all"],
         vec!["--sync", "--allow-write"],
@@ -231,6 +236,42 @@ fn scoped_approval_is_bound_to_policy_authentication_target_and_database() {
     let saved: Value = serde_json::from_slice(&std::fs::read(&filename).unwrap()).unwrap();
     assert_eq!(saved["version"], 2);
     assert!(saved["grants"]["complete_todoist"]["approved_at"].is_string());
+    let metadata_policy = apply::policy_fingerprint(
+        &original.target,
+        &original.notion,
+        &original.properties,
+        &original.mapping,
+        original.limits,
+    )
+    .unwrap();
+    let old_policy = serde_json::to_vec(&(
+        "todoist-cli-approval-v2",
+        "integrated-sync-v1",
+        metadata_policy,
+        &original.target,
+        &original.reader_bot_id,
+        &original.completion_writer,
+        original.completion_limits,
+        original.directions,
+    ))
+    .unwrap();
+    let old_digest: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &old_policy)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut old_grants = saved.clone();
+    for grant in old_grants["grants"].as_object_mut().unwrap().values_mut() {
+        grant["context"]["policy"] = json!(old_digest);
+    }
+    std::fs::write(&filename, serde_json::to_vec(&old_grants).unwrap()).unwrap();
+    assert!(
+        approval::status(&original)
+            .unwrap()
+            .values()
+            .all(|status| *status == ApprovalStatus::Stale)
+    );
+    std::fs::write(&filename, serde_json::to_vec(&saved).unwrap()).unwrap();
 
     let mut edit = json.clone();
     edit["completion_limits"]["to_notion"] = json!(3);

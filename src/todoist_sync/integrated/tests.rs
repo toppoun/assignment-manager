@@ -312,8 +312,8 @@ fn each_completion_direction_selects_only_the_completion_action() {
 }
 
 #[test]
-fn active_only_parent_proof_cannot_enable_todoist_completion() {
-    let fixture = Fixture::bound(DONE);
+fn integrated_planner_uses_the_full_active_hierarchy() {
+    let mut fixture = Fixture::bound(DONE);
     let local = fixture.local(Some(Incomplete), |_| {});
     let active = detail("TaskA", Some(fixture.scenario.tasks[0].clone()));
     for children in [Children::Unknown, Children::NoActiveDescendants] {
@@ -324,12 +324,17 @@ fn active_only_parent_proof_cannot_enable_todoist_completion() {
                 ..read(&active)
             }],
         );
-        assert_eq!(
-            plan.entries[0].action,
-            Held(IntegratedHold::Completion(Hold::UnverifiedStructure))
-        );
-        assert_eq!(plan.entries[0].action.approval_scope(), None);
+        assert!(matches!(plan.entries[0].action, CompleteTodoist(_)));
     }
+
+    let mut orphan = task("Orphan", 3, "子");
+    orphan.parent_id = Some("MissingAncestor".into());
+    fixture.scenario.tasks.push(orphan);
+    let plan = fixture.plan(&local, &[read(&active)]);
+    assert_eq!(
+        plan.entries[0].action,
+        Held(IntegratedHold::Completion(Hold::UnverifiedStructure))
+    );
 }
 
 #[test]

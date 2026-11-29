@@ -10,6 +10,7 @@ use assignment_manager::{
     notion::state::check_path,
     todoist_sync::{
         apply::policy_fingerprint,
+        completion::API_VALIDATION_POLICY,
         integrated::{ApprovalScope, POLICY_VERSION},
         state::{DATABASE_NAME, StateWriter},
     },
@@ -102,6 +103,7 @@ impl Context {
         let payload = serde_json::to_vec(&(
             "todoist-cli-approval-v2",
             POLICY_VERSION,
+            API_VALIDATION_POLICY,
             metadata_policy,
             &config.target,
             &config.reader_bot_id,

@@ -227,7 +227,7 @@ impl<'a> CompletionWriteProbe<'a> {
             .filter_map(|task| task.section_id.as_deref())
             .collect();
         for id in sections {
-            match self.read_section(client, id) {
+            match client.active_section(self.project, self.account, id) {
                 Ok(section) => {
                     snapshot.sections.insert(id.into(), section);
                 }
@@ -264,21 +264,6 @@ impl<'a> CompletionWriteProbe<'a> {
             return Err(Issue::new("ineligible_test_project", None, None));
         }
         Ok(())
-    }
-
-    fn read_section(&self, client: &TodoistClient, id: &str) -> Result<Section, TodoistError> {
-        let section: Section = client.read(Instant::now() + READ_BUDGET, || {
-            client.request(Method::GET, &["sections", id], &[])
-        })?;
-        if section.id != id
-            || section.project_id != self.project
-            || section.user_id != self.account
-            || section.is_archived
-            || section.is_deleted
-        {
-            return Err(TodoistError::UnexpectedResource);
-        }
-        Ok(section)
     }
 
     fn check_before(&self, snapshot: &Snapshot) -> Result<(), &'static str> {
@@ -541,16 +526,6 @@ fn same_task_fields(before: &Task, after: &Task) -> bool {
         && before.labels == after.labels
         && before.priority == after.priority
         && before.due == after.due
-}
-
-#[derive(Deserialize, PartialEq, Eq)]
-struct Section {
-    id: String,
-    user_id: String,
-    project_id: String,
-    updated_at: Option<DateTime<Utc>>,
-    is_archived: bool,
-    is_deleted: bool,
 }
 
 #[derive(Serialize, PartialEq, Eq)]

@@ -21,15 +21,14 @@ use crate::{
 };
 
 use super::{
-    Children, CompletionApplyError, CompletionExpectation, CompletionOutcome,
-    CompletionSafetyVerifier, CompletionSide, TodoistCurrent,
+    APPROVAL_VERSION, CompletionApplyError, CompletionExpectation, CompletionOutcome,
+    CompletionSide, TodoistCurrent, structure_hold,
     todoist_apply::{
-        CompletionRecoveryObservation, Local, Remote, RemoteRead, approval_hash, confirmed,
-        observe_completion, pending,
+        CompletionRecoveryObservation, LEGACY_APPROVAL_VERSION, Local, Remote, RemoteRead,
+        approval_hash, confirmed, observe_completion, pending,
     },
 };
 
-const APPROVAL_VERSION: u32 = 1;
 const APPROVAL_DOMAIN: &str = "notion-completion";
 
 pub struct NotionCompletionInput<'a> {
@@ -39,8 +38,6 @@ pub struct NotionCompletionInput<'a> {
     pub state_directory: &'a Path,
     pub target: &'a SyncTarget,
     pub page_id: &'a str,
-    /// Independent, current proof of Todoist child and section eligibility.
-    pub safety: Option<&'a dyn CompletionSafetyVerifier>,
 }
 
 #[derive(Debug)]
@@ -51,6 +48,7 @@ pub struct NotionCompletionProposal {
     pub task_id: String,
     pub before_status_id: String,
     pub todoist_completed_at: DateTime<Utc>,
+    pub parent_id: Option<String>,
     pub section_id: Option<String>,
     pub expectation: CompletionExpectation,
     pub approval: CompletionApproval,
@@ -305,9 +303,8 @@ fn observe<'a>(
     observe_completion(
         RemoteRead {
             todoist: input.todoist,
-            safety: input.safety,
+            safety: None,
             destination: CompletionSide::Notion,
-            approval_domain: APPROVAL_DOMAIN,
         },
         local,
         None,
@@ -350,9 +347,10 @@ fn proposal(
         task_id: local.binding.task_id.clone(),
         before_status_id: option.clone(),
         todoist_completed_at,
+        parent_id: source.parent_id.clone(),
         section_id: source.section_id.clone(),
         expectation,
-        approval: approval(input, local, option, source)?,
+        approval: approval(input, local, option, source, APPROVAL_VERSION)?,
     })
 }
 
@@ -390,7 +388,17 @@ fn check_after(
     {
         return Err(CompletionApplyError::ReadbackNotConfirmed);
     }
-    if &approval(input, local, &intent.before().notion_option_id, source)? != intent.approval() {
+    let version = intent.approval().version;
+    if !matches!(version, LEGACY_APPROVAL_VERSION | APPROVAL_VERSION)
+        || (version == LEGACY_APPROVAL_VERSION && source.parent_id.is_some())
+        || &approval(
+            input,
+            local,
+            &intent.before().notion_option_id,
+            source,
+            version,
+        )? != intent.approval()
+    {
         return Err(CompletionApplyError::ApprovalMismatch);
     }
     Ok(())
@@ -399,9 +407,13 @@ fn check_after(
 fn completed_source<'a>(local: &'a Local, remote: &'a Remote) -> Option<&'a Task> {
     match remote.todoist_observation(local).current {
         TodoistCurrent::VerifiedComplete(complete)
-            if complete.task.parent_id.is_none()
-                && complete.children == Children::Absent
-                && (complete.task.section_id.is_none() || complete.section_verified) =>
+            if structure_hold(
+                complete.task,
+                complete.children,
+                complete.section_verified,
+                CompletionSide::Notion,
+            )
+            .is_none() =>
         {
             Some(complete.task)
         }
@@ -414,30 +426,33 @@ fn approval(
     local: &Local,
     before_status: &str,
     source: &Task,
+    version: u32,
 ) -> Result<CompletionApproval, CompletionApplyError> {
     let properties = input.notion_properties;
     let completed: BTreeSet<_> = properties.completed_status_ids.iter().collect();
     let incomplete: BTreeSet<_> = properties.incomplete_status_ids.iter().collect();
-    approval_hash(
-        APPROVAL_VERSION,
-        (
-            APPROVAL_DOMAIN,
-            APPROVAL_VERSION,
-            "patch_status",
-            &local.database,
-            &local.target,
-            &local.binding.page_id,
-            &local.binding.task_id,
-            local.binding.linked_at,
-            local.baseline.as_ref().map(AgreedCompletion::evidence),
-            input.writer.target(),
-            completed,
-            incomplete,
-            before_status,
-            source.section_id.as_deref(),
-            source.completed_at,
-        ),
-    )
+    let scope = (
+        APPROVAL_DOMAIN,
+        version,
+        "patch_status",
+        &local.database,
+        &local.target,
+        &local.binding.page_id,
+        &local.binding.task_id,
+        local.binding.linked_at,
+        local.baseline.as_ref().map(AgreedCompletion::evidence),
+        input.writer.target(),
+        completed,
+        incomplete,
+        before_status,
+        source.section_id.as_deref(),
+        source.completed_at,
+    );
+    if version == LEGACY_APPROVAL_VERSION {
+        approval_hash(version, scope)
+    } else {
+        approval_hash(version, (scope, source.parent_id.as_deref()))
+    }
 }
 
 #[cfg(test)]

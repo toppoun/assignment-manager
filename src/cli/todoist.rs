@@ -9,14 +9,13 @@ use std::{
     path::Path,
 };
 
-#[cfg(test)]
-use assignment_manager::todoist_sync::completion::CompletionSafetyVerifier;
 use assignment_manager::{
     notion::{NotionClient, NotionCompletionWriter, NotionError},
     todoist::TodoistClient,
     todoist_sync::{
         UpdateFields,
         apply::{self, ApplyInput, RunBlock},
+        completion::API_VALIDATION_POLICY,
         integrated::{
             ApprovalScope, IntegratedAction, RecoveryOperation,
             execution::{
@@ -222,8 +221,6 @@ impl Failure {
 struct Clients {
     notion: NotionClient,
     todoist: TodoistClient,
-    #[cfg(test)]
-    safety: Option<&'static dyn CompletionSafetyVerifier>,
 }
 
 impl Clients {
@@ -234,8 +231,6 @@ impl Clients {
                 .map_err(|error| Failure::blocked(error.code()))?,
             todoist: credentials::todoist_client(&config.target)
                 .map_err(|error| Failure::blocked(error.code()))?,
-            #[cfg(test)]
-            safety: None,
         })
     }
 
@@ -263,9 +258,6 @@ impl Clients {
         Ok(IntegratedApplyInput {
             metadata: self.read_input(config),
             notion_writer: writer,
-            #[cfg(test)]
-            safety: self.safety,
-            #[cfg(not(test))]
             safety: None,
             completion_limits: config.completion_limits,
             review_policy: Some(policy),
@@ -438,7 +430,7 @@ fn run(
                     "bindings":summary.bindings,"pending":summary.pending(),"intents_by_state":summary.intents,
                     "write_approval":approvals[&ApprovalScope::MetadataWrite],"approvals":approvals,
                     "legacy_approval_ignored":approval::legacy_exists(config)?,"directions":config.directions,
-                    "completion_api_validation":"pending",
+                    "completion_api_validation":API_VALIDATION_POLICY,
                 }),
             ))
         }
@@ -661,7 +653,7 @@ fn preview_output(
         "can_apply":preview.within_limits() && missing.is_empty() && writer_error.is_none()
             && (preview.phase != IntegratedPhase::Unchanged || counts["held"] == 0)
             && (preview.phase != IntegratedPhase::Recovery || preview.selected_recovery.is_some()),
-        "notion_writer_error":writer_error,"completion_api_validation":"pending",
+        "notion_writer_error":writer_error,"completion_api_validation":API_VALIDATION_POLICY,
     });
     if detail {
         output["entries"] = json!(preview.plan.entries.iter().map(|entry| {

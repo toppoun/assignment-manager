@@ -174,6 +174,7 @@ pub struct Task {
 }
 
 /// A validated HTTP 200 from the individual task endpoint.
+#[derive(Clone)]
 pub struct TaskDetail {
     pub(crate) account_id: String,
     pub(crate) project_id: String,

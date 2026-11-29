@@ -85,7 +85,6 @@ impl Bridge {
             .unwrap(),
             todoist: TodoistClient::for_mock(self.address, TODOIST_TOKEN, Duration::from_secs(2))
                 .unwrap(),
-            safety: None,
         })
     }
 
@@ -492,22 +491,6 @@ fn cli_loopback_initialization_approval_preview_apply_and_recovery() {
     bridge.finish();
 }
 
-struct IndependentProof;
-
-impl CompletionSafetyVerifier for IndependentProof {
-    fn verify(
-        &self,
-        _: assignment_manager::todoist_sync::completion::CompletionSafetyCheck<'_>,
-    ) -> assignment_manager::todoist_sync::completion::CompletionSafety {
-        use assignment_manager::todoist_sync::completion::{Children, CompletionSafety};
-        CompletionSafety {
-            children: Children::Absent,
-            section_verified: true,
-            ..CompletionSafety::default()
-        }
-    }
-}
-
 fn create_bound(bridge: &Bridge, config: &Settings) {
     let clients = |config: &Settings| bridge.clients(config);
     run(Action::Initialize, config, clients, no_prompt).unwrap();
@@ -526,7 +509,7 @@ fn create_bound(bridge: &Bridge, config: &Settings) {
 }
 
 #[test]
-fn cli_todoist_completion_keeps_production_safety_gate_and_separate_approval() {
+fn cli_todoist_completion_uses_verified_policy_and_separate_approval() {
     let temp = tempfile::tempdir().unwrap();
     let config = settings(
         &temp.path().join("synthetic.json"),
@@ -536,20 +519,16 @@ fn cli_todoist_completion_keeps_production_safety_gate_and_separate_approval() {
     create_bound(&bridge, &config);
     bridge.remote.lock().unwrap().notion_done = true;
     let clients = |config: &Settings| bridge.clients(config);
-    let proved = |config: &Settings| {
-        let mut clients = bridge.clients(config)?;
-        clients.safety = Some(&IndependentProof);
-        Ok(clients)
-    };
     let (_, preview) = run(Action::DryRun { detail: true }, &config, clients, no_prompt).unwrap();
-    assert_eq!(preview["plan_counts"]["held"], 1);
-    assert_eq!(preview["plan_counts"]["complete_todoist"], 0);
+    assert_eq!(
+        preview["completion_api_validation"],
+        "verified_initial_completion_v1"
+    );
     assert_eq!(preview["can_apply"], false);
-    let (_, preview) = run(Action::DryRun { detail: true }, &config, proved, no_prompt).unwrap();
     assert_eq!(preview["plan_counts"]["complete_todoist"], 1);
     let hash = IntegratedPlanHash::parse(preview["plan_hash"].as_str().unwrap()).unwrap();
     assert_eq!(
-        run(Action::Apply(hash.clone()), &config, proved, no_prompt)
+        run(Action::Apply(hash.clone()), &config, clients, no_prompt)
             .unwrap()
             .0,
         2
@@ -561,23 +540,18 @@ fn cli_todoist_completion_keeps_production_safety_gate_and_separate_approval() {
         |_| true,
     )
     .unwrap();
-    let (_, still_held) =
-        run(Action::DryRun { detail: true }, &config, clients, no_prompt).unwrap();
-    let held_hash = IntegratedPlanHash::parse(still_held["plan_hash"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        run(Action::Apply(held_hash), &config, clients, no_prompt)
-            .unwrap()
-            .0,
-        6
-    );
     assert_eq!(bridge.remote.lock().unwrap().commands.len(), 1);
-    let (exit, applied) = run(Action::Apply(hash), &config, proved, no_prompt).unwrap();
+    let (exit, applied) = run(Action::Apply(hash), &config, clients, no_prompt).unwrap();
     assert_eq!(exit, 0, "{applied}");
     assert_eq!(applied["counts"]["baseline_confirmed"], 1);
     assert_eq!(
         bridge.remote.lock().unwrap().commands[1]["type"],
         "item_complete"
     );
+    let (_, repeated) = run(Action::DryRun { detail: true }, &config, clients, no_prompt).unwrap();
+    assert_eq!(repeated["plan_counts"]["complete_todoist"], 0);
+    assert_eq!(repeated["plan_counts"]["complete_notion"], 0);
+    assert_eq!(bridge.remote.lock().unwrap().commands.len(), 2);
     bridge.finish();
 }
 
@@ -596,17 +570,13 @@ fn cli_only_requests_writer_when_needed_and_rejects_missing_or_wrong_writer() {
         task["checked"] = json!(true);
         task["completed_at"] = json!(chrono::Utc::now());
     }
-    let proved = |config: &Settings| {
-        let mut clients = bridge.clients(config)?;
-        clients.safety = Some(&IndependentProof);
-        Ok(clients)
-    };
+    let clients = |config: &Settings| bridge.clients(config);
     let missing = |_: &Settings| Err(Failure::blocked("notion_completion_writer_missing"));
     let denied = |_: &Settings, _| panic!("unexpected confirmation");
     let (_, preview) = super::super::run(
         Action::DryRun { detail: true },
         &config,
-        proved,
+        clients,
         missing,
         denied,
     )
@@ -622,7 +592,7 @@ fn cli_only_requests_writer_when_needed_and_rejects_missing_or_wrong_writer() {
         super::super::run(
             Action::Apply(hash.clone()),
             &config,
-            proved,
+            clients,
             missing,
             denied
         )
@@ -635,7 +605,7 @@ fn cli_only_requests_writer_when_needed_and_rejects_missing_or_wrong_writer() {
     let (_, wrong) = super::super::run(
         Action::DryRun { detail: true },
         &config,
-        proved,
+        clients,
         load_writer,
         denied,
     )
@@ -646,7 +616,7 @@ fn cli_only_requests_writer_when_needed_and_rejects_missing_or_wrong_writer() {
         super::super::run(
             Action::Enable(ApprovalScope::CompleteNotion),
             &config,
-            proved,
+            clients,
             load_writer,
             denied
         )
@@ -658,7 +628,7 @@ fn cli_only_requests_writer_when_needed_and_rejects_missing_or_wrong_writer() {
     let (_, verified) = super::super::run(
         Action::DryRun { detail: true },
         &config,
-        proved,
+        clients,
         load_writer,
         denied,
     )
@@ -670,7 +640,7 @@ fn cli_only_requests_writer_when_needed_and_rejects_missing_or_wrong_writer() {
         super::super::run(
             Action::DryRun { detail: true },
             &config,
-            proved,
+            clients,
             missing,
             denied
         )
