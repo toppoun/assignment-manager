@@ -8,7 +8,7 @@ pub(crate) use sync::{encode_batch, valid_uuid};
 pub(crate) mod tests;
 
 #[doc(hidden)]
-pub use client::CompletionProbe;
+pub use client::{CompletionProbe, CompletionWriteProbe};
 pub use client::{TodoistClient, TodoistError};
 pub use model::{
     Account, CompletedTask, CompletedTaskHistory, DueDate, Project, ProjectVisibility, Task,

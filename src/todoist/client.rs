@@ -3,6 +3,7 @@ use std::{
     error::Error,
     fmt,
     io::{self, Read},
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -21,7 +22,9 @@ use super::model::{
 };
 
 mod probe;
+mod write_probe;
 pub use probe::CompletionProbe;
+pub use write_probe::CompletionWriteProbe;
 
 const ORIGIN: &str = "https://api.todoist.com";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -79,6 +82,7 @@ pub struct TodoistClient {
     http: Client,
     origin: Url,
     request_timeout: Duration,
+    requests: AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -157,6 +161,7 @@ impl TodoistClient {
             http,
             origin,
             request_timeout,
+            requests: AtomicUsize::new(0),
         })
     }
 
@@ -426,6 +431,7 @@ impl TodoistClient {
         }) {
             return Err(TodoistError::InvalidInput.into());
         }
+        self.requests.fetch_add(1, Ordering::Relaxed);
         let response = self.http.execute(request).map_err(|error| {
             if error.is_timeout() {
                 TodoistError::Timeout

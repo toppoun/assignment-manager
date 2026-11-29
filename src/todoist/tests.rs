@@ -15,6 +15,7 @@ use super::*;
 mod completed;
 mod completion_commands;
 mod probe;
+mod write_probe;
 
 const TOKEN: &str = "synthetic-todoist-credential";
 pub(crate) const PROJECT: &str = "ProjectABC";

@@ -150,7 +150,7 @@ impl From<WireProject> for Project {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct Task {
     pub id: String,
     pub user_id: String,

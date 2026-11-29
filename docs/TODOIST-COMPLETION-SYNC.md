@@ -272,6 +272,65 @@ cargo run --locked --offline --example todoist_completion_probe -- --approved-re
 | 先に子だけを完了し、その後に UI で親を完了 | 親の完了前後で子の個別 GET は 200、`checked=true`、`is_deleted=false`、`parent_id` は文字列、タスク ID は同一。`completed_at` は `2026-11-29T01:32:02.871Z`、`updated_at` は `2026-11-29T01:32:03.004964Z`、完了一覧の同一 ID は 1 件で、いずれも変化なし |
 | `limit=1` のページング | アクティブ一覧は `results`、中間カーソルは文字列、末尾は明示的な null で全 3 ページを取得。完了一覧は `items`、中間は文字列、空・単一・複数ページの末尾はいずれもキー省略 |
 
-親を完了した追加観測は Todoist UI の操作による。Sync API の `item_complete` で既に完了済みの子にどう作用するかは Phase 3E で確認する。追加観測では、末尾カーソルが省略された完了一覧を実環境でも複数ページすべて解析できた。
+親を完了した追加観測は Todoist UI の操作による。Sync API の `item_complete` で既に完了済みの子・孫を比較した結果は §15 に記録する。追加観測では、末尾カーソルが省略された完了一覧を実環境でも複数ページすべて解析できた。
 
 短期実測では、個別 GET が履歴の取得可否とは独立に現在完了を示した。一方で、公式資料の個別 GET の説明はアクティブタスクを対象とする。長期間経過した完了済みタスクの取得、無料プランの履歴保持、障害・権限変更、並行変更、今回観測しなかった種類には実測を外挿しない。404 と一覧消失から削除・完了を推定しない。 [Todoist API v1](https://developer.todoist.com/api/v1/) · [Todoist OpenAPI](https://developer.todoist.com/openapi.json)
+
+## 14. Phase 3E-3A の単発完了診断
+
+`todoist_completion_probe` の `--approved-complete` と `--approved-complete-propagation` は手動の検証専用です。入力したアカウントとプロジェクト ID を照合し、実プロジェクト名が `AssignmentManager Test` の有効・非共有・非公開の個人プロジェクトに限ります。通常の同期設定、資格情報ストア、StateStore、書き込み承認を使いません。既存の `--approved-read` は読み取り専用です。
+
+1. Todoist UI で各ケースに専用の `AM3E3-` で始まる架空タスクを作ります。既存同期タスクは対象から外し、作成直後の試験用タスクを使います。タスクのリンクから ID を控え、完了済みを含む子孫の全構成を UI で照合します。実行中は対象プロジェクトの別クライアントでの編集や移動を止めます。
+2. 履歴窓の開始は子孫を完了する前、終了は診断の読み戻しが終わる時点より後に設定します。上限は UTC 暦で 3 か月です。完了履歴に含まれない期間や保持範囲があるため、一覧だけから子孫の不在は保証できません。UI で全子孫を確認できないケースでは承認を中止します。
+3. 非表示プロンプトに検証アカウントのトークンを入力します。診断はアカウント、プロジェクト、アクティブ一覧全ページ、完了履歴全ページを読み、一覧で所属を確認できた対象と宣言済みの子孫を個別取得します。関連セクションも個別取得して所属と状態を検証します。標準エラー出力で対象 ID、発見した子孫、予定 UUID を確認し、通常モードでは `COMPLETE <対象ID>`、伝播モードでは `PROPAGATE <対象ID>` と入力します。Enter だけで中止できます。
+4. 承認した観測と再取得の内容が一致した場合、`item_complete` を1件だけ送信します。判定と読み戻しを標準出力に JSON 1 行で出力します。両一覧、個別取得、セクション、完了済み子孫の日時、対象外のプロジェクト内行の変化を比較します。リクエスト回数には読み取りのリトライを含み、実行時間には承認待ちを含みます。書き込みは再送しません。 [Todoist の完了コマンド](https://developer.todoist.com/api/v1/#complete-task)
+
+| ケース | UI での初期状態 | コマンド |
+| --- | --- | --- |
+| A | `AM3E3-A`。親・子・セクションなし、未完了 | `--approved-complete` |
+| B | `AM3E3-B` は未完了。配下の `AM3E3-B-Child` と `AM3E3-B-Grandchild` を孫、子の順に完了 | `--approved-complete` と両 ID の `--completed-descendant` |
+| C | `AM3E3-C` と配下の `AM3E3-C-Child`、`AM3E3-C-Grandchild` がすべて未完了 | `--approved-complete-propagation` と両 ID の `--open-descendant` |
+| D | `AM3E3-D`。検証用セクション内の独立した未完了タスク | `--approved-complete` |
+| E | A〜D で完了した同じ ID を指定 | `--approved-read` で各 ID を再観測 |
+
+```powershell
+cargo build --locked --offline --example todoist_completion_probe
+$Probe = '.\target\debug\examples\todoist_completion_probe.exe'
+$Since = [DateTime]::UtcNow.AddDays(-1).ToString('o')
+$Until = [DateTime]::UtcNow.AddHours(1).ToString('o')
+& $Probe --approved-complete $AccountId $ProjectId $TaskA $Since $Until
+& $Probe --approved-complete $AccountId $ProjectId $TaskB $Since $Until --completed-descendant $BChild --completed-descendant $BGrandchild
+& $Probe --approved-complete-propagation $AccountId $ProjectId $TaskC $Since $Until --open-descendant $CChild --open-descendant $CGrandchild
+& $Probe --approved-complete $AccountId $ProjectId $TaskD $Since $Until
+& $Probe --approved-read $AccountId $ProjectId $TaskA $Since $Until 1
+```
+
+`confirmed` と終了コード 0 は、同じ UUID に対する `ok`、対象と認めた未完了子孫の個別 GET での完了、アクティブ一覧からの除外、同じ履歴窓に一致する完了履歴 1 件を確認したことを表します。B では全 `completed_descendant_times_preserved` が `true`、全ケースで `unexpected_change` が `false` であることも確認します。`blocked` / `cancelled` は 2、`rejected` は 3、`outcome_unknown` は 4、`readback_failed` / `unexpected_change` は 5 です。異常時は対象と UUID の記録を保全して読み取りだけで調べます。API の照合と送信は原子的でなく、送信直前の競合や履歴保持範囲外の子孫はこの診断だけでは排除できません。
+
+## 15. Phase 3E-3 の実 API 検証結果（2026-11-29）
+
+ユーザーが非共有・非公開の個人用検証プロジェクトと専用の架空タスクで、ケース A〜D を各1回実施した。各ケースで `item_complete` は1コマンドだけ送信した。
+
+| ケース | 結果 | API 要求数 | 経過時間（ms） |
+| --- | --- | ---: | ---: |
+| A 独立タスク | `confirmed` | 16 | 27030 |
+| B 完了済みの子・孫を持つ親 | `confirmed` | 22 | 14511 |
+| C 未完了の子・孫を持つ親 | `confirmed` | 22 | 14401 |
+| D セクション内の独立タスク | `confirmed` | 19 | 11605 |
+
+全ケースで API 応答は `ok`、終了コードは 0、`readback.complete=true`、`unexpected_change=false`、`other_project_rows_changed=false` だった。API 要求数は診断の読み取りと送信を含む。経過時間は対話承認を含む診断全体の時間で、API 処理時間は別途計測していない。
+
+- A では独立した未完了タスクを完了できた。新たに完了したタスクは同じ ID の個別 GET が HTTP 200 で成功し、`checked=true`、`is_deleted=false`、`completed_at` ありとなった。アクティブ一覧の一致は 0 件、完了履歴の一致は 1 件だった。
+- B では親を完了しても、完了済みの子・孫の `completed_at` と `updated_at` は維持された。
+- C では親に対する1回の `item_complete` で、宣言した未完了の子・孫も完了した。
+- D ではタスク完了後も `section_id` が維持された。
+
+### ケース E の独立した読み戻し
+
+A〜D の対象と子孫を合わせた全8タスクを、読み取り専用の `--approved-read` で再取得した。全件で `individual.client_accepts=true`、`active.client_accepts=true`、`completed.client_accepts=true` を確認した。個別 GET は HTTP 200、`checked=true`、`is_deleted=false`、`completed_at` ありで、アクティブ一覧の一致は 0 件、完了履歴の一致は 1 件だった。各タスクの `completed_at` と `updated_at` は直前の書き込み診断の読み戻しと一致した。
+
+### 残存リスク
+
+- 直前の再照合と送信は原子的に行えない。その間のタスクの移動、子孫の追加、再オープンなどは、この試験から安全性を判断できない。
+- 完了履歴の取得は指定した期間とサービス側の保持範囲に限られる。ページングが完了しても、その範囲外にある完了済み子孫の不在は証明できない。
+- 各ケース1回の観測であり、並行変更、反復実行、長期の履歴保持や運用時の性能には一般化しない。通常同期の完了 API 検証ゲートは `pending` のままとし、子孫・セクションの安全条件を維持する。
