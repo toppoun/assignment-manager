@@ -5,7 +5,8 @@ use aws_lc_rs::digest::{SHA256, digest};
 use super::*;
 
 const PLAN_VERSION: &str = "todoist-v1";
-const POLICY_VERSION: &str = "todoist-policy-v1";
+// Require a fresh approval and preview when project eligibility rules change.
+const POLICY_VERSION: &str = "todoist-policy-v2";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]

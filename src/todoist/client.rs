@@ -16,7 +16,12 @@ use reqwest::{
 use serde::{Deserialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
-use super::model::{Account, CompletedTask, CompletedTaskHistory, Project, Task, valid_id};
+use super::model::{
+    Account, CompletedTask, CompletedTaskHistory, Project, Task, TaskDetail, valid_id,
+};
+
+mod probe;
+pub use probe::CompletionProbe;
 
 const ORIGIN: &str = "https://api.todoist.com";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -30,6 +35,19 @@ const MAX_LIST_PAGES: usize = 50;
 const MAX_LIST_TASKS: usize = 10_000;
 const PAGE_SIZE: u16 = 200;
 const COMPLETED_PAGE_SIZE: usize = 50;
+
+#[derive(Deserialize)]
+struct ActivePage {
+    results: Vec<Task>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CompletedPage {
+    items: Vec<CompletedTask>,
+    next_cursor: Option<String>,
+}
 
 /// A sanitized error. No remote messages, response bodies, or credentials are retained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +200,35 @@ impl TodoistClient {
         Ok(task)
     }
 
+    /// Read an individual task for completion observation. The caller must
+    /// first verify the account and project and select an owned task ID.
+    /// A response for another project is returned without the task payload.
+    pub fn task_detail(&self, project_id: &str, task_id: &str) -> Result<TaskDetail, TodoistError> {
+        check_id(project_id)?;
+        check_id(task_id)?;
+        let (status, body) = self.retry_read(
+            Instant::now() + READ_BUDGET,
+            || self.request(Method::GET, &["tasks", task_id], &[]),
+            |request| self.send_body(request),
+        )?;
+        if status != 200 {
+            return Err(TodoistError::Http(status));
+        }
+        let task: Task =
+            serde_json::from_slice(&body).map_err(|_| TodoistError::InvalidResponse)?;
+        if task.id != task_id {
+            return Err(TodoistError::UnexpectedResource);
+        }
+        validate_task_fields(&task)?;
+        let account_id = task.user_id.clone();
+        Ok(TaskDetail {
+            account_id,
+            project_id: project_id.into(),
+            task_id: task_id.into(),
+            task: (task.project_id == project_id).then_some(task),
+        })
+    }
+
     /// Return a complete project-scoped list, including when it is empty.
     pub fn active_tasks(&self, project_id: &str) -> Result<Vec<Task>, TodoistError> {
         self.read_active_tasks(project_id, MAX_LIST_PAGES, MAX_LIST_TASKS)
@@ -193,12 +240,6 @@ impl TodoistClient {
         max_pages: usize,
         max_tasks: usize,
     ) -> Result<Vec<Task>, TodoistError> {
-        #[derive(Deserialize)]
-        struct Page {
-            results: Vec<Task>,
-            #[serde(deserialize_with = "Deserialize::deserialize")]
-            next_cursor: Option<String>,
-        }
         check_id(project_id)?;
         let deadline = Instant::now() + READ_BUDGET;
         let mut cursor = None::<String>;
@@ -207,7 +248,7 @@ impl TodoistClient {
         let mut seen_ids = HashSet::new();
         let page_size = PAGE_SIZE.to_string();
         for _ in 0..max_pages {
-            let page: Page = self.read(deadline, || {
+            let page: ActivePage = self.read(deadline, || {
                 let mut query = vec![("project_id", project_id), ("limit", page_size.as_str())];
                 if let Some(cursor) = &cursor {
                     query.push(("cursor", cursor));
@@ -236,7 +277,7 @@ impl TodoistClient {
 
     /// Read completion history for one project in the UTC interval `[since, until)`.
     /// Use nonempty windows of at most three UTC calendar months. A successful
-    /// result includes every validated page through an explicit terminal cursor.
+    /// result includes every validated page through a null or omitted terminal cursor.
     /// The records provide historical evidence. The task's current state requires
     /// separate observation.
     pub fn completed_tasks(
@@ -256,21 +297,8 @@ impl TodoistClient {
         max_pages: usize,
         max_tasks: usize,
     ) -> Result<CompletedTaskHistory, TodoistError> {
-        #[derive(Deserialize)]
-        struct Page {
-            items: Vec<CompletedTask>,
-            #[serde(deserialize_with = "Deserialize::deserialize")]
-            next_cursor: Option<String>,
-        }
-
         check_id(project_id)?;
-        if since >= until
-            || !(1..=9999).contains(&since.year())
-            || !(1..=9999).contains(&until.year())
-            || since
-                .checked_add_months(Months::new(3))
-                .is_none_or(|latest| until > latest)
-        {
+        if !valid_completion_window(since, until) {
             return Err(TodoistError::InvalidInput);
         }
 
@@ -282,7 +310,7 @@ impl TodoistClient {
         let mut seen_cursors = HashSet::new();
         let mut records = Vec::new();
         for _ in 0..max_pages {
-            let page: Page = self.read(deadline, || {
+            let page: CompletedPage = self.read(deadline, || {
                 let mut query = vec![
                     ("project_id", project_id),
                     ("since", from.as_str()),
@@ -337,13 +365,22 @@ impl TodoistClient {
         deadline: Instant,
         make_request: impl Fn() -> RequestBuilder,
     ) -> Result<T, TodoistError> {
+        self.retry_read(deadline, make_request, |request| self.send_once(request))
+    }
+
+    fn retry_read<T>(
+        &self,
+        deadline: Instant,
+        make_request: impl Fn() -> RequestBuilder,
+        send: impl Fn(RequestBuilder) -> Result<T, Failure>,
+    ) -> Result<T, TodoistError> {
         for attempt in 0..READ_ATTEMPTS {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(TodoistError::Timeout);
             }
             let request = make_request().timeout(self.request_timeout.min(remaining));
-            match self.send_once(request) {
+            match send(request) {
                 Ok(response) => return Ok(response),
                 Err(failure) => {
                     if attempt + 1 == READ_ATTEMPTS || !retryable(failure.error) {
@@ -367,6 +404,11 @@ impl TodoistClient {
         &self,
         builder: RequestBuilder,
     ) -> Result<T, Failure> {
+        let (_, body) = self.send_body(builder)?;
+        serde_json::from_slice(&body).map_err(|_| TodoistError::InvalidResponse.into())
+    }
+
+    fn send_body(&self, builder: RequestBuilder) -> Result<(u16, Vec<u8>), Failure> {
         let request = builder.build().map_err(|_| TodoistError::InvalidInput)?;
         if request.body().is_some_and(|body| {
             body.as_bytes()
@@ -400,9 +442,17 @@ impl TodoistClient {
                 retry_after: header_delay.max(body_delay),
             });
         }
-        let body = read_body(response)?;
-        serde_json::from_slice(&body).map_err(|_| TodoistError::InvalidResponse.into())
+        Ok((status.as_u16(), read_body(response)?))
     }
+}
+
+fn valid_completion_window(since: DateTime<Utc>, until: DateTime<Utc>) -> bool {
+    since < until
+        && (1..=9999).contains(&since.year())
+        && (1..=9999).contains(&until.year())
+        && since
+            .checked_add_months(Months::new(3))
+            .is_some_and(|latest| until <= latest)
 }
 
 #[derive(Deserialize)]
@@ -495,7 +545,12 @@ fn validate_task(task: &Task, project_id: &str) -> Result<(), TodoistError> {
     if task.project_id != project_id {
         return Err(TodoistError::UnexpectedResource);
     }
+    validate_task_fields(task)
+}
+
+fn validate_task_fields(task: &Task) -> Result<(), TodoistError> {
     if !valid_id(&task.id)
+        || !valid_id(&task.project_id)
         || !valid_id(&task.user_id)
         || task.parent_id.as_deref().is_some_and(|id| !valid_id(id))
         || task.section_id.as_deref().is_some_and(|id| !valid_id(id))

@@ -2,7 +2,7 @@ use chrono::{DateTime, NaiveDate};
 
 use crate::{
     notion::{NotionAssignmentPage, NotionCourseReference, NotionReadOption},
-    todoist::{DueDate, TaskDue},
+    todoist::{DueDate, ProjectVisibility, TaskDue},
 };
 
 use super::*;
@@ -138,7 +138,7 @@ impl Scenario {
                 is_deleted: false,
                 is_frozen: false,
                 is_shared: false,
-                has_public_link: false,
+                visibility: ProjectVisibility::Private,
                 workspace_id: None,
                 inbox_project: Some(false),
             },
@@ -711,7 +711,7 @@ fn incomplete_or_wrong_scope_inputs_do_not_produce_plans() {
         Some(PlanError::ScopeMismatch)
     );
     scenario.notion.assignments_data_source_id = SOURCE.into();
-    scenario.project.has_public_link = true;
+    scenario.project.visibility = ProjectVisibility::Public;
     assert_eq!(
         plan_sync(scenario.input()).err(),
         Some(PlanError::IneligibleProject)

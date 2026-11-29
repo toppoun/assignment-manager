@@ -2,7 +2,8 @@ use chrono::{DateTime, Utc};
 
 use crate::{
     notion::NotionAssignmentPage,
-    todoist::{CompletedTask, CompletedTaskHistory, Task},
+    todoist::{CompletedTask, CompletedTaskHistory, Task, TaskDetail, TodoistError},
+    todoist_sync::SyncTarget,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,20 +95,143 @@ pub struct TodoistObservation<'a> {
     pub current: TodoistCurrent<'a>,
 }
 
+impl<'a> TodoistObservation<'a> {
+    /// Reconcile an owned task's individual read with its entry in the fully
+    /// paginated active list for the same authenticated account and project.
+    /// A complete read with no matching row is represented by `Complete(None)`.
+    pub fn from_task_detail(
+        target: &SyncTarget,
+        task_id: &'a str,
+        detail: Result<&'a TaskDetail, TodoistError>,
+        active_entry: Read<Option<&Task>>,
+        children: Children,
+        section_verified: bool,
+    ) -> Self {
+        let current = reconcile_task(
+            target,
+            task_id,
+            detail,
+            active_entry,
+            children,
+            section_verified,
+        );
+        Self { task_id, current }
+    }
+}
+
 pub enum TodoistCurrent<'a> {
+    /// Current incomplete state from an active task observation.
     Active {
         task: &'a Task,
         children: Children,
         /// Required for a task assigned to a section.
         section_verified: bool,
     },
-    /// An explicit positive current-state observation supplied by a verified
-    /// method. History rows, flags, and a 404 cannot supply this observation.
-    VerifiedComplete,
+    VerifiedComplete(VerifiedCompleteTask<'a>),
+    Unclassified,
     NotFound,
     Conflict,
     OutOfScope(OutOfScope),
-    Failed,
+    Failed(ReadFailure),
+}
+
+/// A current completed task corroborated by an individual GET and the active
+/// list. The fields also preserve eligibility evidence for the pure planner.
+pub struct VerifiedCompleteTask<'a> {
+    pub(super) task: &'a Task,
+    pub(super) children: Children,
+    pub(super) section_verified: bool,
+}
+
+impl<'a> TodoistCurrent<'a> {
+    pub(super) fn task_context(&self) -> Option<(&'a Task, Children, bool)> {
+        match self {
+            Self::Active {
+                task,
+                children,
+                section_verified,
+            }
+            | Self::VerifiedComplete(VerifiedCompleteTask {
+                task,
+                children,
+                section_verified,
+            }) => Some((task, *children, *section_verified)),
+            _ => None,
+        }
+    }
+}
+
+fn reconcile_task<'a>(
+    target: &SyncTarget,
+    task_id: &str,
+    detail: Result<&'a TaskDetail, TodoistError>,
+    active_entry: Read<Option<&Task>>,
+    children: Children,
+    section_verified: bool,
+) -> TodoistCurrent<'a> {
+    let active = active_entry.result().copied();
+    let listed = active.is_ok_and(|row| row.is_some());
+    let detail = match detail {
+        Ok(detail) => detail,
+        Err(TodoistError::NotFound) if listed => return TodoistCurrent::Conflict,
+        Err(TodoistError::NotFound) => return TodoistCurrent::NotFound,
+        Err(TodoistError::UnexpectedResource) => return TodoistCurrent::Conflict,
+        Err(_) => return TodoistCurrent::Failed(ReadFailure::Failed),
+    };
+    if detail.task_id != task_id
+        || detail.project_id != target.todoist_project_id
+        || detail.account_id != target.todoist_account_id
+    {
+        return TodoistCurrent::Conflict;
+    }
+    let Some(task) = detail.task.as_ref() else {
+        return if listed {
+            TodoistCurrent::Conflict
+        } else {
+            TodoistCurrent::OutOfScope(OutOfScope::Moved)
+        };
+    };
+    if task.is_deleted {
+        return if listed {
+            TodoistCurrent::Conflict
+        } else {
+            TodoistCurrent::OutOfScope(OutOfScope::Deleted)
+        };
+    }
+    let active = match active {
+        Ok(row) => row,
+        Err(error) => return TodoistCurrent::Failed(error),
+    };
+    match (task.checked, task.completed_at, active) {
+        (false, None, Some(row)) if active_agrees(task, row) => TodoistCurrent::Active {
+            task,
+            children,
+            section_verified,
+        },
+        (true, Some(_), None) if is_recurring(task) => TodoistCurrent::Unclassified,
+        (true, Some(_), None) => TodoistCurrent::VerifiedComplete(VerifiedCompleteTask {
+            task,
+            children,
+            section_verified,
+        }),
+        _ => TodoistCurrent::Conflict,
+    }
+}
+
+fn is_recurring(task: &Task) -> bool {
+    task.due.as_ref().is_some_and(|due| due.is_recurring)
+}
+
+fn active_agrees(detail: &Task, row: &Task) -> bool {
+    row.id == detail.id
+        && row.project_id == detail.project_id
+        && row.user_id == detail.user_id
+        && !row.checked
+        && !row.is_deleted
+        && row.completed_at.is_none()
+        && row.parent_id == detail.parent_id
+        && row.section_id == detail.section_id
+        && is_recurring(row) == is_recurring(detail)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,14 +341,15 @@ pub(super) fn observe_todoist(
                 evidence: EvidenceKind::TodoistActive,
             }
         }
-        Some(TodoistCurrent::VerifiedComplete) => Observation::Confirmed {
+        Some(TodoistCurrent::VerifiedComplete(_)) => Observation::Confirmed {
             state: CompletionState::Complete,
             evidence: EvidenceKind::TodoistVerifiedComplete,
         },
         Some(TodoistCurrent::Active { .. } | TodoistCurrent::Conflict) => Observation::Conflict,
         Some(TodoistCurrent::OutOfScope(reason)) => Observation::OutOfScope(*reason),
-        Some(TodoistCurrent::Failed) => Observation::ReadFailed(ReadFailure::Failed),
+        Some(TodoistCurrent::Failed(error)) => Observation::ReadFailed(*error),
         Some(TodoistCurrent::NotFound) => unknown(Unknown::NotFound),
+        Some(TodoistCurrent::Unclassified) => unknown(Unknown::Unclassified),
         None => unknown(Unknown::Missing),
     }
 }

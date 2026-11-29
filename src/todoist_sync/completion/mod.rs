@@ -6,7 +6,7 @@ mod plan;
 pub use observation::{
     Children, CompletionEvidence, CompletionState, EvidenceKind, History, NotionCurrent,
     NotionObservation, Observation, OutOfScope, Read, ReadFailure, TodoistCurrent,
-    TodoistObservation, Unknown,
+    TodoistObservation, Unknown, VerifiedCompleteTask,
 };
 pub use plan::{
     Baseline, BaselineRecord, CompletionAction, CompletionCounts, CompletionEntry,

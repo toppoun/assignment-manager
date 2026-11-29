@@ -91,6 +91,40 @@ fn reads_history_with_false_checked_and_preserves_scope_for_empty_history() {
 }
 
 #[test]
+fn omitted_completed_cursor_is_terminal_for_empty_single_and_multiple_pages() {
+    let (client, server) = mock(vec![
+        reply("GET", PATH, json!({"items": []})),
+        reply("GET", PATH, json!({"items": [record("TaskA", SINCE)]})),
+        history_reply(vec![record("TaskA", SINCE)], Some(CURSOR), None),
+        respond(
+            "GET",
+            PATH,
+            200,
+            "",
+            json!({"items":[record("TaskB", SINCE)]}).to_string(),
+            |request| expect_query(request, Some(CURSOR)),
+        ),
+        reply("GET", "/api/v1/tasks", json!({"results":[] })),
+    ]);
+    assert!(read_history(&client).unwrap().records().is_empty());
+    assert_eq!(read_history(&client).unwrap().records()[0].id, "TaskA");
+    let history = read_history(&client).unwrap();
+    assert_eq!(
+        history
+            .records()
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["TaskA", "TaskB"]
+    );
+    assert_eq!(
+        client.active_tasks(PROJECT).err(),
+        Some(TodoistError::InvalidResponse)
+    );
+    server.finish();
+}
+
+#[test]
 fn reads_all_pages_and_preserves_multiple_completions_of_one_recurring_task() {
     let mut first = record("RecurringA", "2026-08-10T09:00:00+09:00");
     first["due"] = json!({"date":"2026-08-11", "is_recurring":true, "string":"every day"});
@@ -243,7 +277,6 @@ fn rejects_invalid_and_missing_history_fields() {
         script.push(history_reply(vec![row], None, None));
     }
     script.push(reply("GET", PATH, json!({"next_cursor": null})));
-    script.push(reply("GET", PATH, json!({"items": []})));
     let count = script.len();
     let (client, server) = mock(script);
     for _ in 0..count {

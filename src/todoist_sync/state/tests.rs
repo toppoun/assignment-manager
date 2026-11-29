@@ -10,7 +10,8 @@ use chrono::TimeDelta;
 use crate::{
     notion::{NotionAssignmentPage, NotionAssignmentSnapshot},
     todoist::{
-        Account, CommandOutcome, CommandResult, DueDate, Project, SyncError, TaskDue, TodoistError,
+        Account, CommandOutcome, CommandResult, DueDate, Project, ProjectVisibility, SyncError,
+        TaskDue, TodoistError,
     },
     todoist_sync::{
         Change, ChangeLimits, CreateFields, MappingSettings, PlanAction, PlanInput,
@@ -834,7 +835,7 @@ fn plan_input_retains_pending_pages_and_confirmed_empty_management() {
                 is_deleted: false,
                 is_frozen: false,
                 is_shared: false,
-                has_public_link: false,
+                visibility: ProjectVisibility::Private,
                 workspace_id: None,
                 inbox_project: Some(false),
             },

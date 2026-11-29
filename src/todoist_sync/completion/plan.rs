@@ -6,7 +6,7 @@ use crate::todoist::Project;
 
 use super::{
     Children, CompletionEvidence, CompletionState, History, NotionObservation, Observation, Read,
-    TodoistCurrent, TodoistObservation,
+    ReadFailure, TodoistCurrent, TodoistObservation,
     observation::{observe_notion, observe_todoist},
 };
 use crate::todoist_sync::{
@@ -23,7 +23,8 @@ pub struct TodoistRead<'a> {
     pub account_id: &'a str,
     pub project: &'a Project,
     pub tasks: Read<&'a [TodoistObservation<'a>]>,
-    pub history: Read<History<'a>>,
+    /// Optional diagnostic evidence, independent of the current-state read.
+    pub history: Option<Read<History<'a>>>,
 }
 
 pub struct CompletionPlanInput<'a> {
@@ -145,6 +146,7 @@ pub struct ExceededCompletionLimit {
 pub struct CompletionPlan {
     pub target: SyncTarget,
     pub history_window: Option<std::ops::Range<DateTime<Utc>>>,
+    pub history_failure: Option<ReadFailure>,
     pub entries: Vec<CompletionEntry>,
     pub counts: CompletionCounts,
     pub exceeded_limits: Vec<ExceededCompletionLimit>,
@@ -183,7 +185,7 @@ pub fn plan_completion(
     input: CompletionPlanInput<'_>,
 ) -> Result<CompletionPlan, CompletionPlanError> {
     let target = input.target;
-    let history = input.todoist.history.result();
+    let history = input.todoist.history.as_ref().map(Read::result).transpose();
     if !canonical_notion_id(&target.notion_data_source_id)
         || !valid_todoist_id(&target.todoist_project_id)
         || !valid_todoist_id(&target.todoist_account_id)
@@ -194,7 +196,8 @@ pub fn plan_completion(
         || input.notion.data_source_id != target.notion_data_source_id
         || input.todoist.account_id != target.todoist_account_id
         || input.todoist.project.id != target.todoist_project_id
-        || history.is_ok_and(|history| history.project_id != target.todoist_project_id)
+        || history
+            .is_ok_and(|history| history.is_some_and(|h| h.project_id != target.todoist_project_id))
     {
         return Err(CompletionPlanError::ScopeMismatch);
     }
@@ -254,7 +257,7 @@ pub fn plan_completion(
         if !valid_todoist_id(observation.task_id) {
             return Err(CompletionPlanError::InvalidInput);
         }
-        if let TodoistCurrent::Active { task, .. } = observation.current {
+        if let Some((task, _, _)) = observation.current.task_context() {
             if task.id != observation.task_id
                 || task.project_id != target.todoist_project_id
                 || task.user_id != target.todoist_account_id
@@ -284,7 +287,7 @@ pub fn plan_completion(
     }
 
     let mut evidence_by_task = BTreeMap::<_, Vec<_>>::new();
-    if let Ok(history) = history {
+    if let Ok(Some(history)) = history {
         for record in history
             .records
             .iter()
@@ -308,7 +311,7 @@ pub fn plan_completion(
             Ok(_) => observe_notion(pages.get(page_id).copied()),
             Err(error) => Observation::ReadFailed(error),
         };
-        let todoist = match todoist_read.and(history) {
+        let todoist = match todoist_read {
             Ok(_) => observe_todoist(current_task, !evidence.is_empty()),
             Err(error) => Observation::ReadFailed(error),
         };
@@ -316,7 +319,10 @@ pub fn plan_completion(
             CompletionAction::RecoverFirst
         } else {
             let action = compare(baseline, &notion, &todoist);
-            if matches!(action, CompletionAction::CompleteTodoist(_)) {
+            if matches!(
+                action,
+                CompletionAction::CompleteTodoist(_) | CompletionAction::CompleteNotion(_)
+            ) {
                 match structure_hold(current_task, observed_parents.contains(task_id)) {
                     Some(reason) => CompletionAction::Held(reason),
                     None => action,
@@ -367,7 +373,11 @@ pub fn plan_completion(
     .collect();
     Ok(CompletionPlan {
         target: target.clone(),
-        history_window: history.ok().map(|history| history.interval.clone()),
+        history_window: history
+            .ok()
+            .flatten()
+            .map(|history| history.interval.clone()),
+        history_failure: history.err(),
         entries,
         counts,
         exceeded_limits,
@@ -422,11 +432,7 @@ fn compare(baseline: Baseline, notion: &Observation, todoist: &Observation) -> C
 }
 
 fn structure_hold(current: Option<&TodoistCurrent<'_>>, observed_child: bool) -> Option<Hold> {
-    let Some(TodoistCurrent::Active {
-        task,
-        children,
-        section_verified,
-    }) = current
+    let Some((task, children, section_verified)) = current.and_then(TodoistCurrent::task_context)
     else {
         return Some(Hold::UnverifiedStructure);
     };
@@ -434,9 +440,9 @@ fn structure_hold(current: Option<&TodoistCurrent<'_>>, observed_child: bool) ->
         Some(Hold::RecurringTask)
     } else if task.parent_id.is_some() {
         Some(Hold::HasParent)
-    } else if observed_child || *children == Children::Present {
+    } else if observed_child || children == Children::Present {
         Some(Hold::HasChildren)
-    } else if *children == Children::Unknown || (task.section_id.is_some() && !section_verified) {
+    } else if children == Children::Unknown || (task.section_id.is_some() && !section_verified) {
         Some(Hold::UnverifiedStructure)
     } else {
         None

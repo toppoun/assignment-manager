@@ -19,6 +19,7 @@ const TODOIST_TOKEN: &str = "synthetic-todoist-fixture-token";
 #[derive(Default)]
 struct Remote {
     title: Option<String>,
+    project_public: bool,
     task: Option<Value>,
     commands: Vec<Value>,
     receipt: Option<Value>,
@@ -156,7 +157,9 @@ impl Remote {
             match (method, url.path()) {
                 ("GET", "/api/v1/projects/SyntheticProject") => json!({
                     "id":"SyntheticProject","is_archived":false,"is_deleted":false,"is_frozen":false,
-                    "is_shared":false,"inbox_project":false,"public_key":""
+                    "is_shared":false,"inbox_project":false,"public_key":"synthetic-project-invitation",
+                    "public_access":self.project_public,
+                    "access":{"visibility":if self.project_public {"public"} else {"restricted"}}
                 }),
                 ("GET", "/api/v1/tasks") => {
                     assert!(
@@ -225,6 +228,14 @@ fn cli_loopback_initialization_approval_preview_apply_and_recovery() {
     let no_prompt = |_: &Settings| panic!("unexpected confirmation");
     let clients = |config: &Settings| bridge.clients(config);
     let local_only = |_: &Settings| panic!("unexpected credential read");
+    bridge.remote.lock().unwrap().project_public = true;
+    assert_eq!(
+        run(Action::Initialize, &config, clients, no_prompt)
+            .unwrap_err()
+            .code,
+        "ineligible_project"
+    );
+    bridge.remote.lock().unwrap().project_public = false;
     assert_eq!(
         run(Action::Initialize, &config, clients, no_prompt)
             .unwrap()
@@ -261,11 +272,20 @@ fn cli_loopback_initialization_approval_preview_apply_and_recovery() {
         TODOIST_TOKEN,
         "synthetic-private-note",
         "synthetic-private-url",
+        "synthetic-project-invitation",
     ] {
         assert!(!output.contains(secret));
     }
     assert_eq!(std::fs::read(&database).unwrap(), initial_database);
     assert_eq!(approval::status(&config).unwrap(), ApprovalStatus::Missing);
+    bridge.remote.lock().unwrap().project_public = true;
+    assert_eq!(
+        run(Action::Enable, &config, clients, no_prompt)
+            .unwrap_err()
+            .code,
+        "ineligible_project"
+    );
+    bridge.remote.lock().unwrap().project_public = false;
     assert_eq!(
         run(Action::Enable, &config, clients, |_| false)
             .unwrap_err()
@@ -302,6 +322,12 @@ fn cli_loopback_initialization_approval_preview_apply_and_recovery() {
     assert_eq!(preview["phase"], "recovery");
     assert_eq!(preview["recovery_sends"], 1);
     let hash = PlanHash::parse(preview["plan_hash"].as_str().unwrap()).unwrap();
+    bridge.remote.lock().unwrap().project_public = true;
+    let (exit, blocked) = run(Action::Apply(hash.clone()), &config, clients, no_prompt).unwrap();
+    assert_eq!(exit, 2);
+    assert_eq!(blocked["error"], "ineligible_project");
+    assert_eq!(bridge.remote.lock().unwrap().commands.len(), 1);
+    bridge.remote.lock().unwrap().project_public = false;
     let (exit, recovered) = run(Action::Apply(hash), &config, clients, no_prompt).unwrap();
     assert_eq!(exit, 0);
     assert_eq!(recovered["repreview_required"], true);

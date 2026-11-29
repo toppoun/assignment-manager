@@ -186,6 +186,22 @@ fn approval_is_scoped_to_target_directory_limits_and_policy() {
 }
 
 #[test]
+fn approval_issued_under_the_old_project_policy_is_stale() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = settings(&directory.path().join("synthetic.json"), &config_json());
+    StateStore::initialize(&config.directory, &config.target).unwrap();
+    let _writer = StateStore::open_writer(&config.directory, &config.target).unwrap();
+    approval::enable(&config).unwrap();
+    let path = config.directory.join("todoist-write-approval.v1.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let policy = saved["policy"].as_str().unwrap();
+    assert!(policy.starts_with("todoist-policy-v2:"));
+    saved["policy"] = json!(policy.replacen("todoist-policy-v2:", "todoist-policy-v1:", 1));
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert_eq!(approval::status(&config).unwrap(), ApprovalStatus::Stale);
+}
+
+#[test]
 fn failed_or_partial_results_keep_stable_exit_status_and_counts() {
     use assignment_manager::todoist_sync::apply::{AppliedOperation, OperationStatus};
     let report = ApplyReport {

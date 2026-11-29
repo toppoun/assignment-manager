@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use crate::{
     notion::{NotionAssignmentSnapshot, NotionReadOption},
-    todoist::{Account, DueDate, Project, TaskDue},
+    todoist::{Account, DueDate, Project, TaskDue, tests as mock_api},
     todoist_sync::{
         Binding, ChangeLimits, HoldReason, ManagedFields, MappingSettings, PlanAction, PlanInput,
         SyncState, SyncTarget, TodoistSnapshot, plan_sync,
@@ -55,7 +55,8 @@ impl Fixture {
             },
             project: serde_json::from_value(serde_json::json!({
                 "id": PROJECT, "is_archived": false, "is_deleted": false, "is_frozen": false,
-                "is_shared": false, "inbox_project": false, "public_key": ""
+                "is_shared": false, "inbox_project": false, "public_key": "synthetic-project-invitation",
+                "public_access": false, "access": {"visibility": "restricted"}
             }))
             .unwrap(),
             task: Task {
@@ -94,11 +95,11 @@ impl Fixture {
                 account_id: ACCOUNT,
                 project: &self.project,
                 tasks: Read::Complete(tasks),
-                history: Read::Complete(History {
+                history: Some(Read::Complete(History {
                     project_id: PROJECT,
                     interval: START.parse().unwrap()..END.parse().unwrap(),
                     records: &self.history,
-                }),
+                })),
             },
             state: &self.state,
             baselines,
@@ -129,6 +130,25 @@ fn active(task: &Task) -> TodoistObservation<'_> {
             children: Children::Absent,
             section_verified: true,
         },
+    }
+}
+
+fn finished_task(task: &Task) -> Task {
+    Task {
+        checked: true,
+        completed_at: Some(START.parse().unwrap()),
+        ..task.clone()
+    }
+}
+
+fn verified_complete(task: &Task) -> TodoistObservation<'_> {
+    TodoistObservation {
+        task_id: &task.id,
+        current: TodoistCurrent::VerifiedComplete(VerifiedCompleteTask {
+            task,
+            children: Children::Absent,
+            section_verified: true,
+        }),
     }
 }
 
@@ -211,13 +231,11 @@ fn all_three_way_transitions() {
         (None, Incomplete, Complete, Held(Hold::MissingBaseline)),
     ] {
         let baselines: Vec<_> = previous.into_iter().map(baseline).collect();
+        let finished = finished_task(&fixture.task);
         let tasks = [if right == Incomplete {
             active(&fixture.task)
         } else {
-            TodoistObservation {
-                task_id: TASK,
-                current: TodoistCurrent::VerifiedComplete,
-            }
+            verified_complete(&finished)
         }];
         let plan =
             plan_completion(fixture.input(&[notion(PAGE, left)], &tasks, &baselines)).unwrap();
@@ -237,10 +255,8 @@ fn all_three_way_transitions() {
 #[test]
 fn explicit_verified_completion_has_its_own_evidence() {
     let fixture = Fixture::new();
-    let tasks = [TodoistObservation {
-        task_id: TASK,
-        current: TodoistCurrent::VerifiedComplete,
-    }];
+    let finished = finished_task(&fixture.task);
+    let tasks = [verified_complete(&finished)];
     let plan = plan_completion(fixture.input(
         &[notion(PAGE, Incomplete)],
         &tasks,
@@ -382,9 +398,8 @@ fn incomplete_or_failed_reads_hold_changes_and_baseline_updates() {
     let input = || fixture.input(&pages, &tasks, &baselines);
 
     let mut partial = input();
-    partial.todoist.history = Read::Incomplete;
+    partial.todoist.tasks = Read::Incomplete;
     let plan = plan_completion(partial).unwrap();
-    assert_eq!(plan.history_window, None);
     assert_eq!(
         plan.entries[0].todoist,
         Observation::ReadFailed(ReadFailure::Incomplete)
@@ -435,10 +450,8 @@ fn observations_for_manual_tasks_and_unlinked_pages_do_not_create_ownership() {
     let mut fixture = Fixture::new();
     fixture.state.bindings.clear();
     fixture.history.push(history_row(TASK, START));
-    let tasks = [TodoistObservation {
-        task_id: TASK,
-        current: TodoistCurrent::VerifiedComplete,
-    }];
+    let finished = finished_task(&fixture.task);
+    let tasks = [verified_complete(&finished)];
     let plan = plan_completion(fixture.input(&[notion(PAGE, Incomplete)], &tasks, &[])).unwrap();
     assert!(plan.entries.is_empty());
     assert_eq!(plan.counts, CompletionCounts::default());
@@ -482,7 +495,7 @@ fn scope_validation_covers_both_services_state_history_and_active_task_identity(
         Err(CompletionPlanError::IneligibleProject)
     );
     let mut wrong = input();
-    if let Read::Complete(history) = &mut wrong.todoist.history {
+    if let Some(Read::Complete(history)) = &mut wrong.todoist.history {
         history.project_id = "Wrong";
     }
     assert_eq!(
@@ -566,10 +579,8 @@ fn duplicate_current_observations_are_rejected() {
         )),
         Err(CompletionPlanError::DuplicateNotionObservation)
     );
-    let complete = TodoistObservation {
-        task_id: TASK,
-        current: TodoistCurrent::VerifiedComplete,
-    };
+    let finished = finished_task(&fixture.task);
+    let complete = verified_complete(&finished);
     assert_eq!(
         plan_completion(fixture.input(&[], &[active(&fixture.task), complete], &[])),
         Err(CompletionPlanError::DuplicateTodoistObservation)
@@ -663,13 +674,11 @@ fn order_independence_and_direction_limits_preserve_all_candidates() {
                  baselines: &[BaselineRecord<'_>],
                  reverse,
                  limits| {
-        let mut tasks = [
-            active(&fixture.task),
-            TodoistObservation {
-                task_id: "TaskB",
-                current: TodoistCurrent::VerifiedComplete,
-            },
-        ];
+        let finished = Task {
+            id: "TaskB".into(),
+            ..finished_task(&fixture.task)
+        };
+        let mut tasks = [active(&fixture.task), verified_complete(&finished)];
         if reverse {
             tasks.reverse();
         }
@@ -779,7 +788,7 @@ fn integration_gate_blocks_metadata_until_completion_and_baseline_work_is_clear(
     let tasks = [active(&fixture.task)];
     let baselines = [baseline(Incomplete)];
     let mut input = fixture.input(&pages, &tasks, &baselines);
-    input.todoist.history = Read::Failed;
+    input.todoist.tasks = Read::Failed;
     assert!(!plan_completion(input).unwrap().entries[0].allows_metadata_update());
     assert!(
         !plan_completion(fixture.input(&pages, &tasks, &[]))
@@ -787,10 +796,8 @@ fn integration_gate_blocks_metadata_until_completion_and_baseline_work_is_clear(
             .entries[0]
             .allows_metadata_update()
     );
-    let complete = [TodoistObservation {
-        task_id: TASK,
-        current: TodoistCurrent::VerifiedComplete,
-    }];
+    let finished = finished_task(&fixture.task);
+    let complete = [verified_complete(&finished)];
     let plan = plan_completion(fixture.input(&pages, &complete, &baselines)).unwrap();
     assert!(matches!(plan.entries[0].action, CompleteNotion(_)));
     assert!(!plan.entries[0].allows_metadata_update());
@@ -803,4 +810,271 @@ fn integration_gate_blocks_metadata_until_completion_and_baseline_work_is_clear(
         metadata(&snapshot, active_tasks).entries[0].action,
         PlanAction::Held(HoldReason::CompletedRequiresStateCheck)
     ));
+}
+
+fn task_json(checked: bool, completed_at: Option<&str>) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let mut row = mock_api::task(TASK, Value::Null);
+    row["user_id"] = json!(ACCOUNT);
+    row["project_id"] = json!(PROJECT);
+    row["checked"] = json!(checked);
+    row["completed_at"] = json!(completed_at);
+    row
+}
+
+const DETAIL: &str = "/api/v1/tasks/TaskA";
+
+#[test]
+fn individual_get_reconciles_incomplete_complete_reopened_and_completed_again() {
+    let fixture = Fixture::new();
+    let open = task_json(false, None);
+    let first = "2026-10-01T08:30:00Z";
+    let later = "2026-10-02T10:00:00Z";
+    let (client, server) = mock_api::mock(vec![
+        mock_api::reply("GET", DETAIL, open.clone()),
+        mock_api::reply("GET", DETAIL, task_json(true, Some(first))),
+        mock_api::reply("GET", DETAIL, open.clone()),
+        mock_api::reply("GET", DETAIL, task_json(true, Some(later))),
+    ]);
+    let listed: Task = serde_json::from_value(open).unwrap();
+    for (checked, timestamp, previous, expected) in [
+        (false, None, Incomplete, Unchanged),
+        (
+            true,
+            Some(first),
+            Incomplete,
+            CompleteNotion(expectation(Incomplete, Complete)),
+        ),
+        (
+            false,
+            None,
+            Complete,
+            Held(Hold::Reopened(CompletionSide::Todoist)),
+        ),
+        (
+            true,
+            Some(later),
+            Incomplete,
+            CompleteNotion(expectation(Incomplete, Complete)),
+        ),
+    ] {
+        let detail = client.task_detail(PROJECT, TASK).unwrap();
+        let tasks = [TodoistObservation::from_task_detail(
+            &fixture.state.target,
+            TASK,
+            Ok(&detail),
+            Read::Complete((!checked).then_some(&listed)),
+            Children::Absent,
+            true,
+        )];
+        let (task, _, _) = tasks[0].current.task_context().unwrap();
+        assert_eq!(task.id, TASK);
+        assert_eq!(task.completed_at, timestamp.map(|t| t.parse().unwrap()));
+        let pages = [notion(
+            PAGE,
+            if previous == Complete {
+                Complete
+            } else {
+                Incomplete
+            },
+        )];
+        let baselines = [baseline(previous)];
+        let mut input = fixture.input(&pages, &tasks, &baselines);
+        input.todoist.history = if timestamp == Some(later) {
+            Some(Read::Failed)
+        } else {
+            None
+        };
+        let plan = plan_completion(input).unwrap();
+        assert_eq!(plan.entries[0].action, expected);
+        assert_eq!(plan.history_window, None);
+        assert_eq!(
+            plan.history_failure,
+            (timestamp == Some(later)).then_some(ReadFailure::Failed)
+        );
+    }
+    server.finish();
+}
+
+#[test]
+fn individual_get_conflicts_and_incomplete_active_reads_stay_unverified() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    let mut wrong_parent = task_json(false, None);
+    wrong_parent["parent_id"] = json!("ChangedParent");
+    let (client, server) = mock_api::mock(vec![
+        mock_api::reply("GET", DETAIL, task_json(true, Some(START))),
+        mock_api::reply("GET", DETAIL, task_json(false, None)),
+        mock_api::reply("GET", DETAIL, task_json(true, None)),
+        mock_api::reply("GET", DETAIL, task_json(false, Some(START))),
+        mock_api::reply("GET", DETAIL, wrong_parent),
+        mock_api::reply("GET", DETAIL, task_json(true, Some(START))),
+        mock_api::respond("GET", DETAIL, 403, "", String::new(), |_| {}),
+    ]);
+    let observations = [
+        (Read::Complete(Some(&fixture.task)), Observation::Conflict),
+        (Read::Complete(None), Observation::Conflict),
+        (Read::Complete(None), Observation::Conflict),
+        (Read::Complete(None), Observation::Conflict),
+        (Read::Complete(Some(&fixture.task)), Observation::Conflict),
+        (
+            Read::Incomplete,
+            Observation::ReadFailed(ReadFailure::Incomplete),
+        ),
+        (
+            Read::Complete(None),
+            Observation::ReadFailed(ReadFailure::Failed),
+        ),
+    ];
+    for (list, expected) in observations {
+        let detail = client.task_detail(PROJECT, TASK);
+        let observation = TodoistObservation::from_task_detail(
+            &fixture.state.target,
+            TASK,
+            detail.as_ref().map_err(|e| *e),
+            list,
+            Children::Absent,
+            true,
+        );
+        assert_eq!(observe_todoist(Some(&observation.current), false), expected);
+    }
+    server.finish();
+}
+
+#[test]
+fn missing_wrong_identity_and_moved_tasks_are_not_completion_evidence() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    let mut moved = task_json(false, None);
+    let unchanged_update = moved["updated_at"].clone();
+    moved["project_id"] = json!("MoveDestination");
+    assert_eq!(moved["updated_at"], unchanged_update);
+    let mut deleted = task_json(true, Some(START));
+    deleted["is_deleted"] = json!(true);
+    let mut wrong_id = task_json(true, Some(START));
+    wrong_id["id"] = json!("OtherTask");
+    let mut wrong_account = task_json(true, Some(START));
+    wrong_account["user_id"] = json!("OtherAccount");
+    let (client, server) = mock_api::mock(vec![
+        mock_api::respond("GET", DETAIL, 404, "", String::new(), |_| {}),
+        mock_api::reply("GET", DETAIL, moved),
+        mock_api::reply("GET", DETAIL, deleted),
+        mock_api::reply("GET", DETAIL, wrong_id),
+        mock_api::reply("GET", DETAIL, wrong_account),
+        mock_api::respond(
+            "GET",
+            DETAIL,
+            206,
+            "",
+            task_json(true, Some(START)).to_string(),
+            |_| {},
+        ),
+    ]);
+    for expected in [
+        Observation::HistoryOnly(Unknown::NotFound),
+        Observation::OutOfScope(OutOfScope::Moved),
+        Observation::OutOfScope(OutOfScope::Deleted),
+        Observation::Conflict,
+        Observation::Conflict,
+        Observation::ReadFailed(ReadFailure::Failed),
+    ] {
+        let detail = client.task_detail(PROJECT, TASK);
+        if expected == Observation::OutOfScope(OutOfScope::Moved) {
+            assert!(detail.as_ref().unwrap().task.is_none());
+        }
+        let tasks = [TodoistObservation::from_task_detail(
+            &fixture.state.target,
+            TASK,
+            detail.as_ref().map_err(|e| *e),
+            Read::Complete(None),
+            Children::Absent,
+            true,
+        )];
+        assert_eq!(observe_todoist(Some(&tasks[0].current), true), expected);
+    }
+    server.finish();
+}
+
+#[test]
+fn recurring_and_hierarchy_observations_never_become_automatic_completion_actions() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    let mut recurring = task_json(false, None);
+    recurring["due"] = json!({"date":"2026-11-01","is_recurring":true});
+    let listed_recurring: Task = serde_json::from_value(recurring.clone()).unwrap();
+    let mut recurring_completed = recurring.clone();
+    recurring_completed["checked"] = json!(true);
+    recurring_completed["completed_at"] = json!(START);
+    let root_completed = task_json(true, Some(START));
+    let mut child_completed = root_completed.clone();
+    child_completed["parent_id"] = json!("ParentTask");
+    let (client, server) = mock_api::mock(vec![
+        mock_api::reply("GET", DETAIL, recurring),
+        mock_api::reply("GET", DETAIL, recurring_completed),
+        mock_api::reply("GET", DETAIL, root_completed.clone()),
+        mock_api::reply("GET", DETAIL, child_completed),
+        mock_api::reply("GET", DETAIL, root_completed),
+    ]);
+    for (list, children, notion_state, due_state, hold) in [
+        (
+            Some(&listed_recurring),
+            Children::Absent,
+            Complete,
+            Some(Incomplete),
+            Hold::RecurringTask,
+        ),
+        (
+            None,
+            Children::Absent,
+            Incomplete,
+            None,
+            Hold::TodoistObservation,
+        ),
+        (
+            None,
+            Children::Present,
+            Incomplete,
+            Some(Complete),
+            Hold::HasChildren,
+        ),
+        (
+            None,
+            Children::Absent,
+            Incomplete,
+            Some(Complete),
+            Hold::HasParent,
+        ),
+        (
+            None,
+            Children::Unknown,
+            Incomplete,
+            Some(Complete),
+            Hold::UnverifiedStructure,
+        ),
+    ] {
+        let detail = client.task_detail(PROJECT, TASK).unwrap();
+        let tasks = [TodoistObservation::from_task_detail(
+            &fixture.state.target,
+            TASK,
+            Ok(&detail),
+            Read::Complete(list),
+            children,
+            true,
+        )];
+        let plan = plan_completion(fixture.input(
+            &[notion(PAGE, notion_state)],
+            &tasks,
+            &[baseline(Incomplete)],
+        ))
+        .unwrap();
+        assert_eq!(plan.entries[0].action, Held(hold));
+        assert_eq!(
+            due_state,
+            match plan.entries[0].todoist {
+                Observation::Confirmed { state, .. } => Some(state),
+                _ => None,
+            }
+        );
+    }
+    server.finish();
 }

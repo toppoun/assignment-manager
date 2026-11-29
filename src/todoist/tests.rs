@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use super::*;
 
 mod completed;
+mod probe;
 
 const TOKEN: &str = "synthetic-todoist-credential";
 pub(crate) const PROJECT: &str = "ProjectABC";
@@ -172,7 +173,8 @@ pub(crate) fn page(results: Vec<Value>, next_cursor: Option<&str>) -> Value {
 pub(crate) fn project() -> Value {
     json!({
         "id": PROJECT, "is_archived": false, "is_deleted": false, "is_frozen": false,
-        "is_shared": false, "inbox_project": false, "public_key": ""
+        "is_shared": false, "inbox_project": false, "public_key": "synthetic-project-invitation",
+        "public_access": false, "access": {"visibility": "restricted"}
     })
 }
 
@@ -231,7 +233,8 @@ fn project_lookup_validates_identity_and_exposes_eligibility() {
     let mut inactive = project();
     inactive["is_archived"] = json!(true);
     let mut public = project();
-    public["public_key"] = json!("synthetic-public-access-key");
+    public["public_access"] = json!(true);
+    public["access"] = json!({"visibility": "public"});
     let mut wrong = project();
     wrong["id"] = json!("Other");
     let mut missing = project();
@@ -261,6 +264,128 @@ fn project_lookup_validates_identity_and_exposes_eligibility() {
         assert_eq!(client.project(PROJECT).err(), Some(error));
     }
     server.finish();
+}
+
+#[test]
+fn project_access_uses_explicit_visibility_and_does_not_retain_the_key() {
+    let live_shape = project();
+    let key = live_shape["public_key"].as_str().unwrap().to_owned();
+    let parsed: Project = serde_json::from_value(live_shape).unwrap();
+    assert_eq!(parsed.visibility, ProjectVisibility::Private);
+    assert!(parsed.is_active_private_project());
+    assert!(!format!("{parsed:?}").contains(&key));
+    assert!(!format!("{parsed:?}").contains("public_key"));
+}
+
+#[test]
+fn public_team_and_contradictory_project_access_are_ineligible() {
+    use ProjectVisibility::{Public, Team, Unknown};
+    for (public_access, access, expected) in [
+        (Some(json!(true)), Value::Null, Public),
+        (Some(json!(true)), json!({"visibility":"public"}), Public),
+        (None, json!({"visibility":"public"}), Public),
+        (Some(json!(false)), json!({"visibility":"team"}), Team),
+        (None, json!({"visibility":"team"}), Team),
+        (
+            Some(json!(true)),
+            json!({"visibility":"restricted"}),
+            Unknown,
+        ),
+        (Some(json!(false)), json!({"visibility":"public"}), Unknown),
+        (Some(json!(true)), json!({"visibility":"team"}), Unknown),
+    ] {
+        let mut response = project();
+        response["access"] = access;
+        if let Some(public_access) = public_access {
+            response["public_access"] = public_access;
+        } else {
+            response.as_object_mut().unwrap().remove("public_access");
+        }
+        let parsed: Project = serde_json::from_value(response).unwrap();
+        assert_eq!(parsed.visibility, expected);
+        assert!(!parsed.is_active_private_project());
+    }
+
+    let repeated_visibility = project().to_string().replace(
+        r#""visibility":"restricted""#,
+        r#""visibility":"public","visibility":"restricted""#,
+    );
+    let parsed: Project = serde_json::from_str(&repeated_visibility).unwrap();
+    assert_eq!(parsed.visibility, Unknown);
+    assert!(!parsed.is_active_private_project());
+}
+
+#[test]
+fn absent_visibility_requires_other_explicit_private_evidence() {
+    use ProjectVisibility::{Private, Unknown};
+    for (public_access, access, expected) in [
+        (Some(json!(false)), None, Private),
+        (Some(json!(false)), Some(Value::Null), Private),
+        (None, Some(json!({"visibility":"restricted"})), Private),
+        (None, Some(Value::Null), Unknown),
+        (None, None, Unknown),
+        (
+            Some(Value::Null),
+            Some(json!({"visibility":"restricted"})),
+            Unknown,
+        ),
+        (
+            Some(json!("false")),
+            Some(json!({"visibility":"restricted"})),
+            Unknown,
+        ),
+        (Some(json!(false)), Some(json!({})), Unknown),
+        (
+            Some(json!(false)),
+            Some(json!({"visibility":null})),
+            Unknown,
+        ),
+        (
+            Some(json!(false)),
+            Some(json!({"visibility":"private"})),
+            Unknown,
+        ),
+        (Some(json!(false)), Some(json!("restricted")), Unknown),
+        (Some(json!(false)), Some(json!(["restricted"])), Unknown),
+    ] {
+        let mut response = project();
+        for (key, value) in [("public_access", public_access), ("access", access)] {
+            if let Some(value) = value {
+                response[key] = value;
+            } else {
+                response.as_object_mut().unwrap().remove(key);
+            }
+        }
+        let parsed: Project = serde_json::from_value(response).unwrap();
+        assert_eq!(parsed.visibility, expected);
+        assert_eq!(parsed.is_active_private_project(), expected == Private);
+    }
+}
+
+#[test]
+fn restrictive_visibility_does_not_override_project_eligibility_guards() {
+    for (field, invalid_value) in [
+        ("is_archived", json!(true)),
+        ("is_deleted", json!(true)),
+        ("is_frozen", json!(true)),
+        ("is_shared", json!(true)),
+        ("workspace_id", json!("OtherWorkspace")),
+        ("inbox_project", json!(true)),
+        ("inbox_project", Value::Null),
+    ] {
+        let mut response = project();
+        response[field] = invalid_value;
+        let parsed: Project = serde_json::from_value(response).unwrap();
+        assert_eq!(parsed.visibility, ProjectVisibility::Private);
+        assert!(!parsed.is_active_private_project(), "{field}");
+    }
+    let mut response = project();
+    response.as_object_mut().unwrap().remove("inbox_project");
+    assert!(
+        !serde_json::from_value::<Project>(response)
+            .unwrap()
+            .is_active_private_project()
+    );
 }
 
 #[test]
