@@ -796,7 +796,7 @@ fn writes(plan: &SyncPlan) -> impl Iterator<Item = &PlanEntry> {
         .filter(|entry| matches!(entry.action, PlanAction::Create(_) | PlanAction::Update(_)))
 }
 
-fn random_uuid() -> Result<String, RunBlock> {
+pub(super) fn random_uuid() -> Result<String, RunBlock> {
     let mut bytes = [0u8; 16];
     aws_lc_rs::rand::fill(&mut bytes).map_err(|_| RunBlock::Entropy)?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;

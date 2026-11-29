@@ -47,6 +47,7 @@ pub use plan::{
     NotionSnapshot, PlanAction, PlannedAssignment, plan_sync,
 };
 pub use reader::{CoursePlanCounts, DryRunCounts, DryRunReport};
+pub(crate) use snapshot::AssignmentCompletion;
 pub use snapshot::{
     AssignmentReadProperties, NotionAssignmentDiagnostic, NotionAssignmentPage,
     NotionAssignmentSnapshot, NotionCourseReference, NotionReadOption,

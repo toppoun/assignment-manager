@@ -11,8 +11,9 @@ use crate::domain::Deadline;
 use super::{
     NotionClient, NotionError, NotionTarget, SyncKey,
     wire::{
-        data_source_parent, display_text, page_property, page_relations, page_sync_key,
-        property_id, read_deadline_with_offset, relation_targets, schema_property,
+        checked_page_id, data_source_parent, display_text, page_property, page_relations,
+        page_sync_key, property_id, read_deadline_with_offset, relation_targets, schema_property,
+        uuid,
     },
 };
 
@@ -79,7 +80,50 @@ pub struct NotionAssignmentSnapshot {
     pub assignments: Vec<NotionAssignmentPage>,
 }
 
+pub(crate) struct AssignmentCompletion {
+    pub(crate) database_id: String,
+    pub(crate) page_id: String,
+    pub(crate) status: Option<(String, bool)>,
+}
+
 impl NotionClient {
+    /// Read the configured status for one owned page, checking its current parent
+    /// and status schema. No unrelated assignment properties are needed.
+    pub(crate) fn read_assignment_completion(
+        &self,
+        data_source_id: &str,
+        page_id: &str,
+        properties: &AssignmentReadProperties,
+    ) -> Result<AssignmentCompletion, NotionError> {
+        let source_id = uuid(data_source_id).ok_or(NotionError::Configuration)?;
+        let page_id = uuid(page_id).ok_or(NotionError::Configuration)?;
+        if !property_id(&properties.status) {
+            return Err(NotionError::Configuration);
+        }
+        let completion = completion_classification(properties)?;
+        let source = self.get_data_source(&source_id)?;
+        let database_id = data_source_parent(&source, &source_id)?;
+        let options = option_ids(source_properties(&source)?, &properties.status, "status")?;
+        if completion.keys().any(|id| !options.contains(id)) {
+            return Err(NotionError::SchemaMismatch);
+        }
+        let page = self.retrieve_page(&page_id, &[&properties.status])?;
+        if checked_page_id(&page, &source_id, &database_id)? != page_id {
+            return Err(NotionError::IncompleteSnapshot);
+        }
+        let status =
+            read_option(&page, &properties.status, "status", &options)?.and_then(|option| {
+                completion
+                    .get(option.id.as_str())
+                    .map(|&done| (option.id, done))
+            });
+        Ok(AssignmentCompletion {
+            database_id,
+            page_id,
+            status,
+        })
+    }
+
     /// Read the full active assignment list using only the configured Notion sources.
     /// An error discards results from earlier pages. A successful empty list
     /// means pagination finished and returned no assignments.
@@ -103,17 +147,7 @@ impl NotionClient {
                 return Err(NotionError::Configuration);
             }
         }
-        let mut completion = HashMap::new();
-        for (ids, completed) in [
-            (&read_properties.completed_status_ids, true),
-            (&read_properties.incomplete_status_ids, false),
-        ] {
-            for id in ids {
-                if id.trim().is_empty() || completion.insert(id.as_str(), completed).is_some() {
-                    return Err(NotionError::Configuration);
-                }
-            }
-        }
+        let completion = completion_classification(read_properties)?;
 
         let assignments_source = self.get_data_source(&assignments_id)?;
         let courses_source = self.get_data_source(&courses_id)?;
@@ -223,6 +257,23 @@ impl NotionClient {
             assignments,
         })
     }
+}
+
+fn completion_classification(
+    properties: &AssignmentReadProperties,
+) -> Result<HashMap<&str, bool>, NotionError> {
+    let mut completion = HashMap::new();
+    for (ids, completed) in [
+        (&properties.completed_status_ids, true),
+        (&properties.incomplete_status_ids, false),
+    ] {
+        for id in ids {
+            if id.trim().is_empty() || completion.insert(id.as_str(), completed).is_some() {
+                return Err(NotionError::Configuration);
+            }
+        }
+    }
+    Ok(completion)
 }
 
 fn source_properties(source: &Value) -> Result<&Map<String, Value>, NotionError> {

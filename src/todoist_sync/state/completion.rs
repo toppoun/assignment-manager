@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    todoist::{Task, TaskDetail, TodoistError, valid_uuid},
+    todoist::{SyncCommand, Task, TaskDetail, TodoistError, valid_uuid},
     todoist_sync::{
         SyncState, SyncTarget,
         completion::{
@@ -257,6 +257,13 @@ impl CompletionIntent {
         }
     }
 
+    pub(in crate::todoist_sync) fn todoist_command(&self) -> Option<SyncCommand> {
+        matches!(self.operation, CompletionOperation::ToTodoist).then(|| SyncCommand::Complete {
+            uuid: self.uuid.clone(),
+            task_id: self.task_id.clone(),
+        })
+    }
+
     /// Local bounds only. A Todoist replay still requires fresh preconditions
     /// and recovery approval. An uncertain Notion write requires readback.
     pub fn recovery(&self, now: DateTime<Utc>) -> Result<CompletionRecovery, StateError> {
@@ -414,9 +421,7 @@ impl StateWriter {
         if page_pending(&tx, &binding.page_id)? {
             return Err(StateError::PendingOperation);
         }
-        let baseline = find_baseline(&tx, &binding.page_id)?
-            .filter(|baseline| baseline.evidence.pair.notion == Incomplete)
-            .ok_or(StateError::ReadbackMismatch)?;
+        let baseline = incomplete_baseline(&tx, &binding.page_id)?;
         let before = readback.evidence(&self.store.target, &binding, true)?;
         if before.pair != operation.expected_before() {
             return Err(StateError::ReadbackMismatch);
@@ -450,6 +455,7 @@ impl StateWriter {
             return Err(StateError::InvalidTransition);
         }
         let binding = intent_binding(&tx, &intent, &readback)?;
+        incomplete_baseline(&tx, &binding.page_id)?;
         let current = readback.evidence(&self.store.target, &binding, true)?;
         if current.earliest() <= intent.prepared_at || at < current.latest() {
             return Err(StateError::InvalidTimestamp);
@@ -487,7 +493,12 @@ impl StateWriter {
         let first = intent
             .first_possible_send_at
             .ok_or(StateError::InvalidDatabase)?;
+        // Confirmation against only the active hierarchy can never authorize replay.
+        if readback.children != Children::Absent {
+            return Err(StateError::ReadbackMismatch);
+        }
         let binding = intent_binding(&tx, &intent, &readback)?;
+        incomplete_baseline(&tx, &binding.page_id)?;
         let current = readback.evidence(&self.store.target, &binding, true)?;
         if current.earliest() <= first || now < current.latest() {
             return Err(StateError::InvalidTimestamp);
@@ -642,7 +653,7 @@ impl CompletionReadback<'_> {
         if require_structure
             && (task.parent_id.is_some()
                 || task.due.as_ref().is_some_and(|due| due.is_recurring)
-                || children != Children::Absent
+                || !children.permits_first_send()
                 || (task.section_id.is_some() && !section_verified))
         {
             return Err(StateError::ReadbackMismatch);
@@ -700,6 +711,12 @@ fn after_baseline(
         return Err(StateError::InvalidTimestamp);
     }
     Ok(())
+}
+
+fn incomplete_baseline(conn: &Connection, page_id: &str) -> Result<AgreedCompletion, StateError> {
+    find_baseline(conn, page_id)?
+        .filter(|baseline| baseline.evidence.pair.notion == Incomplete)
+        .ok_or(StateError::ReadbackMismatch)
 }
 
 fn save_baseline(

@@ -114,6 +114,19 @@ pub(crate) fn sync_snapshot(mut rows: Vec<Value>, course_title: Option<&str>) ->
     script
 }
 
+pub(crate) fn completion_page(done: bool, moved: bool) -> Vec<Exchange> {
+    let mut row = sync_assignment(PAGE_A, "合成課題", done, None);
+    if moved {
+        row["parent"]["data_source_id"] = json!(C);
+    }
+    vec![
+        Exchange::json("GET", format!("/v1/data_sources/{A}"), assignment_schema()),
+        Exchange::json("GET", format!("/v1/pages/{PAGE_A}"), row).check(|url, _| {
+            assert!(url.ends_with("?filter_properties=private"));
+        }),
+    ]
+}
+
 #[test]
 fn complete_snapshot_reads_all_rows_and_resolves_courses_in_bulk() {
     let moodle = key("snapshot-moodle");

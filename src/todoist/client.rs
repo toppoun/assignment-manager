@@ -117,6 +117,16 @@ impl TodoistClient {
         Self::build(origin, token, false, timeout)
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_loopback_fixture(&self) -> bool {
+        self.origin.scheme() == "http"
+            && self.origin.host_str().is_some_and(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            })
+    }
+
     fn build(
         origin: Url,
         token: &str,
@@ -408,7 +418,7 @@ impl TodoistClient {
         serde_json::from_slice(&body).map_err(|_| TodoistError::InvalidResponse.into())
     }
 
-    fn send_body(&self, builder: RequestBuilder) -> Result<(u16, Vec<u8>), Failure> {
+    pub(super) fn send_body(&self, builder: RequestBuilder) -> Result<(u16, Vec<u8>), Failure> {
         let request = builder.build().map_err(|_| TodoistError::InvalidInput)?;
         if request.body().is_some_and(|body| {
             body.as_bytes()

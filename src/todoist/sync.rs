@@ -85,12 +85,17 @@ pub enum SyncCommand {
         content: Option<String>,
         details: TaskDetails,
     },
+    Complete {
+        uuid: String,
+        task_id: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CommandOutcome {
     Created { task_id: String },
     Updated,
+    Completed,
     Rejected { error_code: u64 },
     Unknown,
 }
@@ -123,8 +128,19 @@ impl TodoistClient {
     /// be replayed only within Todoist's documented retention guarantee.
     pub fn send_commands(&self, commands: &[SyncCommand]) -> Result<Vec<CommandResult>, SyncError> {
         let batch = encode_batch(commands)?;
+        let request = self.sync_request().form(&[("commands", batch)]);
         let response: SyncResponse = self
-            .send_once(self.sync_request().form(&[("commands", batch)]))
+            .send_body(request)
+            .and_then(|(status, body)| {
+                if status != 200
+                    && commands
+                        .iter()
+                        .any(|cmd| matches!(cmd, SyncCommand::Complete { .. }))
+                {
+                    return Err(TodoistError::InvalidResponse.into());
+                }
+                serde_json::from_slice(&body).map_err(|_| TodoistError::InvalidResponse.into())
+            })
             .map_err(|failure| match failure.error {
                 TodoistError::InvalidInput => SyncError::InvalidBatch,
                 TodoistError::Http(400) | TodoistError::Unauthorized | TodoistError::Forbidden => {
@@ -139,30 +155,41 @@ impl TodoistClient {
 impl SyncCommand {
     fn uuid(&self) -> &str {
         match self {
-            Self::Add { uuid, .. } | Self::Update { uuid, .. } => uuid,
+            Self::Add { uuid, .. } | Self::Update { uuid, .. } | Self::Complete { uuid, .. } => {
+                uuid
+            }
         }
     }
 
     fn temp_id(&self) -> Option<&str> {
         match self {
             Self::Add { temp_id, .. } => Some(temp_id),
-            Self::Update { .. } => None,
+            Self::Update { .. } | Self::Complete { .. } => None,
         }
     }
 }
 
 #[derive(Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type")]
 enum WireCommand<'a> {
-    ItemAdd {
+    #[serde(rename = "item_add")]
+    Add {
         uuid: &'a str,
         temp_id: &'a str,
         args: AddArgs<'a>,
     },
-    ItemUpdate {
+    #[serde(rename = "item_update")]
+    Update { uuid: &'a str, args: UpdateArgs<'a> },
+    #[serde(rename = "item_complete")]
+    Complete {
         uuid: &'a str,
-        args: UpdateArgs<'a>,
+        args: CompleteArgs<'a>,
     },
+}
+
+#[derive(Serialize)]
+struct CompleteArgs<'a> {
+    id: &'a str,
 }
 
 #[derive(Serialize)]
@@ -195,6 +222,14 @@ pub(crate) fn encode_batch(commands: &[SyncCommand]) -> Result<String, SyncError
             return Err(SyncError::InvalidBatch);
         }
         let (content, details, command) = match command {
+            SyncCommand::Complete { task_id, .. } => {
+                check_id(task_id).map_err(|_| SyncError::InvalidBatch)?;
+                wire.push(WireCommand::Complete {
+                    uuid,
+                    args: CompleteArgs { id: task_id },
+                });
+                continue;
+            }
             SyncCommand::Add {
                 temp_id,
                 project_id,
@@ -215,7 +250,7 @@ pub(crate) fn encode_batch(commands: &[SyncCommand]) -> Result<String, SyncError
                 (
                     Some(content.as_str()),
                     details,
-                    WireCommand::ItemAdd {
+                    WireCommand::Add {
                         uuid,
                         temp_id,
                         args,
@@ -243,7 +278,7 @@ pub(crate) fn encode_batch(commands: &[SyncCommand]) -> Result<String, SyncError
                     content,
                     details,
                 };
-                (content, details, WireCommand::ItemUpdate { uuid, args })
+                (content, details, WireCommand::Update { uuid, args })
             }
         };
         if content.is_some_and(|value| value.trim().is_empty() || value.chars().count() > 500)
@@ -281,8 +316,16 @@ pub(crate) fn valid_uuid(uuid: &str) -> bool {
 
 #[derive(Deserialize)]
 struct SyncResponse {
-    sync_status: Option<UniqueObject>,
-    temp_id_mapping: Option<UniqueObject>,
+    sync_status: Option<UniqueObject<StatusEntry>>,
+    temp_id_mapping: Option<UniqueObject<Value>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StatusEntry {
+    Text(String),
+    Error(UniqueObject<Value>),
+    Invalid(serde::de::IgnoredAny),
 }
 
 impl SyncResponse {
@@ -314,8 +357,10 @@ impl SyncResponse {
                 let status = statuses.get(&uuid);
                 let mapping = command.temp_id().and_then(|id| mappings.get(id));
                 let outcome = match status {
-                    Some(status) if status.as_str() == Some("ok") => {
-                        if command.temp_id().is_none() {
+                    Some(StatusEntry::Text(status)) if status == "ok" => {
+                        if matches!(command, SyncCommand::Complete { .. }) {
+                            CommandOutcome::Completed
+                        } else if command.temp_id().is_none() {
                             CommandOutcome::Updated
                         } else if let Some(id) = mapping
                             .and_then(Value::as_str)
@@ -328,11 +373,15 @@ impl SyncResponse {
                             CommandOutcome::Unknown
                         }
                     }
-                    Some(status) if mapping.is_none() => {
+                    Some(StatusEntry::Error(UniqueObject(status))) if mapping.is_none() => {
+                        let definitive = !matches!(command, SyncCommand::Complete { .. })
+                            || status.get("http_code").is_none_or(|code| {
+                                matches!(code.as_u64(), Some(400 | 401 | 403 | 404 | 409 | 422))
+                            });
                         match status
                             .get("error_code")
                             .and_then(Value::as_u64)
-                            .filter(|code| *code != 0)
+                            .filter(|code| *code != 0 && definitive)
                         {
                             Some(error_code) => CommandOutcome::Rejected { error_code },
                             None => CommandOutcome::Unknown,
@@ -347,14 +396,14 @@ impl SyncResponse {
 }
 
 /// Keep duplicate response keys visible instead of allowing last-value-wins parsing.
-struct UniqueObject(HashMap<String, Value>);
+struct UniqueObject<T>(HashMap<String, T>);
 
-impl<'de> Deserialize<'de> for UniqueObject {
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for UniqueObject<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct UniqueObjectVisitor;
+        struct UniqueObjectVisitor<T>(std::marker::PhantomData<T>);
 
-        impl<'de> Visitor<'de> for UniqueObjectVisitor {
-            type Value = UniqueObject;
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for UniqueObjectVisitor<T> {
+            type Value = UniqueObject<T>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("an object with unique keys")
@@ -371,6 +420,6 @@ impl<'de> Deserialize<'de> for UniqueObject {
             }
         }
 
-        deserializer.deserialize_map(UniqueObjectVisitor)
+        deserializer.deserialize_map(UniqueObjectVisitor(std::marker::PhantomData))
     }
 }

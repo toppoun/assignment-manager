@@ -241,6 +241,20 @@ pub enum Children {
     Absent,
     Present,
     Unknown,
+    /// Only the complete active hierarchy was verified in a loopback fixture.
+    #[cfg(test)]
+    NoActiveDescendants,
+}
+
+impl Children {
+    pub(in crate::todoist_sync) fn permits_first_send(self) -> bool {
+        match self {
+            Self::Absent => true,
+            #[cfg(test)]
+            Self::NoActiveDescendants => true,
+            Self::Present | Self::Unknown => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

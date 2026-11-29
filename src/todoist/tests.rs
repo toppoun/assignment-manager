@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use super::*;
 
 mod completed;
+mod completion_commands;
 mod probe;
 
 const TOKEN: &str = "synthetic-todoist-credential";

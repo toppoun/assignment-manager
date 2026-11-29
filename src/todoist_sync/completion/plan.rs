@@ -443,7 +443,7 @@ fn structure_hold(current: Option<&TodoistCurrent<'_>>, observed_child: bool) ->
         Some(Hold::HasParent)
     } else if observed_child || children == Children::Present {
         Some(Hold::HasChildren)
-    } else if children == Children::Unknown || (task.section_id.is_some() && !section_verified) {
+    } else if !children.permits_first_send() || (task.section_id.is_some() && !section_verified) {
         Some(Hold::UnverifiedStructure)
     } else {
         None
