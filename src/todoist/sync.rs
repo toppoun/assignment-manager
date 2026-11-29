@@ -268,7 +268,7 @@ pub(crate) fn encode_batch(commands: &[SyncCommand]) -> Result<String, SyncError
     serde_json::to_string(&wire).map_err(|_| SyncError::InvalidBatch)
 }
 
-fn valid_uuid(uuid: &str) -> bool {
+pub(crate) fn valid_uuid(uuid: &str) -> bool {
     uuid.len() == 36
         && uuid.bytes().enumerate().all(|(index, byte)| {
             if matches!(index, 8 | 13 | 18 | 23) {

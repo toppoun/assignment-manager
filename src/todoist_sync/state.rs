@@ -3,6 +3,7 @@
 //! Keep one configured state directory across runs. Only copy or restore the
 //! database offline while the integration is stopped. See the recovery guide.
 
+mod completion;
 mod intent;
 #[cfg(test)]
 mod tests;
@@ -25,12 +26,17 @@ use crate::{domain::Deadline, notion, todoist::Task};
 
 use super::{Binding, ManagedFields, SyncState, SyncTarget, plan::valid_todoist_id};
 
+pub use completion::{
+    AgreedCompletion, CompletionApproval, CompletionIntent, CompletionObservationRecord,
+    CompletionOperation, CompletionReadback, CompletionRecovery, FirstCompletionSend,
+};
 pub use intent::{
     FirstSend, FirstSendRejection, IntentOperation, IntentRecord, IntentState, ReplayEligibility,
 };
 
 const APPLICATION_ID: i32 = 0x414d5453; // AMTS
-const SCHEMA_VERSION: i32 = 1;
+const LEGACY_SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 pub const DATABASE_NAME: &str = "todoist-state.sqlite3";
 const LOCK_NAME: &str = "todoist-state.lock";
 
@@ -43,6 +49,7 @@ pub enum StateError {
     Io,
     InvalidDatabase,
     UnsupportedVersion,
+    MigrationRequired,
     ScopeMismatch,
     InvalidInput,
     InvalidTimestamp,
@@ -118,7 +125,7 @@ impl StateStore {
 
     /// Open a preview connection without creating a database or a lock file.
     pub fn open_read_only(directory: &Path, target: &SyncTarget) -> Result<Self, StateError> {
-        open(
+        open_current(
             directory,
             normalized_target(target)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -128,17 +135,37 @@ impl StateStore {
     /// Open an initialized store exclusively for apply or recovery.
     pub fn open_writer(directory: &Path, target: &SyncTarget) -> Result<StateWriter, StateError> {
         let target = normalized_target(target)?;
-        let path = database_path(directory)?;
-        if !regular_file(&path)? {
-            return Err(StateError::MissingDatabase);
-        }
-        let lock = acquire_lock(directory)?;
-        let store = open(directory, target, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let lock = lock_existing(directory)?;
+        let store = open_current(directory, target, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         store
             .conn
             .pragma_update(None, "synchronous", "FULL")
             .map_err(sql_error)?;
         Ok(StateWriter { store, _lock: lock })
+    }
+
+    /// Explicitly migrate the local database under the same lock as apply.
+    /// A valid v2 database is accepted without a schema change.
+    pub fn migrate(directory: &Path, target: &SyncTarget) -> Result<(), StateError> {
+        let target = normalized_target(target)?;
+        let _lock = lock_existing(directory)?;
+        let mut conn = open_connection(directory, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(sql_error)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        if schema_version(&tx)? == LEGACY_SCHEMA_VERSION {
+            validate_store(&tx, &target, LEGACY_SCHEMA_VERSION)?;
+            tx.execute_batch(include_str!("state/schema_v2.sql"))
+                .map_err(sql_error)?;
+            validate_store(&tx, &target, SCHEMA_VERSION)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(sql_error)?;
+        } else {
+            validate_store(&tx, &target, SCHEMA_VERSION)?;
+        }
+        tx.commit().map_err(sql_error)
     }
 
     pub fn target(&self) -> &SyncTarget {
@@ -173,7 +200,11 @@ impl StateStore {
             .map_err(sql_error)?;
         let intents = {
             let mut stmt = tx
-                .prepare("SELECT state, count(*) FROM intents GROUP BY state")
+                .prepare(
+                    "SELECT state, count(*) FROM (
+                         SELECT state FROM intents UNION ALL SELECT state FROM completion_intents
+                     ) GROUP BY state",
+                )
                 .map_err(sql_error)?;
             let rows = stmt
                 .query_map([], |row| {
@@ -222,7 +253,7 @@ impl StateStore {
         };
         let pending_page_ids = {
             let mut stmt = tx
-                .prepare("SELECT page_id FROM intents WHERE state NOT IN ('confirmed', 'failed')")
+                .prepare("SELECT page_id FROM pending_operations")
                 .map_err(sql_error)?;
             let rows = stmt
                 .query_map([], |row| row.get::<_, String>(0))
@@ -316,6 +347,8 @@ fn initialize(
     let tx = conn.transaction().map_err(sql_error)?;
     tx.execute_batch(include_str!("state/schema.sql"))
         .map_err(sql_error)?;
+    tx.execute_batch(include_str!("state/schema_v2.sql"))
+        .map_err(sql_error)?;
     tx.execute(
         "INSERT INTO target VALUES (1, ?1, ?2, ?3)",
         params![
@@ -343,7 +376,28 @@ fn initialize(
     Ok(())
 }
 
-fn open(directory: &Path, target: SyncTarget, flags: OpenFlags) -> Result<StateStore, StateError> {
+fn lock_existing(directory: &Path) -> Result<File, StateError> {
+    if !regular_file(&database_path(directory)?)? {
+        return Err(StateError::MissingDatabase);
+    }
+    acquire_lock(directory)
+}
+
+fn open_current(
+    directory: &Path,
+    target: SyncTarget,
+    flags: OpenFlags,
+) -> Result<StateStore, StateError> {
+    let conn = open_connection(directory, flags)?;
+    let version = schema_version(&conn)?;
+    validate_store(&conn, &target, version)?;
+    if version == LEGACY_SCHEMA_VERSION {
+        return Err(StateError::MigrationRequired);
+    }
+    Ok(StateStore { conn, target })
+}
+
+fn open_connection(directory: &Path, flags: OpenFlags) -> Result<Connection, StateError> {
     let path = database_path(directory)?;
     if !regular_file(&path)? {
         return Err(StateError::MissingDatabase);
@@ -367,6 +421,12 @@ fn open(directory: &Path, target: SyncTarget, flags: OpenFlags) -> Result<StateS
         .map_err(sql_error)?;
     conn.pragma_update(None, "trusted_schema", false)
         .map_err(sql_error)?;
+    conn.pragma_update(None, "foreign_keys", true)
+        .map_err(sql_error)?;
+    Ok(conn)
+}
+
+fn schema_version(conn: &Connection) -> Result<i32, StateError> {
     let application_id: i32 = conn
         .pragma_query_value(None, "application_id", |row| row.get(0))
         .map_err(sql_error)?;
@@ -376,9 +436,13 @@ fn open(directory: &Path, target: SyncTarget, flags: OpenFlags) -> Result<StateS
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(sql_error)?;
-    if version != SCHEMA_VERSION {
+    if !matches!(version, LEGACY_SCHEMA_VERSION | SCHEMA_VERSION) {
         return Err(StateError::UnsupportedVersion);
     }
+    Ok(version)
+}
+
+fn validate_store(conn: &Connection, target: &SyncTarget, version: i32) -> Result<(), StateError> {
     let journal: String = conn
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
         .map_err(sql_error)?;
@@ -405,7 +469,7 @@ fn open(directory: &Path, target: SyncTarget, flags: OpenFlags) -> Result<StateS
         rusqlite::Error::QueryReturnedNoRows => StateError::InvalidDatabase,
         other => sql_error(other),
     })?;
-    if stored != target {
+    if &stored != target {
         return Err(StateError::ScopeMismatch);
     }
     // Reject missing columns even if the database header and object names match.
@@ -413,7 +477,10 @@ fn open(directory: &Path, target: SyncTarget, flags: OpenFlags) -> Result<StateS
         .map_err(|_| StateError::InvalidDatabase)?;
     conn.prepare(&format!("{} LIMIT 0", intent::INTENT_SELECT))
         .map_err(|_| StateError::InvalidDatabase)?;
-    Ok(StateStore { conn, target })
+    if version == SCHEMA_VERSION {
+        completion::validate_schema(conn)?;
+    }
+    Ok(())
 }
 
 fn database_path(directory: &Path) -> Result<PathBuf, StateError> {
@@ -583,9 +650,27 @@ fn find_binding(conn: &Connection, page_id: &str) -> Result<Option<BindingRecord
 
 fn page_pending(conn: &Connection, page_id: &str) -> Result<bool, StateError> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM intents WHERE page_id = ?1 AND state NOT IN ('confirmed', 'failed'))",
-        [page_id], |row| row.get(0),
-    ).map_err(sql_error)
+        "SELECT EXISTS(SELECT 1 FROM pending_operations WHERE page_id = ?1)",
+        [page_id],
+        |row| row.get(0),
+    )
+    .map_err(sql_error)
+}
+
+fn operation_uuid_exists(
+    conn: &Connection,
+    uuid: &str,
+    temp_id: Option<&str>,
+) -> Result<bool, StateError> {
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM intents WHERE uuid IN (?1, ?2) OR temp_id IN (?1, ?2)
+             UNION ALL SELECT 1 FROM completion_intents WHERE uuid IN (?1, ?2)
+         )",
+        params![uuid, temp_id],
+        |row| row.get(0),
+    )
+    .map_err(sql_error)
 }
 
 fn insert_binding(

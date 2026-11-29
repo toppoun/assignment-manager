@@ -15,8 +15,9 @@ use crate::{
 
 use super::{
     BindingRecord, ConfirmedFields, StateError, StateStore, StateWriter, check_active_task,
-    conversion_error, decode, encode, find_binding, insert_binding, page_id_normalized,
-    page_pending, read_time, save_managed_fields, sql_error, timestamp, valid_todoist_id,
+    conversion_error, decode, encode, find_binding, insert_binding, operation_uuid_exists,
+    page_id_normalized, page_pending, read_time, save_managed_fields, sql_error, timestamp,
+    valid_todoist_id,
 };
 
 const REPLAY_WINDOW: TimeDelta = TimeDelta::days(13);
@@ -128,23 +129,7 @@ impl IntentRecord {
     /// Local bounds only. Recheck the current source, task, scope and ownership
     /// under a writer lock before sending the saved command again.
     pub fn replay_eligibility(&self, now: DateTime<Utc>) -> Result<ReplayEligibility, StateError> {
-        timestamp(now)?;
-        if self.state == IntentState::Prepared {
-            return Ok(ReplayEligibility::NotYetSent);
-        }
-        if !matches!(self.state, IntentState::MayHaveSent | IntentState::Unknown) {
-            return Ok(ReplayEligibility::StateDisallowsReplay);
-        }
-        let first = self
-            .first_possible_send_at
-            .ok_or(StateError::InvalidDatabase)?;
-        Ok(if now < first {
-            ReplayEligibility::ClockReversed
-        } else if now - first >= REPLAY_WINDOW {
-            ReplayEligibility::RetentionWindowClosed
-        } else {
-            ReplayEligibility::RecheckRequired
-        })
+        replay_eligibility(self.state, self.first_possible_send_at, now)
     }
 
     /// Positive evidence that the task still has all the expected pre-update values.
@@ -165,6 +150,28 @@ impl IntentRecord {
             && check_active_task(&self.target, task).is_ok()
             && matches_update_fields(changes, task, expectation)
     }
+}
+
+pub(super) fn replay_eligibility(
+    state: IntentState,
+    first_possible_send_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<ReplayEligibility, StateError> {
+    timestamp(now)?;
+    if state == IntentState::Prepared {
+        return Ok(ReplayEligibility::NotYetSent);
+    }
+    if !matches!(state, IntentState::MayHaveSent | IntentState::Unknown) {
+        return Ok(ReplayEligibility::StateDisallowsReplay);
+    }
+    let first = first_possible_send_at.ok_or(StateError::InvalidDatabase)?;
+    Ok(if now < first {
+        ReplayEligibility::ClockReversed
+    } else if now - first >= REPLAY_WINDOW {
+        ReplayEligibility::RetentionWindowClosed
+    } else {
+        ReplayEligibility::RecheckRequired
+    })
 }
 
 /// Proof that the writer durably marked the first possible send. A known
@@ -269,11 +276,7 @@ impl StateWriter {
         let prepared_at = timestamp(at)?;
         let tx = self.store.conn.unchecked_transaction().map_err(sql_error)?;
         let (kind, temp_id, task_id) = operation.identifiers();
-        let duplicate: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM intents WHERE uuid IN (?1, ?2) OR temp_id IN (?1, ?2))",
-            params![uuid, temp_id], |row| row.get(0),
-        ).map_err(sql_error)?;
-        if duplicate {
+        if operation_uuid_exists(&tx, uuid, temp_id)? {
             return Err(StateError::DuplicateUuid);
         }
         if page_pending(&tx, &page_id)? {

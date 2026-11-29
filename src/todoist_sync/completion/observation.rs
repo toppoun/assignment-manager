@@ -6,7 +6,8 @@ use crate::{
     todoist_sync::SyncTarget,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CompletionState {
     Incomplete,
     Complete,
@@ -144,7 +145,7 @@ pub struct VerifiedCompleteTask<'a> {
 }
 
 impl<'a> TodoistCurrent<'a> {
-    pub(super) fn task_context(&self) -> Option<(&'a Task, Children, bool)> {
+    pub(in crate::todoist_sync) fn task_context(&self) -> Option<(&'a Task, Children, bool)> {
         match self {
             Self::Active {
                 task,

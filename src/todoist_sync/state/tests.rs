@@ -21,6 +21,9 @@ use crate::{
 
 use super::*;
 
+#[path = "tests/completion.rs"]
+mod completion;
+
 const SOURCE: &str = "00000000-0000-4000-8000-0000000000aa";
 const PAGE: &str = "00000000-0000-4000-8000-0000000000ab";
 const OTHER_PAGE: &str = "00000000-0000-4000-8000-0000000000ac";

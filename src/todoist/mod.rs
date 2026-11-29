@@ -3,7 +3,7 @@
 mod client;
 mod model;
 mod sync;
-pub(crate) use sync::encode_batch;
+pub(crate) use sync::{encode_batch, valid_uuid};
 #[cfg(test)]
 pub(crate) mod tests;
 
