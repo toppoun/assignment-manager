@@ -25,7 +25,7 @@ use crate::todoist_sync::{
     state::{CompletionOperation, IntentState, StateError, StateStore, StateWriter},
 };
 
-use preview::Capture;
+use preview::{Capture, RecoveryPriority};
 pub use preview::{IntegratedPlanHash, RecoveryDisposition, Revocation};
 
 #[derive(Clone, Copy)]
@@ -139,25 +139,67 @@ pub struct IntegratedPreview {
 
 impl IntegratedPreview {
     pub fn within_limits(&self) -> bool {
-        self.plan.within_limits()
-            && self.recovery_metadata_limits.is_empty()
-            && self.recovery_completion_limits.is_empty()
+        if self.phase == IntegratedPhase::Recovery {
+            self.recovery_metadata_limits.is_empty() && self.recovery_completion_limits.is_empty()
+        } else {
+            self.plan.within_limits()
+        }
+    }
+
+    pub fn selected_recovery_sends(&self) -> usize {
+        usize::from(
+            self.selected_recovery
+                .as_ref()
+                .is_some_and(|page| self.recovery[page].sends()),
+        )
     }
 
     /// A writer is needed to execute a Notion PATCH, or to resolve an
     /// enabled Notion recovery whose fresh writer read has not happened yet.
     pub fn needs_notion_writer(&self) -> bool {
-        self.required_scopes
+        if self
+            .required_scopes
             .contains(&ApprovalScope::CompleteNotion)
             || self
                 .required_scopes
                 .contains(&ApprovalScope::NotionCompletionRecovery)
-            || (self.phase == IntegratedPhase::Recovery
-                && self.selected_recovery.is_none()
-                && self
-                    .recovery
-                    .values()
-                    .any(|decision| *decision == RecoveryDisposition::NotionWriterMissing))
+        {
+            return true;
+        }
+        if self.phase != IntegratedPhase::Recovery {
+            return false;
+        }
+        let selected = self.plan.entries.iter().find_map(|entry| {
+            let IntegratedAction::Recover(intent) = &entry.action else {
+                return None;
+            };
+            if self.selected_recovery.as_ref() != Some(&entry.page_id) {
+                return None;
+            }
+            Some((
+                self.recovery[&entry.page_id].priority(intent.state)?,
+                &entry.page_id,
+            ))
+        });
+        // A Notion candidate still needs its writer read if it could outrank
+        // the provisional choice. No durable approval is consulted here.
+        self.plan.entries.iter().any(|entry| {
+            if self.recovery.get(&entry.page_id) != Some(&RecoveryDisposition::NotionWriterMissing)
+            {
+                return false;
+            }
+            let IntegratedAction::Recover(intent) = &entry.action else {
+                return false;
+            };
+            let potential = if intent.state == IntentState::Prepared {
+                RecoveryPriority::FirstSend
+            } else if intent.first_possible_send_at.is_some() {
+                RecoveryPriority::Readback
+            } else {
+                return false;
+            };
+            selected.is_none_or(|rank| (potential, &entry.page_id) < rank)
+        })
     }
 }
 
@@ -277,11 +319,11 @@ fn apply_reviewed_at(
             .map(|entry| {
                 let status = match entry.action {
                     IntegratedAction::Held(_) => IntegratedStatus::Held,
-                    IntegratedAction::Recover(_)
+                    IntegratedAction::Recover(ref intent)
                         if preview
                             .recovery
                             .get(&entry.page_id)
-                            .is_some_and(|decision| !decision.ready()) =>
+                            .is_some_and(|decision| decision.priority(intent.state).is_none()) =>
                     {
                         IntegratedStatus::Held
                     }

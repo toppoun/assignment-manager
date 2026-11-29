@@ -20,8 +20,8 @@ use assignment_manager::{
             ApprovalScope, IntegratedAction, RecoveryOperation,
             execution::{
                 IntegratedApplyInput, IntegratedApplyReport, IntegratedBlock, IntegratedPhase,
-                IntegratedPlanHash, IntegratedPreview, IntegratedStatus, RecoveryDisposition,
-                apply_integrated_reviewed, preview_integrated,
+                IntegratedPlanHash, IntegratedPreview, IntegratedStatus, apply_integrated_reviewed,
+                preview_integrated,
             },
         },
         state::{IntentOperation, StateError, StateStore},
@@ -663,11 +663,7 @@ fn preview_output(
         "required_approvals":preview.required_scopes,"missing_approvals":missing,"approvals":approvals,
         "pending_by_state":pending,"baselines":baselines,"held":held,"recovery":preview.recovery,
         "selected_recovery":preview.selected_recovery,
-        "recovery_sends":preview.recovery.values().filter(|decision| matches!(decision,
-            RecoveryDisposition::Metadata(apply::RecoveryDecision::Send(_))
-            | RecoveryDisposition::Todoist(assignment_manager::todoist_sync::completion::TodoistRecoveryAction::FirstSend
-                | assignment_manager::todoist_sync::completion::TodoistRecoveryAction::Replay)
-            | RecoveryDisposition::Notion(assignment_manager::todoist_sync::completion::NotionRecoveryAction::FirstSend))).count(),
+        "recovery_sends":preview.selected_recovery_sends(),
         "can_apply":preview.within_limits() && missing.is_empty() && writer_error.is_none()
             && (preview.phase != IntegratedPhase::Unchanged || counts["held"] == 0)
             && (preview.phase != IntegratedPhase::Recovery || preview.selected_recovery.is_some()),

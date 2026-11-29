@@ -108,6 +108,9 @@ pub enum RecoveryHold {
     CurrentPlanDiffers,
     TaskExpectationsDiffer,
     AfterObservedWithoutReceipt,
+    ReadbackNotObserved,
+    ReadbackFailed(TodoistError),
+    ReadbackMismatch,
 }
 
 #[derive(Debug, PartialEq, Eq)]

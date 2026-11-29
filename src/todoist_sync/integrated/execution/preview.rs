@@ -20,13 +20,15 @@ use crate::{
         },
         plan::exceeded_limits,
         recovery,
-        state::{CompletionReadback, DATABASE_NAME, IntegratedState, IntentOperation},
+        state::{
+            CompletionReadback, DATABASE_NAME, IntegratedState, IntentOperation, IntentRecord,
+        },
     },
 };
 
 use super::*;
 
-const HASH_VERSION: &str = "todoist-integrated-v2";
+const HASH_VERSION: &str = "todoist-integrated-v3";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegratedPlanHash(String);
@@ -70,18 +72,38 @@ pub enum RecoveryDisposition {
 }
 
 impl RecoveryDisposition {
-    pub(super) fn ready(self) -> bool {
+    pub(super) fn priority(self, state: IntentState) -> Option<RecoveryPriority> {
+        use RecoveryPriority::{FirstSend, Readback, Replay};
+        match self {
+            Self::Metadata(RecoveryDecision::Readback)
+            | Self::Todoist(TodoistRecoveryAction::Readback)
+            | Self::Notion(NotionRecoveryAction::Readback) => Some(Readback),
+            Self::Todoist(TodoistRecoveryAction::FirstSend)
+            | Self::Notion(NotionRecoveryAction::FirstSend) => Some(FirstSend),
+            Self::Metadata(RecoveryDecision::Send(_)) if state == IntentState::Prepared => {
+                Some(FirstSend)
+            }
+            Self::Metadata(RecoveryDecision::Send(_))
+            | Self::Todoist(TodoistRecoveryAction::Replay) => Some(Replay),
+            _ => None,
+        }
+    }
+
+    pub(super) fn sends(self) -> bool {
         matches!(
             self,
-            Self::Metadata(RecoveryDecision::Readback | RecoveryDecision::Send(_))
-                | Self::Todoist(
-                    TodoistRecoveryAction::Readback
-                        | TodoistRecoveryAction::FirstSend
-                        | TodoistRecoveryAction::Replay
-                )
-                | Self::Notion(NotionRecoveryAction::Readback | NotionRecoveryAction::FirstSend)
+            Self::Metadata(RecoveryDecision::Send(_))
+                | Self::Todoist(TodoistRecoveryAction::FirstSend | TodoistRecoveryAction::Replay)
+                | Self::Notion(NotionRecoveryAction::FirstSend)
         )
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum RecoveryPriority {
+    Readback,
+    FirstSend,
+    Replay,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -174,6 +196,11 @@ impl Capture {
                 .as_deref()
                 .expect("detail reads require an owned task");
             let (observed_at, response) = read_detail(task_id);
+            if matches!(response, Err(TodoistError::Unauthorized)) {
+                return Err(IntegratedBlock::Metadata(RunBlock::Todoist(
+                    TodoistError::Unauthorized,
+                )));
+            }
             if observed_at < shared_at {
                 return Err(IntegratedBlock::Completion(
                     CompletionApplyError::ClockReversed,
@@ -229,11 +256,19 @@ impl Capture {
         if let Some(policy) = input.review_policy {
             limit_directions(&mut plan, policy.directions);
         }
-        let recovery = recovery_decisions(input, store, &shared, &local, &plan, now);
-        let selected_recovery = recovery
+        let recovery = recovery_decisions(input, store, &shared, &local, &plan, &details, now)?;
+        let selected_recovery = plan
+            .entries
             .iter()
-            .find(|(_, decision)| decision.ready())
-            .map(|(id, _)| id.clone());
+            .filter_map(|entry| {
+                let IntegratedAction::Recover(intent) = &entry.action else {
+                    return None;
+                };
+                let priority = recovery[&entry.page_id].priority(intent.state)?;
+                Some((priority, &entry.page_id))
+            })
+            .min()
+            .map(|(_, page_id)| page_id.clone());
         let label_revocations = label_revocations(&local, &plan);
         let phase = if !recovery.is_empty() {
             IntegratedPhase::Recovery
@@ -272,8 +307,9 @@ impl Capture {
             }
             _ => BTreeSet::new(),
         };
+        let selected = selected_recovery.as_ref().map(|id| recovery[id]);
         let (recovery_metadata_limits, recovery_completion_limits) =
-            recovery_limits(&plan, recovery.values().copied());
+            recovery_limits(&plan, selected);
         let bindings: BTreeMap<_, _> = local
             .state
             .bindings
@@ -501,8 +537,9 @@ fn recovery_decisions(
     shared: &MetadataObservation,
     local: &IntegratedState,
     plan: &IntegratedPlan,
+    details: &BTreeMap<String, DetailRead>,
     now: &impl Fn() -> DateTime<Utc>,
-) -> BTreeMap<String, RecoveryDisposition> {
+) -> Result<BTreeMap<String, RecoveryDisposition>, IntegratedBlock> {
     let metadata: BTreeMap<_, _> = local
         .metadata_intents
         .iter()
@@ -520,16 +557,16 @@ fn recovery_decisions(
                     .approval_scope()
                     .is_some_and(|scope| !policy.directions.allows(scope))
             }) {
-                return Some((
+                return Some(Ok((
                     entry.page_id.clone(),
                     RecoveryDisposition::DirectionDisabled,
-                ));
+                )));
             }
             let decision = match &intent.operation {
                 RecoveryOperation::Metadata { .. } => {
                     let saved = metadata[intent.uuid.as_str()];
                     let decision = if saved.state() == IntentState::RemoteSucceeded {
-                        RecoveryDecision::Readback
+                        metadata_readback(entry, saved, details)
                     } else if !metadata_recovery_allowed(entry, saved.operation()) {
                         RecoveryDecision::Hold(RecoveryHold::CurrentPlanDiffers)
                     } else {
@@ -560,6 +597,7 @@ fn recovery_decisions(
                             entry,
                             shared,
                             RecoveryDisposition::Todoist(action),
+                            intent.state,
                             &observation,
                         ),
                         Err(error) => RecoveryDisposition::CompletionReadFailed(error),
@@ -576,6 +614,7 @@ fn recovery_decisions(
                                 entry,
                                 shared,
                                 RecoveryDisposition::Notion(action),
+                                intent.state,
                                 &observation,
                             ),
                             Err(error) => RecoveryDisposition::CompletionReadFailed(error),
@@ -584,7 +623,22 @@ fn recovery_decisions(
                     None => RecoveryDisposition::NotionWriterMissing,
                 },
             };
-            Some((entry.page_id.clone(), decision))
+            // The completion recheck also reads the shared Todoist account,
+            // project and list. Its failures cannot be treated as page holds.
+            if let RecoveryDisposition::CompletionReadFailed(
+                error @ (CompletionApplyError::Todoist(_)
+                | CompletionApplyError::IneligibleProject
+                | CompletionApplyError::ScopeMismatch
+                | CompletionApplyError::Notion(
+                    NotionError::Authentication
+                    | NotionError::CredentialMismatch
+                    | NotionError::IncompleteSnapshot,
+                )),
+            ) = decision
+            {
+                return Some(Err(IntegratedBlock::Completion(error)));
+            }
+            Some(Ok((entry.page_id.clone(), decision)))
         })
         .collect()
 }
@@ -593,6 +647,7 @@ fn checked_recovery(
     entry: &IntegratedEntry,
     shared: &MetadataObservation,
     decision: RecoveryDisposition,
+    state: IntentState,
     observation: &CompletionRecoveryObservation,
 ) -> RecoveryDisposition {
     let structure_matches = match decision {
@@ -610,7 +665,7 @@ fn checked_recovery(
         }),
         _ => true,
     };
-    if decision.ready()
+    if decision.priority(state).is_some()
         && (!structure_matches
             || !matches_recovery_observation(entry, &shared.notion_parent, observation))
     {
@@ -618,6 +673,47 @@ fn checked_recovery(
     } else {
         decision
     }
+}
+
+fn metadata_readback(
+    entry: &IntegratedEntry,
+    saved: &IntentRecord,
+    details: &BTreeMap<String, DetailRead>,
+) -> RecoveryDecision {
+    let check = (|| {
+        let detail = entry
+            .task_id
+            .as_ref()
+            .filter(|task_id| Some(task_id.as_str()) == saved.remote_task_id())
+            .and_then(|task_id| details.get(task_id))
+            .ok_or(RecoveryHold::ReadbackNotObserved)?;
+        let task = detail
+            .response
+            .as_ref()
+            .map_err(|error| RecoveryHold::ReadbackFailed(*error))?
+            .task
+            .as_ref()
+            .ok_or(RecoveryHold::ReadbackMismatch)?;
+        if !entry.todoist.as_ref().is_some_and(|evidence| {
+            matches!(
+                evidence.current,
+                Observation::Confirmed {
+                    state: CompletionState::Incomplete,
+                    ..
+                }
+            )
+        }) {
+            return Err(RecoveryHold::ReadbackMismatch);
+        }
+        saved
+            .readback_fields(task, detail.observed_at)
+            .map_err(|error| match error {
+                StateError::InvalidTimestamp => RecoveryHold::InvalidClock,
+                _ => RecoveryHold::ReadbackMismatch,
+            })?;
+        Ok(RecoveryDecision::Readback)
+    })();
+    check.unwrap_or_else(RecoveryDecision::Hold)
 }
 
 fn metadata_recovery_allowed(entry: &IntegratedEntry, operation: &IntentOperation) -> bool {
@@ -649,27 +745,24 @@ fn metadata_recovery_allowed(entry: &IntegratedEntry, operation: &IntentOperatio
 
 fn recovery_limits(
     plan: &IntegratedPlan,
-    recovery: impl Iterator<Item = RecoveryDisposition>,
+    selected: Option<RecoveryDisposition>,
 ) -> (
     Vec<crate::todoist_sync::ExceededLimit>,
     Vec<crate::todoist_sync::completion::ExceededCompletionLimit>,
 ) {
-    let (mut create, mut update, mut todoist, mut notion) = (0, 0, 0, 0);
-    for decision in recovery {
-        match decision {
-            RecoveryDisposition::Metadata(RecoveryDecision::Send(ChangeKind::Create)) => {
-                create += 1
-            }
-            RecoveryDisposition::Metadata(RecoveryDecision::Send(ChangeKind::Update)) => {
-                update += 1
-            }
-            RecoveryDisposition::Todoist(
-                TodoistRecoveryAction::FirstSend | TodoistRecoveryAction::Replay,
-            ) => todoist += 1,
-            RecoveryDisposition::Notion(NotionRecoveryAction::FirstSend) => notion += 1,
-            _ => {}
+    let (create, update, todoist, notion) = match selected {
+        Some(RecoveryDisposition::Metadata(RecoveryDecision::Send(ChangeKind::Create))) => {
+            (1, 0, 0, 0)
         }
-    }
+        Some(RecoveryDisposition::Metadata(RecoveryDecision::Send(ChangeKind::Update))) => {
+            (0, 1, 0, 0)
+        }
+        Some(RecoveryDisposition::Todoist(
+            TodoistRecoveryAction::FirstSend | TodoistRecoveryAction::Replay,
+        )) => (0, 0, 1, 0),
+        Some(RecoveryDisposition::Notion(NotionRecoveryAction::FirstSend)) => (0, 0, 0, 1),
+        _ => (0, 0, 0, 0),
+    };
     (
         exceeded_limits(create, update, plan.active_tasks, plan.limits.metadata),
         exceeded_completion_limits(todoist, notion, plan.limits.completion),

@@ -63,7 +63,7 @@ fn no_prompt(_: &Settings) -> bool {
 }
 
 fn hash() -> IntegratedPlanHash {
-    IntegratedPlanHash::parse(&format!("todoist-integrated-v2:{}", "00".repeat(32))).unwrap()
+    IntegratedPlanHash::parse(&format!("todoist-integrated-v3:{}", "00".repeat(32))).unwrap()
 }
 
 #[test]
@@ -92,6 +92,16 @@ fn cli_requires_config_and_rejects_legacy_hash_and_old_apply_spelling() {
             "--apply",
             "--expect-plan-hash",
             &format!("todoist-integrated-v1:{}", "ab".repeat(32)),
+        ],
+        vec![
+            "--apply",
+            "--expect-plan-hash",
+            &format!("todoist-integrated-v2:{}", "ab".repeat(32)),
+        ],
+        vec![
+            "--recover",
+            "--expect-plan-hash",
+            &format!("todoist-integrated-v2:{}", "ab".repeat(32)),
         ],
         vec!["--enable-writes", "--scope", "all"],
         vec!["--sync", "--allow-write"],

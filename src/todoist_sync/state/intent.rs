@@ -147,6 +147,31 @@ impl IntentRecord {
         self.matches_update(task, Expectation::After)
     }
 
+    /// Check the observation without changing ownership or confirming the intent.
+    pub(in crate::todoist_sync) fn readback_fields(
+        &self,
+        task: &Task,
+        at: DateTime<Utc>,
+    ) -> Result<ConfirmedFields, StateError> {
+        if !matches!(
+            self.state,
+            IntentState::RemoteSucceeded | IntentState::NeedsReview
+        ) {
+            return Err(StateError::InvalidTransition);
+        }
+        let received = self
+            .remote_success_at
+            .ok_or(StateError::InvalidTransition)?;
+        if at < received {
+            return Err(StateError::InvalidTimestamp);
+        }
+        check_active_task(&self.target, task)?;
+        if self.remote_task_id.as_deref() != Some(task.id.as_str()) {
+            return Err(StateError::ReadbackMismatch);
+        }
+        self.operation.confirmed_fields(task)
+    }
+
     fn matches_update(&self, task: &Task, expectation: Expectation) -> bool {
         let IntentOperation::Update { task_id, changes } = &self.operation else {
             return false;
@@ -465,23 +490,7 @@ impl StateWriter {
         let confirmed_at = timestamp(at)?;
         let tx = self.store.conn.unchecked_transaction().map_err(sql_error)?;
         let record = find_intent(&tx, self.store.target(), uuid)?;
-        if !matches!(
-            record.state,
-            IntentState::RemoteSucceeded | IntentState::NeedsReview
-        ) {
-            return Err(StateError::InvalidTransition);
-        }
-        let received = record
-            .remote_success_at
-            .ok_or(StateError::InvalidTransition)?;
-        if at < received {
-            return Err(StateError::InvalidTimestamp);
-        }
-        check_active_task(self.store.target(), task)?;
-        if record.remote_task_id.as_deref() != Some(task.id.as_str()) {
-            return Err(StateError::ReadbackMismatch);
-        }
-        let managed = record.operation.confirmed_fields(task)?;
+        let managed = record.readback_fields(task, at)?;
         save_managed_fields(&tx, &record.page_id, &task.id, &confirmed_at, &managed)?;
         tx.execute(
             "UPDATE intents SET state='confirmed', confirmed_at=?2 WHERE uuid=?1",

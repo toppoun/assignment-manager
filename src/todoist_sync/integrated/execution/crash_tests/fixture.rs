@@ -19,6 +19,16 @@ const READER_TOKEN: &str = "synthetic-process-reader";
 const WRITER_TOKEN: &str = "synthetic-process-writer";
 const WAIT: Duration = Duration::from_secs(20);
 
+fn fixture_clients(
+    address: SocketAddr,
+) -> (NotionClient, NotionClient, crate::todoist::TodoistClient) {
+    (
+        notion_mock::loopback_client(address, READER_TOKEN, WAIT),
+        notion_mock::loopback_client(address, WRITER_TOKEN, WAIT),
+        crate::todoist::TodoistClient::for_mock(address, todoist_mock::TOKEN, WAIT).unwrap(),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HttpStop {
     BeforeApply,
@@ -93,11 +103,7 @@ pub(super) fn run_child() {
             json!(result.as_ref().err().map(sqlite_failure))
         }
         action => {
-            let notion = notion_mock::loopback_client(request.address, READER_TOKEN, WAIT);
-            let writer_client = notion_mock::loopback_client(request.address, WRITER_TOKEN, WAIT);
-            let todoist =
-                crate::todoist::TodoistClient::for_mock(request.address, todoist_mock::TOKEN, WAIT)
-                    .unwrap();
+            let (notion, writer_client, todoist) = fixture_clients(request.address);
             let writer = request.directions.to_notion.then(|| {
                 NotionCompletionWriter::new(
                     &writer_client,
@@ -189,11 +195,16 @@ pub(super) struct Server {
     log: Arc<Mutex<ApiLog>>,
     pause: Arc<Mutex<Option<Pause>>>,
     next_query_edit: Arc<Mutex<Option<Value>>>,
+    pub(super) complete_active_lists_left: Arc<Mutex<Option<usize>>>,
     done: mpsc::Sender<()>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Server {
+    pub(super) fn clients(&self) -> (NotionClient, NotionClient, crate::todoist::TodoistClient) {
+        fixture_clients(self.address)
+    }
+
     pub(super) fn start(case: &Scenario, rows: Vec<Value>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -207,12 +218,14 @@ impl Server {
         let log = Arc::new(Mutex::new(ApiLog::default()));
         let pause = Arc::new(Mutex::new(None));
         let next_query_edit = Arc::new(Mutex::new(None));
+        let complete_active_lists_left = Arc::new(Mutex::new(None));
         let router = Router {
             pages: pages.clone(),
             remote: case.remote.clone(),
             log: log.clone(),
             pause: pause.clone(),
             next_query_edit: next_query_edit.clone(),
+            complete_active_lists_left: complete_active_lists_left.clone(),
             target: notion_mock::target(),
         };
         let worker = thread::spawn(move || {
@@ -236,6 +249,7 @@ impl Server {
             log,
             pause,
             next_query_edit,
+            complete_active_lists_left,
             done,
             worker: Some(worker),
         }
@@ -513,6 +527,7 @@ struct Router {
     log: Arc<Mutex<ApiLog>>,
     pause: Arc<Mutex<Option<Pause>>>,
     next_query_edit: Arc<Mutex<Option<Value>>>,
+    complete_active_lists_left: Arc<Mutex<Option<usize>>>,
     target: NotionTarget,
 }
 
@@ -669,11 +684,21 @@ impl Router {
             ("GET", PROJECT_PATH) => Some(todoist_mock::project()),
             ("GET", TASKS) => {
                 assert_eq!(request.query()["project_id"], PROJECT);
+                if let Some(remaining) = self.complete_active_lists_left.lock().unwrap().as_mut() {
+                    if *remaining == 0 {
+                        return Some(todoist_mock::page(Vec::new(), Some("repeated-cursor")));
+                    }
+                    *remaining -= 1;
+                }
                 let remote = self.remote.lock().unwrap();
                 let rows = remote
                     .tasks
                     .values()
-                    .filter(|task| task["checked"] == false)
+                    .filter(|task| {
+                        task["checked"] == false
+                            && task["project_id"] == PROJECT
+                            && task["is_deleted"] == false
+                    })
                     .cloned()
                     .collect();
                 Some(todoist_mock::page(rows, None))

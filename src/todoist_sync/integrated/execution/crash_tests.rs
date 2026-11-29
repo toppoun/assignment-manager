@@ -4,6 +4,8 @@ use super::*;
 
 #[path = "crash_tests/fixture.rs"]
 mod fixture;
+#[path = "crash_tests/recovery_review.rs"]
+mod recovery_review;
 #[path = "crash_tests/sqlite_faults.rs"]
 mod sqlite_faults;
 use fixture::{Action, HttpStop, Server, Stop};

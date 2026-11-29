@@ -284,6 +284,187 @@ fn data_source(id: &str, database: &str, properties: Value) -> Value {
 }
 
 #[test]
+fn cli_recovery_respects_approval_and_ignores_background_limits_only_for_recovery() {
+    use assignment_manager::{
+        todoist::{CommandOutcome, CommandResult},
+        todoist_sync::{CreateFields, state::IntentState},
+    };
+
+    const ABSENT_PAGE: &str = "00000000-0000-4000-8000-000000000007";
+    const UUID: &str = "00000000-0000-4000-8000-000000000083";
+    const TEMP: &str = "00000000-0000-4000-8000-000000000084";
+    for readback in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut json = config_json();
+        json["limits"]["create"] = json!(if readback { 1 } else { 2 });
+        let config = settings(&temp.path().join("synthetic.json"), &json);
+        let bridge = Bridge::start();
+        let clients = |config: &Settings| bridge.clients(config);
+        run(Action::Initialize, &config, clients, no_prompt).unwrap();
+        bridge.remote.lock().unwrap().extra_title = Some("正常な追加課題".into());
+        let link = format!(
+            "[Notionで開く](https://www.notion.so/{})",
+            ABSENT_PAGE.replace('-', "")
+        );
+        let title = "保留中の課題";
+        let now = chrono::Utc::now();
+        {
+            let writer = StateStore::open_writer(&config.directory, &config.target).unwrap();
+            writer
+                .prepare(
+                    ABSENT_PAGE,
+                    UUID,
+                    IntentOperation::Create {
+                        temp_id: TEMP.into(),
+                        fields: CreateFields {
+                            content: title.into(),
+                            due: None,
+                            priority: None,
+                            description: link.clone(),
+                            labels: Default::default(),
+                        },
+                    },
+                    now,
+                )
+                .unwrap();
+            writer.mark_possible_send(UUID, now).unwrap();
+            if readback {
+                writer
+                    .record_remote_success(
+                        &CommandResult {
+                            uuid: UUID.into(),
+                            outcome: CommandOutcome::Created {
+                                task_id: "SyntheticTask".into(),
+                            },
+                        },
+                        now,
+                    )
+                    .unwrap();
+                bridge.remote.lock().unwrap().task = Some(json!({
+                    "id":"SyntheticTask","user_id":"SyntheticAccount","project_id":"SyntheticProject",
+                    "content":title,"description":link,"labels":[],"priority":1,"due":null,
+                    "checked":false,"is_deleted":false,"parent_id":null,"section_id":null,
+                    "updated_at":null,"completed_at":null,
+                }));
+            } else {
+                writer.mark_unknown(UUID).unwrap();
+            }
+        }
+        let before = std::fs::read(database(&config)).unwrap();
+        let preview = || {
+            run(Action::DryRun { detail: true }, &config, clients, no_prompt)
+                .unwrap()
+                .1
+        };
+        let initial = preview();
+        assert_eq!(initial["phase"], "recovery");
+        assert_eq!(initial["can_apply"], false);
+        assert_eq!(initial["plan_counts"]["create"], 2);
+        assert_eq!(initial["plan_counts"]["recover"], 1);
+        assert_eq!(initial["recovery_sends"], 0);
+        assert_eq!(initial["recovery_metadata_limit_errors"], json!([]));
+        let hash = IntegratedPlanHash::parse(initial["plan_hash"].as_str().unwrap()).unwrap();
+        if readback {
+            assert_eq!(initial["selected_recovery"], ABSENT_PAGE);
+            assert_eq!(
+                initial["recovery"][ABSENT_PAGE],
+                json!({"Metadata":"readback"})
+            );
+            assert_eq!(
+                initial["metadata_limit_errors"].as_array().unwrap().len(),
+                1
+            );
+            assert_eq!(initial["required_approvals"], json!(["metadata_recovery"]));
+            assert_eq!(initial["missing_approvals"], json!(["metadata_recovery"]));
+            let (exit, report) =
+                run(Action::Recover(hash.clone()), &config, clients, no_prompt).unwrap();
+            assert_eq!(exit, 2);
+            assert_eq!(report["error"], "approval_missing");
+            assert_eq!(std::fs::read(database(&config)).unwrap(), before);
+            run(
+                Action::Enable(ApprovalScope::MetadataRecovery),
+                &config,
+                clients,
+                |_| true,
+            )
+            .unwrap();
+            let reviewed = preview();
+            assert_eq!(reviewed["plan_hash"], initial["plan_hash"]);
+            assert_eq!(reviewed["can_apply"], true);
+            assert_eq!(reviewed["missing_approvals"], json!([]));
+            assert_eq!(
+                reviewed["metadata_limit_errors"],
+                initial["metadata_limit_errors"]
+            );
+            bridge.remote.lock().unwrap().task.as_mut().unwrap()["content"] = json!("変更済み");
+            let unobserved = preview();
+            assert!(unobserved["selected_recovery"].is_null());
+            assert_eq!(unobserved["can_apply"], false);
+            for action in [Action::Apply(hash.clone()), Action::Recover(hash.clone())] {
+                let (exit, report) = run(action, &config, clients, no_prompt).unwrap();
+                assert_eq!(exit, 2);
+                assert_eq!(report["error"], "plan_hash_mismatch");
+            }
+            assert_eq!(std::fs::read(database(&config)).unwrap(), before);
+            bridge.remote.lock().unwrap().task.as_mut().unwrap()["content"] = json!(title);
+            let (exit, report) =
+                run(Action::Recover(hash.clone()), &config, clients, no_prompt).unwrap();
+            assert_eq!(exit, 0, "{report}");
+            assert_eq!(report["counts"]["recovered"], 1);
+            assert_eq!(report["repreview_required"], true);
+            let store = StateStore::open_read_only(&config.directory, &config.target).unwrap();
+            assert_eq!(store.intent(UUID).unwrap().state(), IntentState::Confirmed);
+            assert_eq!(store.summary().unwrap().pending(), 0);
+            drop(store);
+            let new_writes = preview();
+            assert_eq!(new_writes["phase"], "new_writes");
+            assert_eq!(new_writes["can_apply"], false);
+            let current =
+                IntegratedPlanHash::parse(new_writes["plan_hash"].as_str().unwrap()).unwrap();
+            for action in [Action::Apply(hash.clone()), Action::Recover(hash)] {
+                let (exit, report) = run(action, &config, clients, no_prompt).unwrap();
+                assert_eq!(exit, 2);
+                assert_eq!(report["error"], "plan_hash_mismatch");
+            }
+            let (exit, report) = run(Action::Apply(current), &config, clients, no_prompt).unwrap();
+            assert_eq!(exit, 2);
+            assert_eq!(report["error"], "limits_exceeded");
+        } else {
+            assert!(initial["selected_recovery"].is_null());
+            assert_eq!(
+                initial["recovery"][ABSENT_PAGE],
+                json!({"Metadata":{"hold":"current_plan_differs"}})
+            );
+            assert_eq!(initial["metadata_limit_errors"], json!([]));
+            assert_eq!(initial["required_approvals"], json!([]));
+            assert_eq!(initial["missing_approvals"], json!([]));
+            for _ in 0..3 {
+                assert_eq!(preview()["plan_hash"], initial["plan_hash"]);
+                for action in [Action::Apply(hash.clone()), Action::Recover(hash.clone())] {
+                    let (exit, report) = run(action, &config, clients, no_prompt).unwrap();
+                    assert_eq!(exit, 6);
+                    assert_eq!(report["error"], "recovery_held");
+                    assert!(
+                        report["operations"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|entry| entry["page_id"] != ABSENT_PAGE)
+                            .all(|entry| entry["status"] == "not_executed")
+                    );
+                }
+            }
+            assert_eq!(std::fs::read(database(&config)).unwrap(), before);
+            let store = StateStore::open_read_only(&config.directory, &config.target).unwrap();
+            assert_eq!(store.intent(UUID).unwrap().state(), IntentState::Unknown);
+        }
+        assert!(bridge.remote.lock().unwrap().commands.is_empty());
+        bridge.finish();
+        temp.close().unwrap();
+    }
+}
+
+#[test]
 fn cli_hot_journal_create_recovery_requires_review_and_reuses_the_uuid() {
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
