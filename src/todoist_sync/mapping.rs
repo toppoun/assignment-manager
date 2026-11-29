@@ -229,6 +229,16 @@ pub(super) fn is_page_link_line(line: &str, page_id: &str) -> bool {
         .is_some_and(|url| matches_page_url(url, page_id, false))
 }
 
+/// Detect a managed link as a dependency, without using it to infer ownership.
+pub(super) fn linked_page_id(line: &str) -> Option<String> {
+    let url = line.strip_prefix(LINK_PREFIX)?.strip_suffix(')')?;
+    let last = url.rsplit('/').next()?;
+    [32, 36].into_iter().find_map(|size| {
+        let id = normalize_data_source_id(last.get(last.len().checked_sub(size)?..)?)?;
+        matches_page_url(url, &id, false).then_some(id)
+    })
+}
+
 pub(super) fn description_change(
     current: &str,
     previous: Option<&str>,

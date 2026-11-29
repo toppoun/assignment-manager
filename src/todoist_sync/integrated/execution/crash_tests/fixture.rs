@@ -195,6 +195,7 @@ pub(super) struct Server {
     log: Arc<Mutex<ApiLog>>,
     pause: Arc<Mutex<Option<Pause>>>,
     next_query_edit: Arc<Mutex<Option<Value>>>,
+    next_write_edit: Arc<Mutex<Option<Value>>>,
     pub(super) complete_active_lists_left: Arc<Mutex<Option<usize>>>,
     done: mpsc::Sender<()>,
     worker: Option<thread::JoinHandle<()>>,
@@ -218,6 +219,7 @@ impl Server {
         let log = Arc::new(Mutex::new(ApiLog::default()));
         let pause = Arc::new(Mutex::new(None));
         let next_query_edit = Arc::new(Mutex::new(None));
+        let next_write_edit = Arc::new(Mutex::new(None));
         let complete_active_lists_left = Arc::new(Mutex::new(None));
         let router = Router {
             pages: pages.clone(),
@@ -225,6 +227,7 @@ impl Server {
             log: log.clone(),
             pause: pause.clone(),
             next_query_edit: next_query_edit.clone(),
+            next_write_edit: next_write_edit.clone(),
             complete_active_lists_left: complete_active_lists_left.clone(),
             target: notion_mock::target(),
         };
@@ -249,6 +252,7 @@ impl Server {
             log,
             pause,
             next_query_edit,
+            next_write_edit,
             complete_active_lists_left,
             done,
             worker: Some(worker),
@@ -257,6 +261,10 @@ impl Server {
 
     pub(super) fn replace_after_next_query(&self, row: Value) {
         assert!(self.next_query_edit.lock().unwrap().replace(row).is_none());
+    }
+
+    pub(super) fn replace_after_next_write(&self, row: Value) {
+        assert!(self.next_write_edit.lock().unwrap().replace(row).is_none());
     }
 
     pub(super) fn patch_log(&self) -> Vec<(String, Value)> {
@@ -527,6 +535,7 @@ struct Router {
     log: Arc<Mutex<ApiLog>>,
     pause: Arc<Mutex<Option<Pause>>>,
     next_query_edit: Arc<Mutex<Option<Value>>>,
+    next_write_edit: Arc<Mutex<Option<Value>>>,
     complete_active_lists_left: Arc<Mutex<Option<usize>>>,
     target: NotionTarget,
 }
@@ -600,8 +609,16 @@ impl Router {
                 self.todoist_response(&request)
             }
         };
-        if write && self.pause_at(HttpStop::AfterApply, writes, stream) {
-            return;
+        if write {
+            if let Some(edit) = self.next_write_edit.lock().unwrap().take() {
+                self.pages
+                    .lock()
+                    .unwrap()
+                    .insert(edit["id"].as_str().unwrap().to_owned(), edit);
+            }
+            if self.pause_at(HttpStop::AfterApply, writes, stream) {
+                return;
+            }
         }
         let (status, body) = body.map_or((404, "{}".into()), |body| (200, body.to_string()));
         let _ = write!(

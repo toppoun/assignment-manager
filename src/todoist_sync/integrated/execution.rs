@@ -1,6 +1,7 @@
 //! Reviewed internal apply. The coordinator owns the writer lock across phases
 //! of observation, local intent transitions, remote sends, and readback.
 
+mod isolation;
 mod preview;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +26,7 @@ use crate::todoist_sync::{
     state::{CompletionOperation, IntentState, StateError, StateStore, StateWriter},
 };
 
+pub use isolation::{Isolation, IsolationHold, IsolationStop};
 use preview::{Capture, RecoveryPriority};
 pub use preview::{IntegratedPlanHash, RecoveryDisposition, Revocation};
 
@@ -131,6 +133,7 @@ pub struct IntegratedPreview {
     pub recovery: BTreeMap<String, RecoveryDisposition>,
     /// At most one recovery is executed before requesting another preview.
     pub selected_recovery: Option<String>,
+    pub isolation: Option<Isolation>,
     pub required_scopes: BTreeSet<ApprovalScope>,
     pub recovery_metadata_limits: Vec<crate::todoist_sync::ExceededLimit>,
     pub recovery_completion_limits: Vec<crate::todoist_sync::completion::ExceededCompletionLimit>,
@@ -166,7 +169,7 @@ impl IntegratedPreview {
         {
             return true;
         }
-        if self.phase != IntegratedPhase::Recovery {
+        if self.recovery.is_empty() {
             return false;
         }
         let selected = self.plan.entries.iter().find_map(|entry| {
@@ -191,15 +194,21 @@ impl IntegratedPreview {
             let IntegratedAction::Recover(intent) = &entry.action else {
                 return false;
             };
-            let potential = if intent.state == IntentState::Prepared {
-                RecoveryPriority::FirstSend
-            } else if intent.first_possible_send_at.is_some() {
-                RecoveryPriority::Readback
-            } else {
+            let Some(potential) = potential_notion_recovery(intent) else {
                 return false;
             };
             selected.is_none_or(|rank| (potential, &entry.page_id) < rank)
         })
+    }
+}
+
+fn potential_notion_recovery(intent: &super::RecoveryIntent) -> Option<RecoveryPriority> {
+    if intent.state == IntentState::Prepared {
+        Some(RecoveryPriority::FirstSend)
+    } else {
+        intent
+            .first_possible_send_at
+            .map(|_| RecoveryPriority::Readback)
     }
 }
 
@@ -252,6 +261,8 @@ pub struct IntegratedApplyReport {
     pub operations: Vec<IntegratedOperationReport>,
     pub block: Option<IntegratedBlock>,
     pub repreview_required: bool,
+    pub isolation: Option<Isolation>,
+    pub pending_by_state: BTreeMap<IntentState, usize>,
 }
 
 pub fn preview_integrated(
@@ -312,6 +323,7 @@ fn apply_reviewed_at(
         let first = Capture::read(input, writer.read(), now)?;
         let preview = &first.preview;
         report.phase = Some(preview.phase);
+        report.isolation = preview.isolation.clone();
         report.operations = preview
             .plan
             .entries
@@ -339,10 +351,16 @@ fn apply_reviewed_at(
                     }
                     _ => IntegratedStatus::NotExecuted,
                 };
+                let uuid = if let IntegratedAction::Recover(intent) = &entry.action {
+                    *report.pending_by_state.entry(intent.state).or_default() += 1;
+                    Some(intent.uuid.clone())
+                } else {
+                    None
+                };
                 IntegratedOperationReport {
                     page_id: entry.page_id.clone(),
                     status,
-                    uuid: None,
+                    uuid,
                     remote_acknowledged: false,
                     baseline_confirmed: false,
                 }
@@ -366,7 +384,8 @@ fn apply_reviewed_at(
         if preview.needs_notion_writer() && input.notion_writer.is_none() {
             return Err(IntegratedBlock::NotionWriterMissing);
         }
-        match preview.phase {
+        report.repreview_required = preview.isolation.is_some();
+        let result = match preview.phase {
             IntegratedPhase::Recovery => {
                 report.repreview_required = true;
                 let Some(page_id) = &preview.selected_recovery else {
@@ -388,11 +407,21 @@ fn apply_reviewed_at(
             }
             IntegratedPhase::LocalState => {
                 report.repreview_required = true;
-                apply_local(&writer, &first, &mut report)
+                apply_local(input, &writer, &first, &mut report, now)
             }
             IntegratedPhase::NewWrites => apply_writes(input, &writer, &first, &mut report, now),
             IntegratedPhase::Unchanged => Ok(()),
+        };
+        let summary = writer.read().summary().map_err(IntegratedBlock::State);
+        if let Ok(summary) = &summary {
+            report.pending_by_state = summary
+                .intents
+                .iter()
+                .filter(|(state, _)| !matches!(state, IntentState::Confirmed | IntentState::Failed))
+                .map(|(&state, &count)| (state, count))
+                .collect();
         }
+        result.and(summary.map(|_| ()))
     })();
     report.block = result.err();
     report.repreview_required |= report.block.is_some();
@@ -400,11 +429,14 @@ fn apply_reviewed_at(
 }
 
 fn apply_local(
+    input: IntegratedApplyInput<'_>,
     writer: &StateWriter,
     capture: &Capture,
     report: &mut IntegratedApplyReport,
+    now: &impl Fn() -> DateTime<Utc>,
 ) -> Result<(), IntegratedBlock> {
     let mut revocations = capture.preview.label_revocations.iter().peekable();
+    let mut processed = BTreeSet::new();
     for (entry, operation) in capture
         .preview
         .plan
@@ -412,22 +444,62 @@ fn apply_local(
         .iter()
         .zip(&mut report.operations)
     {
+        let revokes_labels = revocations
+            .peek()
+            .is_some_and(|row| row.page_id == entry.page_id);
+        if !entry.action.updates_baseline() && !revokes_labels {
+            continue;
+        }
+        let fresh = capture
+            .preview
+            .isolation
+            .as_ref()
+            .map(|_| Capture::read(input, writer.read(), now))
+            .transpose()?;
+        if let Some(fresh) = &fresh {
+            let pending = |page: &str| !processed.contains(page);
+            if !same_isolation(capture, fresh)
+                || capture.active_ids != fresh.active_ids
+                || !fresh.preview.within_limits()
+                || (processed.is_empty() && fresh.preview.hash != capture.preview.hash)
+                || !capture
+                    .preview
+                    .plan
+                    .entries
+                    .iter()
+                    .filter(|row| pending(&row.page_id))
+                    .eq(fresh
+                        .preview
+                        .plan
+                        .entries
+                        .iter()
+                        .filter(|row| pending(&row.page_id)))
+                || !revocations.clone().eq(fresh
+                    .preview
+                    .label_revocations
+                    .iter()
+                    .filter(|row| pending(&row.page_id)))
+            {
+                return Err(IntegratedBlock::PlanChanged);
+            }
+        }
         match &entry.action {
             IntegratedAction::InitializeBaseline(agreement)
             | IntegratedAction::UpdateBaseline(crate::todoist_sync::Change {
                 after: agreement,
                 ..
             }) => {
-                capture.agree(writer, entry, agreement).inspect_err(|_| {
-                    operation.status = IntegratedStatus::StateWriteFailed;
-                })?;
+                fresh
+                    .as_ref()
+                    .unwrap_or(capture)
+                    .agree(writer, entry, agreement)
+                    .inspect_err(|_| {
+                        operation.status = IntegratedStatus::StateWriteFailed;
+                    })?;
                 operation.status = IntegratedStatus::BaselineConfirmed;
                 operation.baseline_confirmed = true;
             }
-            _ if revocations
-                .peek()
-                .is_some_and(|row| row.page_id == entry.page_id) =>
-            {
+            _ if revokes_labels => {
                 let revocation = revocations.next().unwrap();
                 writer
                     .revoke_missing_labels(
@@ -443,6 +515,7 @@ fn apply_local(
             }
             _ => {}
         }
+        processed.insert(entry.page_id.as_str());
     }
     Ok(())
 }
@@ -532,7 +605,7 @@ fn apply_writes(
         .iter()
         .zip(&mut report.operations)
     {
-        if entry.action.approval_scope().is_none() {
+        if entry.action.write_scope().is_none() {
             continue;
         }
         let fresh = Capture::read(input, writer.read(), now)?;
@@ -603,10 +676,9 @@ fn verify_remaining(
     processed: &BTreeMap<&str, CompletedWrite<'_>>,
     expected_active: &BTreeSet<String>,
 ) -> Result<(), IntegratedBlock> {
-    if initial.identity != fresh.identity
+    if !same_isolation(initial, fresh)
         || expected_active != &fresh.active_ids
         || !fresh.preview.within_limits()
-        || !fresh.preview.recovery.is_empty()
         || !fresh.preview.label_revocations.is_empty()
     {
         return Err(IntegratedBlock::PlanChanged);
@@ -666,6 +738,14 @@ fn verify_remaining(
         return Err(IntegratedBlock::PlanChanged);
     }
     Ok(())
+}
+
+fn same_isolation(initial: &Capture, fresh: &Capture) -> bool {
+    initial.identity == fresh.identity
+        && initial.preview.isolation == fresh.preview.isolation
+        && initial.protected_state == fresh.protected_state
+        && initial.preview.recovery == fresh.preview.recovery
+        && fresh.preview.selected_recovery.is_none()
 }
 
 fn notion_option(observation: &Observation) -> Option<&str> {

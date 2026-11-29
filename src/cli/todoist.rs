@@ -562,6 +562,11 @@ fn run(
 }
 
 fn confirm_writes(config: &Settings, scope: ApprovalScope) -> bool {
+    if !scope.is_recovery() {
+        eprintln!(
+            "This approval includes independently verified writes while unresolved intents are isolated."
+        );
+    }
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return false;
     }
@@ -662,6 +667,7 @@ fn preview_output(
         "recovery_completion_limit_errors":preview.recovery_completion_limits,
         "required_approvals":preview.required_scopes,"missing_approvals":missing,"approvals":approvals,
         "pending_by_state":pending,"baselines":baselines,"held":held,"recovery":preview.recovery,
+        "isolation":preview.isolation,
         "selected_recovery":preview.selected_recovery,
         "recovery_sends":preview.selected_recovery_sends(),
         "can_apply":preview.within_limits() && missing.is_empty() && writer_error.is_none()
@@ -794,12 +800,14 @@ fn apply_output(report: &IntegratedApplyReport, gate_error: Option<&Failure>) ->
         json!({
             "version":2,"status":status,"error":failure.map(|failure| failure.code),
             "phase":report.phase,"repreview_required":report.repreview_required,"missing_approvals":missing,
+            "isolation":report.isolation,"pending_by_state":report.pending_by_state,
             "counts":{
                 "executed":changed + count(Rejected) + unknown + count(ReadbackPending) + count(StateWriteFailed),
                 "confirmed":confirmed,"baseline_confirmed":report.operations.iter().filter(|op| op.baseline_confirmed).count(),
                 "remote_succeeded":remote_succeeded,"rejected":count(Rejected),"unknown":unknown,
                 "recovered":if report.phase == Some(IntegratedPhase::Recovery) { confirmed } else { 0 },
                 "held":count(Held),"not_executed":count(NotExecuted),"readback_pending":count(ReadbackPending),
+                "pending":report.pending_by_state.values().sum::<usize>(),
                 "needs_review":count(Held) + count(ReadbackPending) + count(StateWriteFailed),
             },"operations":report.operations,
         }),

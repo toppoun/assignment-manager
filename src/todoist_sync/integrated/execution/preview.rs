@@ -28,7 +28,7 @@ use crate::{
 
 use super::*;
 
-const HASH_VERSION: &str = "todoist-integrated-v3";
+const HASH_VERSION: &str = "todoist-integrated-v4";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegratedPlanHash(String);
@@ -129,6 +129,7 @@ pub(super) struct Capture {
     pub(super) identity: Identity,
     pub(super) preview: IntegratedPreview,
     pub(super) active_ids: BTreeSet<String>,
+    pub(super) protected_state: Option<IntegratedPlanHash>,
     shared: MetadataObservation,
     shared_at: DateTime<Utc>,
     details: BTreeMap<String, DetailRead>,
@@ -269,24 +270,52 @@ impl Capture {
             })
             .min()
             .map(|(_, page_id)| page_id.clone());
+        let writer_read_pending = plan.entries.iter().any(|entry| {
+            matches!(&entry.action, IntegratedAction::Recover(intent) if potential_notion_recovery(intent).is_some())
+                && recovery.get(&entry.page_id) == Some(&RecoveryDisposition::NotionWriterMissing)
+        });
+        let isolation = (!recovery.is_empty()
+            && selected_recovery.is_none()
+            && !writer_read_pending)
+            .then(|| {
+                isolation::isolate(
+                    &local,
+                    &mut plan,
+                    &shared.tasks,
+                    observations
+                        .values()
+                        .filter_map(|(_, result)| result.as_ref().ok()?.task.as_ref()),
+                    hierarchy.rooted()
+                        && !details.iter().any(|(id, read)| {
+                            hierarchy
+                                .contradicts_active(id, read.response.as_ref().map_err(|err| *err))
+                        }),
+                )
+            });
+        if input.review_policy.is_some() || isolation.is_some() {
+            recount_limits(&mut plan);
+        }
         let label_revocations = label_revocations(&local, &plan);
-        let phase = if !recovery.is_empty() {
+        let phase = if selected_recovery.is_some()
+            || writer_read_pending
+            || isolation.as_ref().is_some_and(|scope| scope.stop.is_some())
+        {
             IntegratedPhase::Recovery
         } else if !label_revocations.is_empty()
-            || plan.entries.iter().any(|entry| {
-                matches!(
-                    entry.action,
-                    IntegratedAction::InitializeBaseline(_) | IntegratedAction::UpdateBaseline(_)
-                )
-            })
+            || plan
+                .entries
+                .iter()
+                .any(|entry| entry.action.updates_baseline())
         {
             IntegratedPhase::LocalState
         } else if plan
             .entries
             .iter()
-            .any(|entry| entry.action.approval_scope().is_some())
+            .any(|entry| entry.action.write_scope().is_some())
         {
             IntegratedPhase::NewWrites
+        } else if isolation.is_some() {
+            IntegratedPhase::Recovery
         } else {
             IntegratedPhase::Unchanged
         };
@@ -300,7 +329,7 @@ impl Capture {
             IntegratedPhase::NewWrites => plan
                 .entries
                 .iter()
-                .filter_map(|entry| entry.action.approval_scope())
+                .filter_map(|entry| entry.action.write_scope())
                 .collect(),
             IntegratedPhase::LocalState if !label_revocations.is_empty() => {
                 BTreeSet::from([ApprovalScope::MetadataWrite])
@@ -321,6 +350,22 @@ impl Capture {
                 )
             })
             .collect();
+        let protected_state = isolation
+            .as_ref()
+            .map(|scope| {
+                let bindings: Vec<_> = bindings
+                    .iter()
+                    .filter(|(page, _)| scope.protected_pages.contains(**page))
+                    .collect();
+                let baselines: Vec<_> = local
+                    .baselines
+                    .iter()
+                    .filter(|baseline| scope.protected_pages.contains(&baseline.page_id))
+                    .map(|baseline| (&baseline.page_id, &baseline.task_id, baseline.evidence()))
+                    .collect();
+                IntegratedPlanHash::from_payload(&(bindings, baselines))
+            })
+            .transpose()?;
         let hash = IntegratedPlanHash::from_payload(&(
             &identity,
             &plan.target,
@@ -341,6 +386,8 @@ impl Capture {
                 phase,
                 &selected_recovery,
                 &required_scopes,
+                &isolation,
+                protected_state.as_ref().map(IntegratedPlanHash::as_str),
             ),
         ))?;
         Ok(Self {
@@ -351,12 +398,14 @@ impl Capture {
                 phase,
                 recovery,
                 selected_recovery,
+                isolation,
                 required_scopes,
                 recovery_metadata_limits,
                 recovery_completion_limits,
                 label_revocations,
             },
             active_ids,
+            protected_state,
             shared,
             shared_at,
             details,
@@ -480,21 +529,23 @@ fn make_plan(
 }
 
 fn limit_directions(plan: &mut IntegratedPlan, directions: WriteDirections) {
-    let (mut create, mut update, mut to_todoist, mut to_notion) = (0, 0, 0, 0);
     for entry in &mut plan.entries {
         if !directions.metadata {
             entry.observed_managed_labels = None;
         }
-        if matches!(entry.action, IntegratedAction::Recover(_)) {
-            continue;
-        }
-        if let Some(scope) = entry.action.approval_scope()
+        if let Some(scope) = entry.action.write_scope()
             && !directions.allows(scope)
         {
             entry.action = IntegratedAction::Held(
                 crate::todoist_sync::integrated::IntegratedHold::DirectionDisabled(scope),
             );
         }
+    }
+}
+
+fn recount_limits(plan: &mut IntegratedPlan) {
+    let (mut create, mut update, mut to_todoist, mut to_notion) = (0, 0, 0, 0);
+    for entry in &plan.entries {
         match entry.action {
             IntegratedAction::CreateTodoist(_) => create += 1,
             IntegratedAction::UpdateTodoist(_) => update += 1,

@@ -239,6 +239,13 @@ impl Remote {
                             task["completed_at"] = json!(chrono::Utc::now());
                             let uuid = command["uuid"].as_str().unwrap();
                             json!({"sync_status":{uuid:"ok"}})
+                        } else if command["type"] == "item_update" {
+                            assert_eq!(command["args"]["id"], "SyntheticTask");
+                            self.commands.push(command.clone());
+                            self.task.as_mut().unwrap()["content"] =
+                                command["args"]["content"].clone();
+                            let uuid = command["uuid"].as_str().unwrap();
+                            json!({"sync_status":{uuid:"ok"}})
                         } else if let Some(receipt) = &self.receipt {
                             assert_eq!(command["type"], "item_add");
                             assert_eq!(self.commands[0], *command);
@@ -359,7 +366,10 @@ fn cli_recovery_respects_approval_and_ignores_background_limits_only_for_recover
         let initial = preview();
         assert_eq!(initial["phase"], "recovery");
         assert_eq!(initial["can_apply"], false);
-        assert_eq!(initial["plan_counts"]["create"], 2);
+        assert_eq!(
+            initial["plan_counts"]["create"],
+            if readback { 2 } else { 0 }
+        );
         assert_eq!(initial["plan_counts"]["recover"], 1);
         assert_eq!(initial["recovery_sends"], 0);
         assert_eq!(initial["recovery_metadata_limit_errors"], json!([]));
@@ -431,6 +441,17 @@ fn cli_recovery_respects_approval_and_ignores_background_limits_only_for_recover
             assert_eq!(report["error"], "limits_exceeded");
         } else {
             assert!(initial["selected_recovery"].is_null());
+            assert_eq!(initial["isolation"]["creates_blocked"], true);
+            for page in [PAGE, OTHER_PAGE] {
+                assert_eq!(
+                    initial["isolation"]["blocked_operations"][page]["operation"],
+                    "create"
+                );
+                assert_eq!(
+                    initial["isolation"]["blocked_operations"][page]["reason"],
+                    "unconfirmed_create"
+                );
+            }
             assert_eq!(
                 initial["recovery"][ABSENT_PAGE],
                 json!({"Metadata":{"hold":"current_plan_differs"}})
@@ -450,7 +471,7 @@ fn cli_recovery_respects_approval_and_ignores_background_limits_only_for_recover
                             .unwrap()
                             .iter()
                             .filter(|entry| entry["page_id"] != ABSENT_PAGE)
-                            .all(|entry| entry["status"] == "not_executed")
+                            .all(|entry| entry["status"] == "held")
                     );
                 }
             }
@@ -912,6 +933,130 @@ fn create_bound(bridge: &Bridge, config: &Settings) {
     let (code, applied) = run(Action::Apply(hash), config, clients, no_prompt).unwrap();
     assert_eq!(code, 0, "{applied}");
     assert_eq!(applied["counts"]["baseline_confirmed"], 1);
+}
+
+#[test]
+fn cli_isolation_requires_current_write_approval_and_reports_partial_progress() {
+    use assignment_manager::todoist_sync::CreateFields;
+
+    const PENDING: &str = "00000000-0000-4000-8000-000000000091";
+    const TEMP: &str = "00000000-0000-4000-8000-000000000092";
+    let temp = tempfile::tempdir().unwrap();
+    let config = settings(&temp.path().join("synthetic.json"), &config_json());
+    let bridge = Bridge::start();
+    let clients = |config: &Settings| bridge.clients(config);
+    create_bound(&bridge, &config);
+    run(
+        Action::Enable(ApprovalScope::MetadataRecovery),
+        &config,
+        clients,
+        |_| true,
+    )
+    .unwrap();
+    // Recovery still emits the v2 context, which was shared by all v2 grants.
+    let approval_path = config.directory.join(approval::FILE_NAME);
+    let mut grants: Value =
+        serde_json::from_slice(&std::fs::read(&approval_path).unwrap()).unwrap();
+    grants["grants"]["metadata_write"]["context"] =
+        grants["grants"]["metadata_recovery"]["context"].clone();
+    std::fs::write(&approval_path, serde_json::to_vec(&grants).unwrap()).unwrap();
+    let saved = {
+        let writer = StateStore::open_writer(&config.directory, &config.target).unwrap();
+        let now = chrono::Utc::now();
+        writer
+            .prepare(
+                OTHER_PAGE,
+                PENDING,
+                IntentOperation::Create {
+                    temp_id: TEMP.into(),
+                    fields: CreateFields {
+                        content: "結果不明".into(),
+                        due: None,
+                        priority: None,
+                        description: format!(
+                            "[Notionで開く](https://www.notion.so/{})",
+                            OTHER_PAGE.replace('-', "")
+                        ),
+                        labels: Default::default(),
+                    },
+                },
+                now,
+            )
+            .unwrap();
+        writer.mark_possible_send(PENDING, now).unwrap();
+        writer.mark_unknown(PENDING).unwrap();
+        writer.require_review(PENDING).unwrap();
+        writer
+            .read()
+            .intent(PENDING)
+            .unwrap()
+            .command_json()
+            .to_owned()
+    };
+    {
+        let mut remote = bridge.remote.lock().unwrap();
+        remote.title = Some("レビュー済みの更新".into());
+        remote.extra_title = Some("結果不明".into());
+    }
+    let preview = || {
+        run(Action::DryRun { detail: true }, &config, clients, no_prompt)
+            .unwrap()
+            .1
+    };
+    let stale = preview();
+    assert_eq!(stale["phase"], "new_writes");
+    assert_eq!(stale["pending_by_state"]["needs_review"], 1);
+    assert_eq!(stale["isolation"]["intents"][OTHER_PAGE]["temp_id"], TEMP);
+    assert_eq!(stale["isolation"]["creates_blocked"], true);
+    assert_eq!(stale["plan_counts"]["update"], 1);
+    assert_eq!(stale["approvals"]["metadata_write"], "stale");
+    assert_eq!(stale["approvals"]["metadata_recovery"], "current");
+    assert_eq!(stale["required_approvals"], json!(["metadata_write"]));
+    assert_eq!(stale["can_apply"], false);
+    let hash = IntegratedPlanHash::parse(stale["plan_hash"].as_str().unwrap()).unwrap();
+    let (exit, blocked) = run(Action::Apply(hash.clone()), &config, clients, no_prompt).unwrap();
+    assert_eq!(exit, 2);
+    assert_eq!(blocked["error"], "approval_stale");
+    run(
+        Action::Enable(ApprovalScope::MetadataWrite),
+        &config,
+        clients,
+        |_| true,
+    )
+    .unwrap();
+    assert_eq!(preview()["can_apply"], true);
+    let (exit, blocked) = run(Action::Recover(hash.clone()), &config, clients, no_prompt).unwrap();
+    assert_eq!(exit, 2);
+    assert_eq!(blocked["error"], "recovery_phase_required");
+    assert_eq!(bridge.remote.lock().unwrap().commands.len(), 1);
+    let (exit, applied) = run(Action::Apply(hash), &config, clients, no_prompt).unwrap();
+    assert_eq!(exit, 3, "{applied}");
+    assert_eq!(applied["status"], "partial");
+    assert_eq!(applied["counts"]["confirmed"], 1);
+    assert_eq!(applied["counts"]["pending"], 1);
+    assert_eq!(applied["counts"]["recovered"], 0);
+    assert_eq!(applied["repreview_required"], true);
+    let (exit, status) = run(Action::Status, &config, clients, no_prompt).unwrap();
+    assert_eq!(exit, 0);
+    assert_eq!(status["intents_by_state"]["needs_review"], 1);
+    assert_eq!(status["pending"], 1);
+    let held = preview();
+    let hash = IntegratedPlanHash::parse(held["plan_hash"].as_str().unwrap()).unwrap();
+    assert_eq!(held["can_apply"], false);
+    assert_eq!(
+        run(Action::Apply(hash), &config, clients, no_prompt)
+            .unwrap()
+            .0,
+        6
+    );
+    let store = StateStore::open_read_only(&config.directory, &config.target).unwrap();
+    assert_eq!(store.intent(PENDING).unwrap().command_json(), saved);
+    assert!(store.binding(OTHER_PAGE).unwrap().is_none());
+    let remote = bridge.remote.lock().unwrap();
+    assert_eq!(remote.commands.len(), 2);
+    assert_eq!(remote.commands[1]["type"], "item_update");
+    drop(remote);
+    bridge.finish();
 }
 
 #[test]

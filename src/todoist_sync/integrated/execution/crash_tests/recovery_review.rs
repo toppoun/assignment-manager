@@ -15,6 +15,9 @@ use crate::todoist_sync::{
 
 use super::*;
 
+#[path = "isolation_tests.rs"]
+mod isolation_tests;
+
 const EXTRA: &str = "00000000-0000-4000-8000-000000000008";
 const HEALTHY: &str = "00000000-0000-4000-8000-000000000009";
 const NORMAL: IntegratedLimits = IntegratedLimits {
@@ -449,7 +452,7 @@ fn stalled_fixture(stalled: Stalled) -> (Case, RecoveryDisposition, DateTime<Utc
 }
 
 #[test]
-fn stalled_intents_keep_unrelated_writes_dormant_across_runs() {
+fn stalled_intents_retain_their_state_and_only_independent_creation_is_planned() {
     use Stalled::*;
     for stalled in [
         CreateDrift,
@@ -465,16 +468,33 @@ fn stalled_intents_keep_unrelated_writes_dormant_across_runs() {
         NeedsReview,
     ] {
         let (case, reason, now, state) = stalled_fixture(stalled);
+        let eligible_creates = matches!(
+            stalled,
+            UpdateWithoutReceipt | NotionCompletion | Legacy | Reopened
+        );
         let database = case.scenario.directory.path().join(DATABASE_NAME);
         let before = fs::read(&database).unwrap();
         let mut last_hash = None;
         with_input(&case, NORMAL, |input| {
             for _ in 0..3 {
                 let preview = preview_integrated_at(input, &clock(now)).unwrap();
-                assert_eq!(preview.phase, IntegratedPhase::Recovery, "{stalled:?}");
+                assert_eq!(
+                    preview.phase,
+                    if eligible_creates {
+                        IntegratedPhase::NewWrites
+                    } else {
+                        IntegratedPhase::Recovery
+                    },
+                    "{stalled:?}"
+                );
                 assert_eq!(preview.selected_recovery, None);
                 assert!(preview.within_limits());
-                assert!(preview.required_scopes.is_empty());
+                assert_eq!(
+                    preview
+                        .required_scopes
+                        .contains(&ApprovalScope::MetadataWrite),
+                    eligible_creates
+                );
                 assert_eq!(
                     preview.recovery,
                     BTreeMap::from([(PAGE_A.into(), reason)]),
@@ -484,24 +504,35 @@ fn stalled_intents_keep_unrelated_writes_dormant_across_runs() {
                     panic!("expected the stored intent");
                 };
                 assert_eq!(intent.state, state);
-                assert!(
-                    preview.plan.entries[1..]
-                        .iter()
-                        .all(|entry| matches!(entry.action, IntegratedAction::CreateTodoist(_)))
+                assert!(preview.plan.entries[1..].iter().all(|entry| matches!(
+                    entry.action,
+                    IntegratedAction::CreateTodoist(_)
+                ) == eligible_creates));
+                let report = apply_integrated_at(
+                    input,
+                    &IntegratedApproval {
+                        hash: preview.hash.clone(),
+                        scopes: BTreeSet::new(),
+                    },
+                    &clock(now),
                 );
-                let report = apply_integrated_at(input, &approve(&preview), &clock(now));
                 assert_eq!(
                     report.block,
-                    Some(IntegratedBlock::RecoveryHeld),
+                    Some(if eligible_creates {
+                        IntegratedBlock::ApprovalMissing([ApprovalScope::MetadataWrite].into())
+                    } else {
+                        IntegratedBlock::RecoveryHeld
+                    }),
                     "{stalled:?}"
                 );
                 assert!(report.repreview_required);
                 assert_eq!(report.operations[0].status, IntegratedStatus::Held);
-                assert!(
-                    report.operations[1..]
-                        .iter()
-                        .all(|entry| entry.status == IntegratedStatus::NotExecuted)
-                );
+                assert!(report.operations[1..].iter().all(|entry| entry.status
+                    == if eligible_creates {
+                        IntegratedStatus::NotExecuted
+                    } else {
+                        IntegratedStatus::Held
+                    }));
                 if let Some(previous) = last_hash.replace(preview.hash.clone()) {
                     assert_eq!(previous, preview.hash);
                 }
@@ -511,7 +542,7 @@ fn stalled_intents_keep_unrelated_writes_dormant_across_runs() {
         assert!(case.commands().is_empty());
         assert!(case.server.patch_log().is_empty());
         eprintln!(
-            "{stalled:?}: recovery, no selection, {reason:?}, state={state:?}, two idle creates"
+            "{stalled:?}: no recovery selection, {reason:?}, state={state:?}, planned creates={eligible_creates}"
         );
     }
 }

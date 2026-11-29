@@ -30,7 +30,8 @@ use super::{
 
 pub mod execution;
 
-pub const POLICY_VERSION: &str = "integrated-sync-v2";
+pub const POLICY_VERSION: &str = "integrated-sync-v3";
+pub const RECOVERY_APPROVAL_POLICY_VERSION: &str = "integrated-sync-v2";
 
 pub struct IntegratedPlanInput<'a> {
     pub target: &'a SyncTarget,
@@ -156,6 +157,7 @@ pub enum IntegratedHold {
     Completion(Hold),
     NotionCompletionTargetMissing,
     DirectionDisabled(ApprovalScope),
+    Isolation(execution::IsolationHold),
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
@@ -198,7 +200,29 @@ pub enum ApprovalScope {
     NotionCompletionRecovery,
 }
 
+impl ApprovalScope {
+    pub fn is_recovery(self) -> bool {
+        matches!(
+            self,
+            Self::MetadataRecovery
+                | Self::TodoistCompletionRecovery
+                | Self::NotionCompletionRecovery
+        )
+    }
+}
+
 impl IntegratedAction {
+    fn write_scope(&self) -> Option<ApprovalScope> {
+        match self {
+            Self::Recover(_) => None,
+            action => action.approval_scope(),
+        }
+    }
+
+    fn updates_baseline(&self) -> bool {
+        matches!(self, Self::InitializeBaseline(_) | Self::UpdateBaseline(_))
+    }
+
     /// Remote operations need an explicit action-specific approval. Baseline
     /// transitions need fresh readback of both sides under the StateStore writer.
     pub fn approval_scope(&self) -> Option<ApprovalScope> {

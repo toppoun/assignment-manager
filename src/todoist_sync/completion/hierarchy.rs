@@ -55,7 +55,7 @@ impl<'a> ActiveHierarchy<'a> {
         }
     }
 
-    pub(super) fn rooted(&self) -> bool {
+    pub(in crate::todoist_sync) fn rooted(&self) -> bool {
         self.rooted
     }
 

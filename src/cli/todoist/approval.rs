@@ -11,7 +11,7 @@ use assignment_manager::{
     todoist_sync::{
         apply::policy_fingerprint,
         completion::API_VALIDATION_POLICY,
-        integrated::{ApprovalScope, POLICY_VERSION},
+        integrated::{ApprovalScope, POLICY_VERSION, RECOVERY_APPROVAL_POLICY_VERSION},
         state::{DATABASE_NAME, StateWriter},
     },
 };
@@ -81,7 +81,7 @@ enum Stored {
 }
 
 impl Context {
-    fn current(config: &Settings) -> Result<Self, Failure> {
+    fn current(config: &Settings, policy_version: &str) -> Result<Self, Failure> {
         let path = config.directory.join(DATABASE_NAME);
         check_path(&path).map_err(|_| Failure::failed("state_identity_unavailable"))?;
         let canonical_database = path
@@ -102,7 +102,7 @@ impl Context {
         .map_err(|_| Failure::failed("approval_policy_invalid"))?;
         let payload = serde_json::to_vec(&(
             "todoist-cli-approval-v2",
-            POLICY_VERSION,
+            policy_version,
             API_VALIDATION_POLICY,
             metadata_policy,
             &config.target,
@@ -173,19 +173,25 @@ pub(super) fn status(
 ) -> Result<BTreeMap<ApprovalScope, ApprovalStatus>, Failure> {
     let saved = load(config)?;
     let legacy_exists = legacy_exists(config)?;
-    let context = if matches!(saved, Stored::Current(_)) && config.reader_bot_id.is_some() {
-        Some(Context::current(config)?)
+    let contexts = if matches!(saved, Stored::Current(_)) && config.reader_bot_id.is_some() {
+        Some((
+            Context::current(config, POLICY_VERSION)?,
+            Context::current(config, RECOVERY_APPROVAL_POLICY_VERSION)?,
+        ))
     } else {
         None
     };
     Ok(SCOPES
         .into_iter()
         .map(|scope| {
+            let context = contexts
+                .as_ref()
+                .map(|(write, recover)| if scope.is_recovery() { recover } else { write });
             let status = match &saved {
                 Stored::Current(file) => match file.grants.get(&scope) {
                     Some(grant)
                         if grant.scope == scope
-                            && Some(&grant.context) == context.as_ref()
+                            && Some(&grant.context) == context
                             && config.directions.allows(scope) =>
                     {
                         ApprovalStatus::Current
@@ -235,7 +241,14 @@ pub(super) fn enable(
     file.grants.insert(
         scope,
         Grant {
-            context: Context::current(config)?,
+            context: Context::current(
+                config,
+                if scope.is_recovery() {
+                    RECOVERY_APPROVAL_POLICY_VERSION
+                } else {
+                    POLICY_VERSION
+                },
+            )?,
             approved_at: Utc::now(),
             scope,
         },
