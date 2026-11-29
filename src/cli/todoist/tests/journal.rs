@@ -2,7 +2,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -28,10 +28,20 @@ pub(super) fn database(config: &Settings) -> PathBuf {
 
 struct ChildGuard(Child);
 
+impl ChildGuard {
+    fn wait_with_stdin_open(&mut self) -> std::io::Result<ExitStatus> {
+        // Child::wait closes its stdin before reaping the process.
+        let stdin = self.0.stdin.take();
+        let status = self.0.wait();
+        drop(stdin);
+        status
+    }
+}
+
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.wait_with_stdin_open();
     }
 }
 
@@ -67,7 +77,14 @@ fn pause_child(config: &Settings, instruction: &str) -> (ChildGuard, tempfile::T
 pub(super) fn interrupt_sql(config: &Settings, sql: &str) {
     let (mut child, _control) = pause_child(config, sql);
     child.0.kill().unwrap();
-    assert!(!child.0.wait().unwrap().success());
+    let status = child.wait_with_stdin_open().unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status}");
+    }
+    #[cfg(not(target_os = "macos"))]
+    assert!(!status.success(), "{status}");
     assert!(fs::metadata(journal_path(config)).unwrap().len() > 512);
     let conn =
         Connection::open_with_flags(database(config), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();

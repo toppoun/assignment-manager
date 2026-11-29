@@ -411,10 +411,14 @@ impl Process {
     fn kill_at(&mut self, marker: &Path, label: &str) {
         self.wait_at(marker, label);
         self.0.kill().unwrap();
-        assert!(
-            !self.wait(label).success(),
-            "child exited normally at {label}"
-        );
+        let status = self.wait(label);
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "{label}: {status}");
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(!status.success(), "child exited normally at {label}");
     }
 
     fn result(&mut self, directory: &Path, label: &str) -> Value {
@@ -523,8 +527,10 @@ impl Drop for Process {
     fn drop(&mut self) {
         if self.0.try_wait().ok().flatten().is_none() {
             let _ = self.0.kill();
-            drop(self.0.stdin.take());
+            // Keep the checkpoint pipe open until the killed child is reaped.
+            let stdin = self.0.stdin.take();
             let _ = self.0.wait();
+            drop(stdin);
         }
     }
 }
