@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod completion;
+pub mod integrated;
 mod mapping;
 mod plan;
 mod recovery;
@@ -87,7 +88,7 @@ pub struct MappingSettings {
     pub allow_due_clear: bool,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeLimits {
     pub create: usize,

@@ -18,6 +18,27 @@ pub struct NotionCompletionTarget {
     pub complete_option_id: String,
 }
 
+impl NotionCompletionTarget {
+    pub(crate) fn normalized(mut self) -> Result<Self, NotionError> {
+        self.data_source_id = uuid(&self.data_source_id).ok_or(NotionError::Configuration)?;
+        self.parent_database_id =
+            uuid(&self.parent_database_id).ok_or(NotionError::Configuration)?;
+        self.writer_bot_id = uuid(&self.writer_bot_id).ok_or(NotionError::Configuration)?;
+        if !property_id(&self.status_property_id)
+            || self.status_property_id.len() > 256
+            || self.complete_option_id.is_empty()
+            || self.complete_option_id.len() > 256
+            || self
+                .complete_option_id
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(NotionError::Configuration);
+        }
+        Ok(self)
+    }
+}
+
 /// A dedicated client scope. The completion workflow supplies approval and
 /// durable intent before the crate-private status mutation can be dispatched.
 pub struct NotionCompletionWriter<'a> {
@@ -28,24 +49,12 @@ pub struct NotionCompletionWriter<'a> {
 impl<'a> NotionCompletionWriter<'a> {
     pub fn new(
         client: &'a NotionClient,
-        mut target: NotionCompletionTarget,
+        target: NotionCompletionTarget,
     ) -> Result<Self, NotionError> {
-        target.data_source_id = uuid(&target.data_source_id).ok_or(NotionError::Configuration)?;
-        target.parent_database_id =
-            uuid(&target.parent_database_id).ok_or(NotionError::Configuration)?;
-        target.writer_bot_id = uuid(&target.writer_bot_id).ok_or(NotionError::Configuration)?;
-        if !property_id(&target.status_property_id)
-            || target.status_property_id.len() > 256
-            || target.complete_option_id.is_empty()
-            || target.complete_option_id.len() > 256
-            || target
-                .complete_option_id
-                .chars()
-                .any(|ch| ch.is_control() || ch.is_whitespace())
-        {
-            return Err(NotionError::Configuration);
-        }
-        Ok(Self { client, target })
+        Ok(Self {
+            client,
+            target: target.normalized()?,
+        })
     }
 
     pub fn target(&self) -> &NotionCompletionTarget {

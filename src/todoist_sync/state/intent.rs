@@ -22,7 +22,7 @@ use super::{
 
 const REPLAY_WINDOW: TimeDelta = TimeDelta::days(13);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IntentOperation {
     Create {

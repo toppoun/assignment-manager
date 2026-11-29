@@ -316,7 +316,7 @@ impl From<&CompletedTask> for CompletionEvidence {
     }
 }
 
-pub(super) fn observe_notion(current: Option<&NotionCurrent<'_>>) -> Observation {
+pub(in crate::todoist_sync) fn observe_notion(current: Option<&NotionCurrent<'_>>) -> Observation {
     match current {
         Some(NotionCurrent::Status { state, option_id }) if !option_id.trim().is_empty() => {
             Observation::Confirmed {

@@ -7,6 +7,9 @@ use crate::{
 
 use super::*;
 
+#[path = "integrated/tests.rs"]
+mod integrated_tests;
+
 const ACCOUNT: &str = "Account";
 const PROJECT: &str = "University";
 const SOURCE: &str = "00000000-0000-4000-8000-000000000900";

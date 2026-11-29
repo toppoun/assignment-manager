@@ -29,6 +29,7 @@ use super::{Binding, ManagedFields, SyncState, SyncTarget, plan::valid_todoist_i
 pub use completion::{
     AgreedCompletion, CompletionApproval, CompletionIntent, CompletionObservationRecord,
     CompletionOperation, CompletionReadback, CompletionRecovery, FirstCompletionSend,
+    IntegratedState,
 };
 pub use intent::{
     FirstSend, FirstSendRejection, IntentOperation, IntentRecord, IntentState, ReplayEligibility,

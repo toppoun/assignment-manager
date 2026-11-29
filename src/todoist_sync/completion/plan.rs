@@ -352,26 +352,8 @@ pub fn plan_completion(
         });
     }
 
-    let exceeded_limits = [
-        (
-            CompletionSide::Todoist,
-            counts.to_todoist,
-            input.limits.to_todoist,
-        ),
-        (
-            CompletionSide::Notion,
-            counts.to_notion,
-            input.limits.to_notion,
-        ),
-    ]
-    .into_iter()
-    .filter(|&(_, planned, limit)| planned > limit)
-    .map(|(direction, planned, limit)| ExceededCompletionLimit {
-        direction,
-        planned,
-        limit,
-    })
-    .collect();
+    let exceeded_limits =
+        exceeded_completion_limits(counts.to_todoist, counts.to_notion, input.limits);
     Ok(CompletionPlan {
         target: target.clone(),
         history_window: history
@@ -383,6 +365,25 @@ pub fn plan_completion(
         counts,
         exceeded_limits,
     })
+}
+
+pub(in crate::todoist_sync) fn exceeded_completion_limits(
+    to_todoist: usize,
+    to_notion: usize,
+    limits: CompletionLimits,
+) -> Vec<ExceededCompletionLimit> {
+    [
+        (CompletionSide::Todoist, to_todoist, limits.to_todoist),
+        (CompletionSide::Notion, to_notion, limits.to_notion),
+    ]
+    .into_iter()
+    .filter(|&(_, planned, limit)| planned > limit)
+    .map(|(direction, planned, limit)| ExceededCompletionLimit {
+        direction,
+        planned,
+        limit,
+    })
+    .collect()
 }
 
 fn confirmed_pair(notion: &Observation, todoist: &Observation) -> Result<CompletionPair, Hold> {

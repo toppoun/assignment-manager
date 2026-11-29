@@ -5,6 +5,9 @@ mod observation;
 mod plan;
 mod todoist_apply;
 
+pub(super) use observation::observe_notion;
+pub(super) use plan::exceeded_completion_limits;
+
 pub use notion_apply::{
     NotionCompletionInput, NotionCompletionProposal, NotionRecoveryAction, NotionRecoveryProposal,
     apply_notion_completion, preview_notion_completion, recover_notion_completion,

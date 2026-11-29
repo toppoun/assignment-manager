@@ -18,10 +18,10 @@ use crate::{
 };
 
 use super::{
-    BindingRecord, IntentState, ReplayEligibility, StateError, StateStore, StateWriter,
-    conversion_error, decode, encode, find_binding, intent::replay_eligibility, normalized_target,
-    operation_uuid_exists, page_id_normalized, page_pending, read_time, sql_error, timestamp,
-    valid_todoist_id,
+    BindingRecord, IntentRecord, IntentState, ReplayEligibility, StateError, StateStore,
+    StateWriter, conversion_error, decode, encode, find_binding, intent::replay_eligibility,
+    normalized_target, operation_uuid_exists, page_id_normalized, page_pending, read_time,
+    sql_error, timestamp, valid_todoist_id,
 };
 
 const COMPLETE_PAIR: CompletionPair = CompletionPair {
@@ -114,7 +114,7 @@ impl AgreedCompletion {
 /// The entire completion-only operation, with its page/task in the intent
 /// record. ToTodoist denotes item_complete with that task ID and the saved
 /// UUID. ToNotion changes the specified property to the saved option ID.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "direction", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CompletionOperation {
     ToTodoist,
@@ -161,7 +161,7 @@ impl CompletionOperation {
 
 /// Reference to a completion-specific approval checked by the caller.
 /// The state store validates its shape and binds it to the immutable intent.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompletionApproval {
     pub version: u32,
@@ -342,6 +342,14 @@ impl FirstCompletionSend<'_> {
     }
 }
 
+/// One SQLite read snapshot of the local inputs to integrated planning.
+pub struct IntegratedState {
+    pub(crate) state: SyncState,
+    pub(crate) baselines: Vec<AgreedCompletion>,
+    pub(crate) metadata_intents: Vec<IntentRecord>,
+    pub(crate) completion_intents: Vec<CompletionIntent>,
+}
+
 impl StateStore {
     pub fn completion_baseline(
         &self,
@@ -354,15 +362,30 @@ impl StateStore {
     pub fn completion_plan_state(&self) -> Result<(SyncState, Vec<AgreedCompletion>), StateError> {
         let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
         let state = self.plan_state_on(&tx)?;
-        let baselines = {
-            let mut stmt = tx
-                .prepare(&format!("{BASELINE_SELECT} ORDER BY page_id"))
-                .map_err(sql_error)?;
-            let rows = stmt.query_map([], baseline_row).map_err(sql_error)?;
-            rows.collect::<rusqlite::Result<_>>().map_err(sql_error)?
-        };
+        let baselines = Self::completion_baselines_on(&tx)?;
         tx.commit().map_err(sql_error)?;
         Ok((state, baselines))
+    }
+
+    /// Capture both kinds of unresolved intent alongside ownership and baselines.
+    pub fn integrated_plan_state(&self) -> Result<IntegratedState, StateError> {
+        let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
+        let local = IntegratedState {
+            state: self.plan_state_on(&tx)?,
+            baselines: Self::completion_baselines_on(&tx)?,
+            metadata_intents: self.pending_intents_on(&tx)?,
+            completion_intents: self.pending_completion_intents_on(&tx)?,
+        };
+        tx.commit().map_err(sql_error)?;
+        Ok(local)
+    }
+
+    fn completion_baselines_on(conn: &Connection) -> Result<Vec<AgreedCompletion>, StateError> {
+        let mut stmt = conn
+            .prepare(&format!("{BASELINE_SELECT} ORDER BY page_id"))
+            .map_err(sql_error)?;
+        let rows = stmt.query_map([], baseline_row).map_err(sql_error)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
     }
 
     pub fn completion_intent(&self, uuid: &str) -> Result<CompletionIntent, StateError> {
@@ -370,7 +393,14 @@ impl StateStore {
     }
 
     pub fn pending_completion_intents(&self) -> Result<Vec<CompletionIntent>, StateError> {
-        let mut stmt = self.conn.prepare(&format!(
+        self.pending_completion_intents_on(&self.conn)
+    }
+
+    fn pending_completion_intents_on(
+        &self,
+        conn: &Connection,
+    ) -> Result<Vec<CompletionIntent>, StateError> {
+        let mut stmt = conn.prepare(&format!(
             "{COMPLETION_INTENT_SELECT} WHERE state NOT IN ('confirmed', 'failed') ORDER BY page_id, uuid"
         )).map_err(sql_error)?;
         let rows = stmt
