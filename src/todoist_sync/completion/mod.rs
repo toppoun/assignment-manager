@@ -1,9 +1,14 @@
-//! Pure completion observations and planning for owned assignment bindings.
+//! Completion observations, planning, and application for owned assignment bindings.
 
+mod notion_apply;
 mod observation;
 mod plan;
 mod todoist_apply;
 
+pub use notion_apply::{
+    NotionCompletionInput, NotionCompletionProposal, NotionRecoveryAction, NotionRecoveryProposal,
+    apply_notion_completion, preview_notion_completion, recover_notion_completion,
+};
 pub use observation::{
     Children, CompletionEvidence, CompletionState, EvidenceKind, History, NotionCurrent,
     NotionObservation, Observation, OutOfScope, Read, ReadFailure, TodoistCurrent,
@@ -16,8 +21,8 @@ pub use plan::{
     plan_completion,
 };
 pub use todoist_apply::{
-    CompletionApplyError, CompletionSafety, CompletionSafetyCheck, CompletionSafetyVerifier,
-    TodoistCompletionInput, TodoistCompletionOutcome, TodoistCompletionProposal,
-    TodoistRecoveryAction, TodoistRecoveryProposal, apply_todoist_completion,
-    preview_todoist_completion, recover_todoist_completion,
+    CompletionApplyError, CompletionOutcome, CompletionSafety, CompletionSafetyCheck,
+    CompletionSafetyVerifier, TodoistCompletionInput, TodoistCompletionOutcome,
+    TodoistCompletionProposal, TodoistRecoveryAction, TodoistRecoveryProposal,
+    apply_todoist_completion, preview_todoist_completion, recover_todoist_completion,
 };

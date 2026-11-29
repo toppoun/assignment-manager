@@ -95,14 +95,16 @@ Phase 3D-1 は完了履歴の取得、Phase 3D-2 は観測入力からの完了�
 
 ## 6. Notion 状態 Writer
 
-既存の `NotionClient::send_write` は `WriteAccess` ごとに Writer、送信先、本文を制限する。既存 `ProductionAssignmentWriter` と LMS の承認は既存用途に紐づく。接続・送信先検証、`checked_page_id`、`data_source_parent`、`schema_property`、`page_property` の照合を再利用し、状態専用の権限とリクエスト型を追加する案とする。
+Phase 3D-3C の `NotionCompletionWriter` は 1 データソース、親 DB、Writer ボット、状態プロパティ、完了選択肢 ID に限定する。既存 `NotionClient` の認証、API バージョン `2026-03-11`、送信先検証、応答サイズ上限、レート制御を再利用する。LMS 側の `WriteAccess` と Todoist 作成・更新の承認は各操作に限定される。Notion Integration の接続範囲と読み取り・更新権限は Notion 側で管理し、アプリはその範囲の中で完了専用の対象・承認・本文を制限する。 [Notion のページ更新](https://developers.notion.com/reference/patch-page) · [Notion の接続権限](https://developers.notion.com/reference/capabilities)
 
-1. Notion Writer のボット ID、承認済みデータソース、親 DB、状態プロパティ ID を照合し、目的の完了選択肢 ID が `status` スキーマ内にあり、Reader が完了と分類する ID であることを検証する。
-2. 紐付け済みページを個別取得し、ページ ID・データソース・親 DB・アーカイブ状態・現在の選択肢 ID を照合する。Todoist 側の完了の根拠と適用前の期待値も確認する。
-3. `PATCH /v1/pages/{page_id}` の本文を `properties` の状態プロパティ 1 件に限定し、照合済みの選択肢 ID を指定する。タイトル、期限、授業 Relation、優先度、メモ、取得元、LMS 同期キーは送信マップに含めない。選択肢 ID 指定の実際の受理と読み戻しは Phase 3E で確認する。
-4. 送信結果に続けて個別 GET を行い、対象と正確な選択肢 ID を確認する。両側が期待状態にある場合に基準を更新する。取得から PATCH までに外部編集が介入できるため、直前照合と読み戻しで検出できる範囲を明記する。
+1. Writer 資格情報で `GET /v1/users/me` を実行し、ワークスペース所有のボット ID を照合する。同じクライアントでデータソースと紐付け済みページを取得する。データソースの親 DB、ページ ID・所属・削除／アーカイブ状態、プロパティ ID と `status` 型、現行スキーマ上の選択肢と設定済みの完了分類を確認する。選択肢の分類と照合には ID を使う。
+2. Todoist のアカウントと個人プロジェクト、個別 GET と完全取得済みのアクティブ一覧から確認した現在完了、繰り返し・親子・セクションの適格性を照合する。未完了の合意、Notion の現在の未完了選択肢、完了専用の承認に基づいて意図を保存する。承認は DB 識別、対象、方向、Writer、プロパティ、変更前後の選択肢 ID、Todoist の完了時刻、合意基準に結び付ける。
+3. 送信直前に両側を再取得し、保存済み意図と照合する。送信可能性を SQLite に記録した後、`PATCH /v1/pages/{page_id}` を一度送る。本文は `{"properties":{"<property_id>":{"status":{"id":"<complete_option_id>"}}}}` の一項目。HTTP 200 の応答もページ ID・所属と、同じプロパティの期待する選択肢 ID まで確認する。 [Notion のプロパティ値](https://developers.notion.com/reference/page-property-values#status)
+4. 応答確認と両側確認は個別に記録する。読み戻しで期待する Notion 選択肢と同じ Todoist 完了を確認できた場合、基準と `confirmed` を同じトランザクションで確定する。Todoist の完了時刻が変わった場合も保留する。応答消失後は、期待状態を読み戻せたことを記録する。
 
-物理的に同じ資格情報を使う場合も、状態同期の承認は LMS と独立させる。同じローカル Notion Writer の競合を調整できる場合は、Todoist StateStore の排他と Notion 側の Writer 排他を決まった順序で取得する。リモートや別マシンからの編集は両ロックの外で発生する。 [Notion のページ更新](https://developers.notion.com/reference/patch-page) · [Notion のプロパティ値](https://developers.notion.com/reference/page-property-values)
+StateStore の Writer ロックは実行中に保持し、HTTP 通信と SQLite トランザクションは時間的に分ける。Notion の読み取りと PATCH、および両サービス間に原子的な条件付き更新の保証は確認できていない。たとえば送信直前の取得後に Notion の未完了選択肢が手動で変わったり Todoist が再オープンされたりする競合がある。読み戻しでは確認時点の状態を照合するため、この競合そのものを防ぐことはできない。
+
+読み取り 1 回は Todoist のアカウント・プロジェクト・個別 GET とアクティブ一覧、Notion のボット・データソース・ページ GET を使う。アクティブ一覧 1 ページの場合、プレビューは 7 件、適用は 3 回分の読み取りと PATCH 1 件で 22 件、プレビューから合計 29 件。復旧は承認前後の 2 回の読み取りで 14 件、未送信の意図を初回送信して読み戻す場合は 22 件。読取リトライと独立した構造証拠の取得は別に数える。
 
 ## 7. Todoist 完了操作
 
@@ -146,7 +148,7 @@ Phase 3D-3B-2 では、ループバック合成テストの初回送信に限り
 送信直前に新たな観測で適用前の状態を照合し、`prepared` から `may_have_sent` への遷移と最初に送信し得る時刻を確定してから、保存済みの操作を返す。応答消失は `unknown`、要確認は `needs_review`、最初の試行の確定拒否は `failed` として保持する。応答を確認できた場合は `remote_succeeded` を記録する。読み戻しで期待する Notion 選択肢と両側の完了を確認した場合、成功応答の有無にかかわらず、基準更新と `confirmed` への遷移を同一トランザクションで確定する。応答がなく状態が揃った場合は、観測による解決として記録する。
 
 - **Todoist**。`recover_todoist_completion` は保存済み UUID ごとに現在状態を取得し、復旧操作を別途承認する。リモート成功済みは読み戻しに限る。結果不明のタスクが未完了の場合は、初回送信可能時刻以降に完了や再オープンが介在していないことを独立した証拠で確認できる場合に限り、元の UUID と操作を再送する。現在の未完了、`updated_at`、履歴の欠落だけではこの条件を満たせない。証拠不足、13 日以上経過、時刻逆行は要レビュー。Todoist は成功した UUID を少なくとも 14 日保持する。期限を過ぎた意図も既存の UUID に結び付けて保持する。 [Todoist Sync API のコマンド UUID](https://developer.todoist.com/api/v1/#command-uuid)
-- **Notion**。ローカル UUID は追跡用。応答消失後は Writer・ページ・親・プロパティ・選択肢と両側状態を読み戻す。期待する選択肢に到達していれば観測として解決する。旧値のままでも手動変更や反映待ちを区別できないため、自動再送は行わず未解決として提示する。再試行を認める場合は、再照合と明示的な復旧承認を経て適用し、異なる選択肢や対象変更は手動確認とする。 [Notion のページ更新](https://developers.notion.com/reference/patch-page)
+- **Notion**。ローカル UUID は追跡用。復旧が送信を許可するのは、送信可能時刻をまだ記録していない `prepared` の初回だけ。送信可能性が記録された意図は、Writer・ページ・親・プロパティ・期待選択肢と Todoist の同じ完了を読み戻す。応答消失後に双方が期待状態なら観測として確定する。旧値、別の選択肢、再オープン、対象外、取得失敗、矛盾は未解決または要レビュー。 [Notion のページ更新](https://developers.notion.com/reference/patch-page)
 
 ## 9. 承認と計画ハッシュ
 

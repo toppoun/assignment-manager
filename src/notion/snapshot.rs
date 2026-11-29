@@ -80,6 +80,7 @@ pub struct NotionAssignmentSnapshot {
     pub assignments: Vec<NotionAssignmentPage>,
 }
 
+#[derive(Clone)]
 pub(crate) struct AssignmentCompletion {
     pub(crate) database_id: String,
     pub(crate) page_id: String,
@@ -95,6 +96,16 @@ impl NotionClient {
         page_id: &str,
         properties: &AssignmentReadProperties,
     ) -> Result<AssignmentCompletion, NotionError> {
+        self.read_scoped_assignment_completion(data_source_id, None, page_id, properties)
+    }
+
+    pub(super) fn read_scoped_assignment_completion(
+        &self,
+        data_source_id: &str,
+        expected_database: Option<&str>,
+        page_id: &str,
+        properties: &AssignmentReadProperties,
+    ) -> Result<AssignmentCompletion, NotionError> {
         let source_id = uuid(data_source_id).ok_or(NotionError::Configuration)?;
         let page_id = uuid(page_id).ok_or(NotionError::Configuration)?;
         if !property_id(&properties.status) {
@@ -103,6 +114,9 @@ impl NotionClient {
         let completion = completion_classification(properties)?;
         let source = self.get_data_source(&source_id)?;
         let database_id = data_source_parent(&source, &source_id)?;
+        if expected_database.is_some_and(|expected| database_id != expected) {
+            return Err(NotionError::IncompleteSnapshot);
+        }
         let options = option_ids(source_properties(&source)?, &properties.status, "status")?;
         if completion.keys().any(|id| !options.contains(id)) {
             return Err(NotionError::SchemaMismatch);

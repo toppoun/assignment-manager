@@ -51,7 +51,7 @@ pub(crate) struct Exchange {
 }
 
 impl Exchange {
-    fn json(method: &'static str, path: impl Into<String>, body: Value) -> Self {
+    pub(crate) fn json(method: &'static str, path: impl Into<String>, body: Value) -> Self {
         Self {
             method,
             path: path.into(),
@@ -62,7 +62,7 @@ impl Exchange {
         }
     }
 
-    fn check(mut self, inspect: impl FnOnce(&str, &Value) + Send + 'static) -> Self {
+    pub(crate) fn check(mut self, inspect: impl FnOnce(&str, &Value) + Send + 'static) -> Self {
         self.inspect = Some(Box::new(inspect));
         self
     }
@@ -79,7 +79,7 @@ impl Exchange {
         exchange
     }
 
-    fn drop_response(method: &'static str, path: impl Into<String>) -> Self {
+    pub(crate) fn drop_response(method: &'static str, path: impl Into<String>) -> Self {
         let mut exchange = Self::json(method, path, Value::Null);
         exchange.status = None;
         exchange

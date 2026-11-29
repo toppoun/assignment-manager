@@ -2,6 +2,7 @@
 
 mod apply;
 mod client;
+mod completion_writer;
 mod course_rules;
 mod course_setup;
 #[cfg(feature = "synthetic-https-fixture")]
@@ -33,6 +34,8 @@ pub use apply::{MoodleCreatePreview, MoodleUpdatePreview};
 #[cfg(any(windows, test))]
 pub use apply::{MoodleLiveCreateChoices, MoodleLiveCreateResult, MoodleLiveTarget};
 pub use client::{NOTION_VERSION, NotionClient, NotionError};
+pub(crate) use completion_writer::{CompletionPatchOutcome, VerifiedCompletionPage};
+pub use completion_writer::{NotionCompletionTarget, NotionCompletionWriter};
 pub use course_rules::{
     CourseRuleSummary, VerificationCourse, VerificationCourseRule, live_assignment_read_target,
 };

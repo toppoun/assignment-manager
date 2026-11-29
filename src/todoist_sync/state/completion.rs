@@ -603,7 +603,11 @@ impl StateWriter {
         if evidence.earliest() <= intent.remote_success_at.unwrap_or(first) {
             return Err(StateError::InvalidTimestamp);
         }
-        if evidence.pair != COMPLETE_PAIR || evidence.notion_option_id != intent.readback_option() {
+        if evidence.pair != COMPLETE_PAIR
+            || evidence.notion_option_id != intent.readback_option()
+            || (matches!(intent.operation, CompletionOperation::ToNotion { .. })
+                && evidence.todoist_completed_at != intent.before.todoist_completed_at)
+        {
             return Err(StateError::ReadbackMismatch);
         }
         after_baseline(&tx, &binding.page_id, &evidence)?;

@@ -11,7 +11,7 @@ use std::{
 };
 
 use reqwest::{
-    Method, Url,
+    Method, StatusCode, Url,
     blocking::{Client, Request, RequestBuilder},
     header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER},
 };
@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 
 use super::{
     apply::WriteAccess,
+    completion_writer::CompletionPatch,
     trial::PRODUCTION_DATA_SOURCES,
     wire::{PreparedWrite, property_id, uuid},
 };
@@ -376,9 +377,42 @@ impl NotionClient {
         {
             return Err(NotionError::MethodDisabled);
         }
+        let request = self.page_write_request(request.method(), request.path(), request.body())?;
+        #[cfg(all(test, target_os = "macos"))]
+        if matches!(access, WriteAccess::VerificationAssignments { .. }) {
+            self.verification_writes.fetch_add(1, Ordering::Relaxed);
+            let result = self.execute(request).map_err(|failure| failure.error);
+            if result.is_ok() && self.lose_verification_ack.swap(false, Ordering::Relaxed) {
+                return Err(NotionError::Timeout);
+            }
+            return result;
+        }
+        self.execute(request).map_err(|failure| failure.error)
+    }
+
+    pub(super) fn send_completion_patch(
+        &self,
+        patch: &CompletionPatch<'_>,
+    ) -> Result<serde_json::Value, NotionError> {
+        self.require_api_write_origin()?;
+        if !patch.permits_client(self) {
+            return Err(NotionError::MethodDisabled);
+        }
+        let path = format!("/v1/pages/{}", patch.page_id());
+        let request = self.page_write_request(&Method::PATCH, &path, &patch.body())?;
+        self.execute_with_status(request, Some(StatusCode::OK))
+            .map_err(|failure| failure.error)
+    }
+
+    fn page_write_request(
+        &self,
+        method: &Method,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<Request, NotionError> {
         let request = self
-            .request(request.method().clone(), request.path(), &[])
-            .json(request.body())
+            .request(method.clone(), path, &[])
+            .json(body)
             .build()
             .map_err(|_| NotionError::Configuration)?;
         let url = request.url();
@@ -393,16 +427,7 @@ impl NotionClient {
         if url.origin() != self.base.origin() || url.query().is_some() || !valid_path {
             return Err(NotionError::MethodDisabled);
         }
-        #[cfg(all(test, target_os = "macos"))]
-        if matches!(access, WriteAccess::VerificationAssignments { .. }) {
-            self.verification_writes.fetch_add(1, Ordering::Relaxed);
-            let result = self.execute(request).map_err(|failure| failure.error);
-            if result.is_ok() && self.lose_verification_ack.swap(false, Ordering::Relaxed) {
-                return Err(NotionError::Timeout);
-            }
-            return result;
-        }
-        self.execute(request).map_err(|failure| failure.error)
+        Ok(request)
     }
 
     fn require_trial_destination(
@@ -420,6 +445,10 @@ impl NotionClient {
     }
 
     pub(super) fn require_course_setup_origin(&self) -> Result<(), NotionError> {
+        self.require_api_write_origin()
+    }
+
+    pub(super) fn require_api_write_origin(&self) -> Result<(), NotionError> {
         if self.base.origin() == Url::parse(BASE).expect("fixed URL").origin() {
             return Ok(());
         }
@@ -470,6 +499,14 @@ impl NotionClient {
     }
 
     fn execute<T: DeserializeOwned>(&self, request: Request) -> Result<T, Failed> {
+        self.execute_with_status(request, None)
+    }
+
+    fn execute_with_status<T: DeserializeOwned>(
+        &self,
+        request: Request,
+        expected_success: Option<StatusCode>,
+    ) -> Result<T, Failed> {
         // Serialize dispatch through the response headers so a rate limit can
         // pause subsequent requests, including reconciliation reads.
         let mut pacing = self.pacing.lock().map_err(|_| NotionError::Transport)?;
@@ -520,6 +557,9 @@ impl NotionClient {
             return Err(Failed { error, retry_after });
         }
         drop(pacing);
+        if expected_success.is_some_and(|expected| status != expected) {
+            return Err(NotionError::InvalidResponse.into());
+        }
         if response
             .content_length()
             .is_some_and(|size| size > MAX_RESPONSE)

@@ -28,8 +28,8 @@ use crate::{
 
 use super::{
     Children, CompletionAction, CompletionExpectation, CompletionLimits, CompletionPlanError,
-    CompletionPlanInput, CompletionState, Hold, NotionCurrent, NotionObservation, NotionRead, Read,
-    TodoistCurrent, TodoistObservation, TodoistRead, plan_completion,
+    CompletionPlanInput, CompletionSide, CompletionState, Hold, NotionCurrent, NotionObservation,
+    NotionRead, Read, TodoistCurrent, TodoistObservation, TodoistRead, plan_completion,
 };
 
 const APPROVAL_VERSION: u32 = 1;
@@ -148,7 +148,7 @@ pub enum CompletionApplyError {
 
 impl std::fmt::Display for CompletionApplyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Todoist completion: {self:?}")
+        write!(f, "Completion sync: {self:?}")
     }
 }
 
@@ -161,7 +161,7 @@ impl From<StateError> for CompletionApplyError {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum TodoistCompletionOutcome {
+pub enum CompletionOutcome {
     Confirmed {
         uuid: String,
         acknowledged: bool,
@@ -176,11 +176,13 @@ pub enum TodoistCompletionOutcome {
     },
 }
 
+pub type TodoistCompletionOutcome = CompletionOutcome;
+
 pub fn preview_todoist_completion(
     input: &TodoistCompletionInput<'_>,
 ) -> Result<TodoistCompletionProposal, CompletionApplyError> {
     let store = StateStore::open_read_only(input.state_directory, input.target)?;
-    let local = Local::load(input, &store, None)?;
+    let local = Local::load(input.state_directory, input.page_id, &store, None)?;
     let remote = observe(input, &local, None, &Utc::now)?;
     remote.proposal(input, &local)
 }
@@ -201,7 +203,7 @@ fn apply_at(
     now: &impl Fn() -> DateTime<Utc>,
 ) -> Result<TodoistCompletionOutcome, CompletionApplyError> {
     let writer = StateStore::open_writer(input.state_directory, input.target)?;
-    let local = Local::load(input, writer.read(), None)?;
+    let local = Local::load(input.state_directory, input.page_id, writer.read(), None)?;
     let observed = observe(input, &local, None, now)?;
     let proposal = observed.proposal(input, &local)?;
     if &proposal.approval != expected {
@@ -252,7 +254,12 @@ fn recover_at(
         IntentState::Failed => return Ok(TodoistCompletionOutcome::Rejected { uuid: uuid.into() }),
         _ => {}
     }
-    let local = Local::load(input, writer.read(), Some(&intent))?;
+    let local = Local::load(
+        input.state_directory,
+        input.page_id,
+        writer.read(),
+        Some(&intent),
+    )?;
     let observed = observe(input, &local, intent.first_possible_send_at(), now)?;
     let action = recovery_action(input, &local, &intent, &observed, now())?;
     if !approve(TodoistRecoveryProposal {
@@ -426,18 +433,18 @@ fn confirm(
     Ok(confirmed(intent))
 }
 
-fn confirmed(intent: &CompletionIntent) -> TodoistCompletionOutcome {
+pub(super) fn confirmed(intent: &CompletionIntent) -> CompletionOutcome {
     TodoistCompletionOutcome::Confirmed {
         uuid: intent.uuid().into(),
         acknowledged: intent.remote_success_at().is_some(),
     }
 }
 
-fn pending(
+pub(super) fn pending(
     uuid: &str,
     state: IntentState,
     reason: CompletionApplyError,
-) -> TodoistCompletionOutcome {
+) -> CompletionOutcome {
     TodoistCompletionOutcome::Pending {
         uuid: uuid.into(),
         state,
@@ -445,21 +452,22 @@ fn pending(
     }
 }
 
-struct Local {
-    target: SyncTarget,
-    binding: BindingRecord,
-    baseline: Option<AgreedCompletion>,
-    database: (PathBuf, SystemTime),
+pub(super) struct Local {
+    pub(super) target: SyncTarget,
+    pub(super) binding: BindingRecord,
+    pub(super) baseline: Option<AgreedCompletion>,
+    pub(super) database: (PathBuf, SystemTime),
 }
 
 impl Local {
-    fn load(
-        input: &TodoistCompletionInput<'_>,
+    pub(super) fn load(
+        state_directory: &Path,
+        page_id: &str,
         store: &StateStore,
         intent: Option<&CompletionIntent>,
     ) -> Result<Self, CompletionApplyError> {
         let binding = store
-            .binding(input.page_id)?
+            .binding(page_id)?
             .ok_or(CompletionApplyError::MissingBinding)?;
         let (state, baselines) = store.completion_plan_state()?;
         if let Some(intent) = intent {
@@ -472,8 +480,8 @@ impl Local {
         } else if state.pending_page_ids.contains(&binding.page_id) {
             return Err(CompletionApplyError::PendingOperation);
         }
-        let path = fs::canonicalize(input.state_directory.join(DATABASE_NAME))
-            .map_err(|_| StateError::Io)?;
+        let path =
+            fs::canonicalize(state_directory.join(DATABASE_NAME)).map_err(|_| StateError::Io)?;
         let created = fs::metadata(&path)
             .and_then(|metadata| metadata.created())
             .map_err(|_| StateError::Io)?;
@@ -488,17 +496,24 @@ impl Local {
     }
 }
 
-struct Remote {
+pub(super) struct Remote {
     account: Account,
     project: Project,
     active: Option<Task>,
     active_at: DateTime<Utc>,
     detail: Result<TaskDetail, TodoistError>,
     detail_at: DateTime<Utc>,
-    notion: AssignmentCompletion,
+    pub(super) notion: AssignmentCompletion,
     notion_at: DateTime<Utc>,
     safety: CompletionSafety,
     approval_domain: &'static str,
+}
+
+pub(super) struct RemoteRead<'a> {
+    pub(super) todoist: &'a TodoistClient,
+    pub(super) safety: Option<&'a dyn CompletionSafetyVerifier>,
+    pub(super) destination: CompletionSide,
+    pub(super) approval_domain: &'static str,
 }
 
 fn observe(
@@ -507,15 +522,45 @@ fn observe(
     first_possible_send_at: Option<DateTime<Utc>>,
     now: &impl Fn() -> DateTime<Utc>,
 ) -> Result<Remote, CompletionApplyError> {
-    let approval_domain = input.approval_domain()?;
-    let account = input
+    let (remote, ()) = observe_completion(
+        RemoteRead {
+            todoist: input.todoist,
+            safety: input.safety,
+            destination: CompletionSide::Todoist,
+            approval_domain: input.approval_domain()?,
+        },
+        local,
+        first_possible_send_at,
+        || {
+            input
+                .notion
+                .read_assignment_completion(
+                    &local.target.notion_data_source_id,
+                    &local.binding.page_id,
+                    input.notion_properties,
+                )
+                .map(|notion| (notion, ()))
+        },
+        now,
+    )?;
+    Ok(remote)
+}
+
+pub(super) fn observe_completion<T>(
+    read: RemoteRead<'_>,
+    local: &Local,
+    first_possible_send_at: Option<DateTime<Utc>>,
+    read_notion: impl FnOnce() -> Result<(AssignmentCompletion, T), NotionError>,
+    now: &impl Fn() -> DateTime<Utc>,
+) -> Result<(Remote, T), CompletionApplyError> {
+    let account = read
         .todoist
         .account()
         .map_err(CompletionApplyError::Todoist)?;
     if account.id != local.target.todoist_account_id {
         return Err(CompletionApplyError::ScopeMismatch);
     }
-    let project = input
+    let project = read
         .todoist
         .project(&local.target.todoist_project_id)
         .map_err(CompletionApplyError::Todoist)?;
@@ -523,33 +568,26 @@ fn observe(
         return Err(CompletionApplyError::IneligibleProject);
     }
     let active_at = now();
-    let active_tasks = input
+    let active_tasks = read
         .todoist
         .active_tasks(&project.id)
         .map_err(CompletionApplyError::Todoist)?;
     let detail_at = now();
-    let detail = input
+    let detail = read
         .todoist
         .task_detail(&project.id, &local.binding.task_id);
     let notion_at = now();
-    let notion = input
-        .notion
-        .read_assignment_completion(
-            &local.target.notion_data_source_id,
-            &local.binding.page_id,
-            input.notion_properties,
-        )
-        .map_err(CompletionApplyError::Notion)?;
+    let (notion, notion_context) = read_notion().map_err(CompletionApplyError::Notion)?;
     let checked_at = now();
     if !(active_at <= detail_at && detail_at <= notion_at && notion_at <= checked_at) {
         return Err(CompletionApplyError::ClockReversed);
     }
     let mut safety = match (
-        input.safety,
+        read.safety,
         detail.as_ref().ok().and_then(|detail| detail.task.as_ref()),
     ) {
         (Some(verifier), Some(task))
-            if !task.checked
+            if task.checked == (read.destination == CompletionSide::Notion)
                 && !task.is_deleted
                 && task.parent_id.is_none()
                 && !task.due.as_ref().is_some_and(|due| due.is_recurring)
@@ -573,7 +611,8 @@ fn observe(
         safety.children = Children::Present;
     }
     #[cfg(test)]
-    if approval_domain == ACTIVE_DESCENDANTS_FIXTURE_DOMAIN && safety.children != Children::Present
+    if read.approval_domain == ACTIVE_DESCENDANTS_FIXTURE_DOMAIN
+        && safety.children != Children::Present
     {
         let active_evidence =
             active_descendants(&active_tasks, &local.target, &local.binding.task_id);
@@ -585,18 +624,21 @@ fn observe(
     let active = active_tasks
         .into_iter()
         .find(|task| task.id == local.binding.task_id);
-    Ok(Remote {
-        account,
-        project,
-        active,
-        active_at,
-        detail,
-        detail_at,
-        notion,
-        notion_at,
-        safety,
-        approval_domain,
-    })
+    Ok((
+        Remote {
+            account,
+            project,
+            active,
+            active_at,
+            detail,
+            detail_at,
+            notion,
+            notion_at,
+            safety,
+            approval_domain: read.approval_domain,
+        },
+        notion_context,
+    ))
 }
 
 #[cfg(test)]
@@ -662,7 +704,7 @@ impl Remote {
         }
     }
 
-    fn todoist_observation<'a>(&'a self, local: &'a Local) -> TodoistObservation<'a> {
+    pub(super) fn todoist_observation<'a>(&'a self, local: &'a Local) -> TodoistObservation<'a> {
         TodoistObservation::from_task_detail(
             &local.target,
             &local.binding.task_id,
@@ -673,7 +715,7 @@ impl Remote {
         )
     }
 
-    fn readback<'a>(&'a self, local: &'a Local) -> CompletionReadback<'a> {
+    pub(super) fn readback<'a>(&'a self, local: &'a Local) -> CompletionReadback<'a> {
         CompletionReadback {
             target: &local.target,
             notion: self.notion_observation(),
@@ -698,11 +740,11 @@ impl Remote {
             && self.safety.children != Children::Present
     }
 
-    fn proposal(
+    pub(super) fn expectation(
         &self,
-        input: &TodoistCompletionInput<'_>,
         local: &Local,
-    ) -> Result<TodoistCompletionProposal, CompletionApplyError> {
+        destination: CompletionSide,
+    ) -> Result<CompletionExpectation, CompletionApplyError> {
         let state = SyncState {
             target: local.target.clone(),
             bindings: vec![Binding {
@@ -736,16 +778,27 @@ impl Remote {
             state: &state,
             baselines: &baselines,
             limits: CompletionLimits {
-                to_todoist: 1,
-                to_notion: 0,
+                to_todoist: usize::from(destination == CompletionSide::Todoist),
+                to_notion: usize::from(destination == CompletionSide::Notion),
             },
         })
         .map_err(CompletionApplyError::Plan)?;
-        let expectation = match plan.entries[0].action {
-            CompletionAction::CompleteTodoist(expectation) => expectation,
-            CompletionAction::Held(reason) => return Err(CompletionApplyError::Held(reason)),
-            _ => return Err(CompletionApplyError::NotCompletionCandidate),
-        };
+        match (destination, plan.entries[0].action) {
+            (CompletionSide::Todoist, CompletionAction::CompleteTodoist(expectation))
+            | (CompletionSide::Notion, CompletionAction::CompleteNotion(expectation)) => {
+                Ok(expectation)
+            }
+            (_, CompletionAction::Held(reason)) => Err(CompletionApplyError::Held(reason)),
+            _ => Err(CompletionApplyError::NotCompletionCandidate),
+        }
+    }
+
+    fn proposal(
+        &self,
+        input: &TodoistCompletionInput<'_>,
+        local: &Local,
+    ) -> Result<TodoistCompletionProposal, CompletionApplyError> {
+        let expectation = self.expectation(local, CompletionSide::Todoist)?;
         let (option, section_id) = self.approval_fields(local)?;
         Ok(TodoistCompletionProposal {
             target: local.target.clone(),
@@ -798,34 +851,40 @@ impl Remote {
         let properties = input.notion_properties;
         let completed: BTreeSet<_> = properties.completed_status_ids.iter().collect();
         let incomplete: BTreeSet<_> = properties.incomplete_status_ids.iter().collect();
-        let encoded = serde_json::to_vec(&(
-            self.approval_domain,
+        approval_hash(
             APPROVAL_VERSION,
-            "item_complete",
-            &local.database,
-            &local.target,
-            &local.binding.page_id,
-            &local.binding.task_id,
-            local.binding.linked_at,
-            local.baseline.as_ref().map(AgreedCompletion::evidence),
-            &self.notion.database_id,
-            &properties.status,
-            completed,
-            incomplete,
-            option,
-            section,
-        ))
-        .map_err(|_| CompletionApplyError::Changed)?;
-        let plan_hash = digest(&SHA256, &encoded)
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        Ok(CompletionApproval {
-            version: APPROVAL_VERSION,
-            plan_hash,
-        })
+            (
+                self.approval_domain,
+                APPROVAL_VERSION,
+                "item_complete",
+                &local.database,
+                &local.target,
+                &local.binding.page_id,
+                &local.binding.task_id,
+                local.binding.linked_at,
+                local.baseline.as_ref().map(AgreedCompletion::evidence),
+                &self.notion.database_id,
+                &properties.status,
+                completed,
+                incomplete,
+                option,
+                section,
+            ),
+        )
     }
+}
+
+pub(super) fn approval_hash(
+    version: u32,
+    scope: impl serde::Serialize,
+) -> Result<CompletionApproval, CompletionApplyError> {
+    let encoded = serde_json::to_vec(&scope).map_err(|_| CompletionApplyError::Changed)?;
+    let plan_hash = digest(&SHA256, &encoded)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(CompletionApproval { version, plan_hash })
 }
 
 #[cfg(test)]

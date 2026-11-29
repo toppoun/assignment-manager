@@ -12,7 +12,7 @@ pub(crate) fn read_properties() -> AssignmentReadProperties {
     }
 }
 
-fn assignment_schema() -> Value {
+pub(crate) fn assignment_schema() -> Value {
     let mut schema = schema_json();
     schema["properties"]["状態"]["status"]["options"] = json!([
         {"id":"done","name":"完了から改名"},
