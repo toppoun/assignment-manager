@@ -65,6 +65,7 @@ pub enum RecoveryDisposition {
     Notion(NotionRecoveryAction),
     CompletionReadFailed(CompletionApplyError),
     NotionWriterMissing,
+    DirectionDisabled,
 }
 
 impl RecoveryDisposition {
@@ -98,6 +99,7 @@ pub(super) struct Identity {
     pub(super) notion_parent: String,
     notion_writer: Option<NotionCompletionTarget>,
     todoist_account: String,
+    directions: Option<WriteDirections>,
 }
 
 pub(super) struct Capture {
@@ -125,9 +127,20 @@ impl Capture {
             .integrated_plan_state()
             .map_err(IntegratedBlock::State)?;
         let shared_at = now();
+        let reader = input
+            .review_policy
+            .map(|policy| {
+                input
+                    .metadata
+                    .notion
+                    .verify_workspace_bot(policy.reader_bot_id)
+                    .map_err(IntegratedBlock::Notion)?;
+                Ok(policy.reader_bot_id.to_owned())
+            })
+            .transpose()?;
         let shared = MetadataObservation::read(&input.metadata, store.target())
             .map_err(IntegratedBlock::Metadata)?;
-        let identity = read_identity(input, &shared)?;
+        let identity = read_identity(input, &shared, reader)?;
         let active_ids = shared.tasks.iter().map(|task| task.id.clone()).collect();
         let preliminary = make_plan(input, &local, &shared, &[])?;
         let mut details = BTreeMap::new();
@@ -199,11 +212,14 @@ impl Capture {
                 section_verified: detail.safety.section_verified,
             })
             .collect();
-        let plan = if details.is_empty() {
+        let mut plan = if details.is_empty() {
             preliminary
         } else {
             make_plan(input, &local, &shared, &detail_observations)?
         };
+        if let Some(policy) = input.review_policy {
+            limit_directions(&mut plan, policy.directions);
+        }
         let recovery = recovery_decisions(input, store, &shared, &local, &plan, now);
         let selected_recovery = recovery
             .iter()
@@ -345,6 +361,7 @@ impl Capture {
 fn read_identity(
     input: IntegratedApplyInput<'_>,
     shared: &MetadataObservation,
+    verified_reader: Option<String>,
 ) -> Result<Identity, IntegratedBlock> {
     let metadata = input.metadata;
     let policy = apply::policy_fingerprint(
@@ -360,27 +377,31 @@ fn read_identity(
     let created = fs::metadata(&path)
         .and_then(|metadata| metadata.created())
         .map_err(|_| IntegratedBlock::State(StateError::Io))?;
-    let notion_reader = metadata
-        .notion
-        .workspace_bot_id()
-        .map_err(IntegratedBlock::Notion)?;
-    let notion_writer = input
-        .notion_writer
-        .map(|writer| {
-            writer.verify_identity().map_err(IntegratedBlock::Notion)?;
-            if writer.target().parent_database_id != shared.notion_parent {
-                return Err(IntegratedBlock::PlanChanged);
-            }
-            Ok(writer.target().clone())
-        })
-        .transpose()?;
+    let notion_reader = match verified_reader {
+        Some(reader) => reader,
+        None => metadata
+            .notion
+            .workspace_bot_id()
+            .map_err(IntegratedBlock::Notion)?,
+    };
+    let notion_writer = input.completion_target();
+    if notion_writer.is_some_and(|target| target.parent_database_id != shared.notion_parent) {
+        return Err(IntegratedBlock::Metadata(RunBlock::ScopeMismatch));
+    }
+    if let Some(writer) = input.notion_writer {
+        if Some(writer.target()) != notion_writer {
+            return Err(IntegratedBlock::Metadata(RunBlock::ScopeMismatch));
+        }
+        writer.verify_identity().map_err(IntegratedBlock::Notion)?;
+    }
     Ok(Identity {
         database: (path, created),
         policy,
         notion_reader,
         notion_parent: shared.notion_parent.clone(),
-        notion_writer,
+        notion_writer: notion_writer.cloned(),
         todoist_account: shared.account.id.clone(),
+        directions: input.review_policy.map(|policy| policy.directions),
     })
 }
 
@@ -404,13 +425,43 @@ fn make_plan(
         local,
         settings: input.metadata.settings,
         notion_properties: input.metadata.notion_properties,
-        notion_completion_target: input.notion_writer.map(NotionCompletionWriter::target),
+        notion_completion_target: input.completion_target(),
         limits: IntegratedLimits {
             metadata: input.metadata.limits,
             completion: input.completion_limits,
         },
     })
     .map_err(IntegratedBlock::Plan)
+}
+
+fn limit_directions(plan: &mut IntegratedPlan, directions: WriteDirections) {
+    let (mut create, mut update, mut to_todoist, mut to_notion) = (0, 0, 0, 0);
+    for entry in &mut plan.entries {
+        if !directions.metadata {
+            entry.observed_managed_labels = None;
+        }
+        if matches!(entry.action, IntegratedAction::Recover(_)) {
+            continue;
+        }
+        if let Some(scope) = entry.action.approval_scope()
+            && !directions.allows(scope)
+        {
+            entry.action = IntegratedAction::Held(
+                crate::todoist_sync::integrated::IntegratedHold::DirectionDisabled(scope),
+            );
+        }
+        match entry.action {
+            IntegratedAction::CreateTodoist(_) => create += 1,
+            IntegratedAction::UpdateTodoist(_) => update += 1,
+            IntegratedAction::CompleteTodoist(_) => to_todoist += 1,
+            IntegratedAction::CompleteNotion { .. } => to_notion += 1,
+            _ => {}
+        }
+    }
+    plan.exceeded_metadata_limits =
+        exceeded_limits(create, update, plan.active_tasks, plan.limits.metadata);
+    plan.exceeded_completion_limits =
+        exceeded_completion_limits(to_todoist, to_notion, plan.limits.completion);
 }
 
 fn label_revocations(local: &IntegratedState, plan: &IntegratedPlan) -> Vec<Revocation> {
@@ -454,6 +505,17 @@ fn recovery_decisions(
             let IntegratedAction::Recover(intent) = &entry.action else {
                 return None;
             };
+            if input.review_policy.is_some_and(|policy| {
+                entry
+                    .action
+                    .approval_scope()
+                    .is_some_and(|scope| !policy.directions.allows(scope))
+            }) {
+                return Some((
+                    entry.page_id.clone(),
+                    RecoveryDisposition::DirectionDisabled,
+                ));
+            }
             let decision = match &intent.operation {
                 RecoveryOperation::Metadata { .. } => {
                     let saved = metadata[intent.uuid.as_str()];

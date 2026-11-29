@@ -1,8 +1,14 @@
 use std::path::{Path, PathBuf};
 
 use assignment_manager::{
-    notion::{AssignmentReadProperties, NotionTarget, normalize_data_source_id},
-    todoist_sync::{ChangeLimits, MappingSettings, SyncTarget},
+    notion::{
+        AssignmentReadProperties, NotionCompletionTarget, NotionTarget, normalize_data_source_id,
+    },
+    todoist_sync::{
+        ChangeLimits, MappingSettings, SyncTarget,
+        completion::CompletionLimits,
+        integrated::execution::{ReviewPolicy, WriteDirections},
+    },
 };
 use serde::Deserialize;
 
@@ -18,9 +24,25 @@ struct FileSettings {
     state_directory: PathBuf,
     limits: ChangeLimits,
     #[serde(default)]
+    notion_reader_bot_id: Option<String>,
+    #[serde(default)]
+    notion_completion_writer: Option<WriterSettings>,
+    #[serde(default)]
+    completion_limits: CompletionLimits,
+    #[serde(default)]
+    directions: WriteDirections,
+    #[serde(default)]
     mapping: MappingSettings,
     #[serde(default)]
     management: Management,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriterSettings {
+    bot_id: String,
+    parent_database_id: String,
+    complete_option_id: String,
 }
 
 // Enumerating the supported policies lets config declare them explicitly and
@@ -62,6 +84,10 @@ pub(super) struct Settings {
     pub directory: PathBuf,
     pub limits: ChangeLimits,
     pub mapping: MappingSettings,
+    pub reader_bot_id: Option<String>,
+    pub completion_writer: Option<NotionCompletionTarget>,
+    pub completion_limits: CompletionLimits,
+    pub directions: WriteDirections,
 }
 
 impl Settings {
@@ -122,7 +148,51 @@ impl Settings {
             .completed_status_ids
             .iter()
             .chain(&read.incomplete_status_ids)
-            .any(|id| id.trim().is_empty() || !ids.insert(id))
+            .any(|id| {
+                id.is_empty()
+                    || id.len() > 256
+                    || id.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+                    || !ids.insert(id)
+            })
+        {
+            return Err(ConfigError::Invalid);
+        }
+        let reader_bot_id = raw
+            .notion_reader_bot_id
+            .as_ref()
+            .map(|id| normalize_data_source_id(id).ok_or(ConfigError::Invalid))
+            .transpose()?;
+        let completion_writer = raw
+            .notion_completion_writer
+            .map(|writer| {
+                let writer = NotionCompletionTarget {
+                    data_source_id: assignments.clone(),
+                    parent_database_id: writer.parent_database_id,
+                    writer_bot_id: writer.bot_id,
+                    status_property_id: read.status.clone(),
+                    complete_option_id: writer.complete_option_id,
+                }
+                .normalized()
+                .map_err(|_| ConfigError::Invalid)?;
+                if reader_bot_id
+                    .as_ref()
+                    .is_none_or(|id| id == &writer.writer_bot_id)
+                    || !read
+                        .completed_status_ids
+                        .contains(&writer.complete_option_id)
+                {
+                    return Err(ConfigError::Invalid);
+                }
+                Ok(writer)
+            })
+            .transpose()?;
+        if ((raw.directions.to_todoist || raw.directions.to_notion)
+            && (reader_bot_id.is_none()
+                || read.completed_status_ids.is_empty()
+                || read.incomplete_status_ids.is_empty()))
+            || (raw.directions.to_todoist && raw.completion_limits.to_todoist == 0)
+            || (raw.directions.to_notion
+                && (raw.completion_limits.to_notion == 0 || completion_writer.is_none()))
         {
             return Err(ConfigError::Invalid);
         }
@@ -144,6 +214,18 @@ impl Settings {
             directory,
             limits: raw.limits,
             mapping: raw.mapping,
+            reader_bot_id,
+            completion_writer,
+            completion_limits: raw.completion_limits,
+            directions: raw.directions,
+        })
+    }
+
+    pub fn review_policy(&self) -> Option<ReviewPolicy<'_>> {
+        Some(ReviewPolicy {
+            reader_bot_id: self.reader_bot_id.as_deref()?,
+            notion_completion_target: self.completion_writer.as_ref(),
+            directions: self.directions,
         })
     }
 }

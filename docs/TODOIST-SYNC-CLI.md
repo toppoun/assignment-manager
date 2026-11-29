@@ -1,10 +1,10 @@
-# Todoist 同期 CLI
+# Todoist 統合同期 CLI
 
-Notion の課題を、設定した個人用 Todoist プロジェクトに作成・更新する手動運用です。Notion には Reader を使用します。大学 LMS、VPN、ブラウザ、本番 LMS 用の状態 DB は不要です。
+指定した Notion 課題データソースと個人用 Todoist プロジェクトを対象とする手動同期です。CLI では作成・更新、完了の両方向、基準更新、復旧を同じ計画で扱います。大学 LMS、VPN、ブラウザ、LMS 用の状態 DB は不要です。
 
 ## 設定
 
-Todoist 同期専用の JSON を `--config` で明示します。以下の ID はすべて合成値です。実行には対象のデータソースとプロジェクト、Notion スキーマから確認した ID が必要です。
+`--config` に Todoist 同期専用の JSON を指定します。この例の ID はすべて合成値です。
 
 ```json
 {
@@ -27,86 +27,113 @@ Todoist 同期専用の JSON を `--config` で明示します。以下の ID �
     "completed_status_ids": ["synthetic_done"],
     "incomplete_status_ids": ["synthetic_open"]
   },
+  "notion_reader_bot_id": "00000000-0000-4000-8000-000000000010",
+  "notion_completion_writer": {
+    "bot_id": "00000000-0000-4000-8000-000000000011",
+    "parent_database_id": "00000000-0000-4000-8000-000000000002",
+    "complete_option_id": "synthetic_done"
+  },
   "todoist_account_id": "SyntheticAccount",
   "todoist_project_id": "SyntheticProject",
   "state_directory": "synthetic-todoist-state",
   "limits": { "create": 2, "update": 2 },
+  "completion_limits": { "to_todoist": 1, "to_notion": 1 },
+  "directions": { "metadata": true, "to_todoist": false, "to_notion": false },
   "mapping": {
     "priority_by_option_id": { "synthetic_high": 4 },
-    "empty_priority": null,
     "allow_due_clear": false
-  },
-  "management": {
-    "title": "single_course_prefix",
-    "labels": "preserve_manual",
-    "description": "notion_link_only"
   }
 }
 ```
 
-相対の保存先は設定ファイルの親ディレクトリを基準に解決します。状態・優先度の変換には選択肢 ID を使います。授業名を一つだけ解決できる場合にタイトルへ付与し、手動ラベル・説明を保持します。説明へ追加するのは管理用の Notion リンクです。メモと提出URLは転送しません。
+相対の保存先は設定ファイルの親から解決します。旧設定はローカルのステータス確認と移行に使えます。オンライン操作と Reader の登録には、明示した `notion_reader_bot_id` が必要です。省略時の方向はメタデータ有効、完了は両方向無効、完了上限は両方向0件です。完了方向を有効にする構成にはその方向の正の上限と、完了・未完了それぞれの選択肢 ID が必要です。Notion 方向には別ボットの Writer 設定も必要です。`complete_option_id` は `completed_status_ids` のいずれかを指定します。実際の Notion スキーマと対象の親 DB は読み取り時に照合します。
 
-## 資格情報と初期化
+タイトルには解決済み授業が一つの場合に授業名を付けます。手動ラベル・説明を保持し、管理する説明は Notion リンクのみに限定します。メモと提出URLは転送しません。
 
-ターミナルから次を実行します。トークン入力は非表示です。既に同じデータソースの Notion Reader を登録済みなら、その資格情報を使用できます。Todoist トークンは登録時に実際のアカウント ID を照合します。Windows では Credential Manager に保存し、macOS では既存の Keychain アダプターを使用します。
+## 資格情報、初期化、移行
+
+端末から登録コマンドを実行します。Windows Credential Manager または macOS Keychain に保存します。入力は非表示で、登録前に実際の Notion ボット ID または Todoist アカウント ID を確認します。既存 Reader の保存先は同じデータソース単位で引き続き使用できます。Completion Writer は同期対象の組に紐づく専用エントリーを使い、LMS Writer とは独立しています。トークンは設定ファイルや引数に書きません。
 
 ```powershell
 assignment-manager --config .\todoist.synthetic.json sync todoist --set-notion-reader
 assignment-manager --config .\todoist.synthetic.json credentials set todoist
+assignment-manager --config .\todoist.synthetic.json credentials set notion-completion-writer
 assignment-manager --config .\todoist.synthetic.json sync todoist --initialize
 assignment-manager --config .\todoist.synthetic.json sync todoist --status
 ```
 
-初期化は両サービスの対象と読み取り結果を確認してから行います。既存 DB は上書きせず、通常のコマンドも欠損した DB を自動作成しません。状態確認はローカルの有効性、紐付け、操作状態、承認状態だけを読みます。初期化直後の書き込み承認は `missing` です。
-
-## プレビューと手動適用
+Completion Writer の登録は Notion 完了に使う場合に行います。ステータスと移行はローカル操作です。初期化は Reader と Todoist で対象を確認し、新規 v2 DB を作成します。既存 v1 DB はバックアップ後に、次のコマンドで明示的に移行します。
 
 ```powershell
-assignment-manager --config .\todoist.synthetic.json sync todoist --dry-run
-assignment-manager --config .\todoist.synthetic.json sync todoist --dry-run --show-plan
-assignment-manager --config .\todoist.synthetic.json sync todoist --enable-writes
-assignment-manager --config .\todoist.synthetic.json sync todoist --dry-run --show-plan
-assignment-manager --config .\todoist.synthetic.json sync todoist --apply --expect-plan-hash $reviewedTodoistPlanHash
+assignment-manager --config .\todoist.synthetic.json sync todoist --status
+assignment-manager --config .\todoist.synthetic.json sync todoist --migrate-state
+assignment-manager --config .\todoist.synthetic.json sync todoist --status
+```
+
+移行時に対象と旧スキーマを表示し、Writer ロックの下で既存の移行処理を実行します。紐付け、管理値、未解決操作を保持します。既存紐付けの完了基準は Missing から始まります。v1 の status は移行要求を返し、dry-run や apply から移行することはありません。未知のスキーマは拒否します。バックアップと異常終了時の取り扱いは [状態のバックアップと復旧](TODOIST-STATE-RECOVERY.md) を参照してください。
+
+## 方向別承認
+
+| `--scope` | 操作 |
+|---|---|
+| metadata | Todoist 作成・更新とローカルのラベル所有権更新 |
+| complete-todoist | Notion から Todoist への完了 |
+| complete-notion | Todoist から Notion への完了 |
+| recover-metadata | Todoist 作成・更新の未解決操作の復旧 |
+| recover-todoist | Todoist 完了の未解決操作の復旧 |
+| recover-notion | Notion 完了の未解決操作の復旧 |
+
+```powershell
+assignment-manager --config .\todoist.synthetic.json sync todoist --enable-writes --scope metadata
+assignment-manager --config .\todoist.synthetic.json sync todoist --enable-writes --scope recover-metadata
+assignment-manager --config .\todoist.synthetic.json sync todoist --disable-writes --scope recover-metadata
 assignment-manager --config .\todoist.synthetic.json sync todoist --disable-writes
 ```
 
-`--enable-writes` では対象、作成・更新上限、期限クリアの設定を確認し、対話端末で `ENABLE` と入力します。承認はDBと別の `todoist-write-approval.v1.json` に保存されます。対象、ポリシー、上限、DBの正規パスとファイル作成時刻に結び付きます。設定変更で承認が古くなった場合は、内容を再確認してから有効化します。
+有効化は対話端末で対象、認証主体、上限を確認し、`ENABLE` と入力します。`--enable-writes` の範囲省略は metadata、`--disable-writes` の範囲省略は全範囲です。設定の方向が無効な場合、その方向を承認または復旧送信できません。
 
-プロジェクトの公開判定を更新した版では、旧ポリシーの書き込み承認は `stale` になります。今後書き込む場合は対象を再確認し、承認とプレビューを取り直してください。プレビューのハッシュは判定ポリシーの版も含めて計算されます。
+承認は `todoist-write-approval.v2.json` に保存します。各範囲と承認時刻を記録し、対象、認証主体、ポリシー、上限、方向、安全条件、DB の正規パスと作成時刻に結び付けます。有効化、失効、適用は同じ Writer ロックを使います。適用時には最新の承認をロック内で確認します。旧 v1 承認は stale として表示し、権限として使用しません。設定や保存先を変更した場合も必要な範囲を再承認します。
 
-`--show-plan` では変更内容、保留理由、復旧候補を確認できます。手動説明の本文は、認証用URLなどを含み得るため表示から省きます。適用には確認した `plan_hash` の完全な値を渡します。書き込みロックの下で取得し直した計画と一致しない場合は、ローカルの紐付け・管理値・操作意図も変更せず停止します。NotionやTodoistの外部操作が、再照合と送信の間に行われる可能性は残ります。
+## プレビュー、適用、復旧
 
-`phase: "recovery"` のハッシュは、表示された復旧送信と読み戻しに対して有効です。復旧後は `repreview_required: true` が返ります。新規操作を進めるには、復旧後の状態で改めてプレビューし、新しいハッシュを確認してください。復旧の再送も承認・上限の対象です。対象や期待値を確認できない操作、期限を過ぎた操作は保留されます。
+```powershell
+assignment-manager --config .\todoist.synthetic.json sync todoist --dry-run
+assignment-manager --config .\todoist.synthetic.json sync todoist --dry-run --show-plan --human
+assignment-manager --config .\todoist.synthetic.json sync todoist --apply --expect-plan-hash $reviewedPlanHash
+assignment-manager --config .\todoist.synthetic.json sync todoist --recover --expect-plan-hash $reviewedRecoveryHash
+```
+
+プレビューは読み取り専用です。実行段階、候補数、基準、保留、未解決操作、上限、必要な承認と不足、適用可否を表示します。`--show-plan` は単独でも指定でき、変更前後や復旧意図の詳細を表示します。手動説明や認証を含み得る URL は表示から省きます。ステータス・メタデータだけのプレビューに Completion Writer の資格情報は不要です。Writer が必要な場合は不足やボット不一致を表示し、その段階の書き込みを拒否します。
+
+確認した `todoist-integrated-v1` ハッシュの完全な値を渡します。旧 `todoist-v1` ハッシュは引数エラーになります。前回と異なるポリシーや最新状態で再計算したハッシュが一致しない場合は、ローカル状態とリモートを変更する前に停止します。ハッシュの一致と方向別承認の両方が必要です。基準状態だけの更新には確認済みハッシュを使用します。
+
+復旧、ローカル基準・所有権更新、新規書き込みの順に段階を選びます。復旧段階では表示された1件を扱います。`--recover` は復旧段階専用で、`--apply` でも復旧を実行できます。復旧や基準の確立後に `repreview_required` が true なら、次の操作には新しいプレビューを取ります。結果不明は保存した UUID と意図を確認し、新規操作を止めます。一方だけの再オープンは保留になります。
 
 ## JSON と終了コード
 
-各実行結果は標準出力に1行の JSON で出力します。設定を読み込む前の引数エラーは、既存 CLI と同じく標準エラー出力に診断を出します。適用結果の例です。
-
-```json
-{"version":1,"status":"partial","error":"operation_needs_recovery","repreview_required":false,"counts":{"planned_create":1,"planned_update":0,"sent":1,"remote_succeeded":1,"confirmed":0,"rejected":0,"unknown":0,"recovered":0,"held":1,"held_fields":0}}
-```
+標準出力の既定値と `--json` はバージョン2の1行 JSON です。`--human` は同じ内容を整形します。表示形式で値と終了コードは変わりません。引数エラーと登録確認は標準エラー出力に出ます。適用結果の operations には課題 ID、UUID、確定・未実行・保留・結果不明などの状態、リモート受領の有無、基準確定の有無が含まれます。
 
 | 終了コード | 意味 |
 |---:|---|
-| 0 | 成功または変更なし。復旧後は `repreview_required` も確認 |
-| 1 | 取得・通信・保存などの失敗 |
-| 2 | 引数・設定・承認・ハッシュ・上限などによるブロック |
-| 3 | 部分成功 |
+| 0 | 選択した段階の成功、または変更なし |
+| 1 | 読み取り・通信・保存などの失敗 |
+| 2 | 引数、設定、承認、ハッシュ、上限、移行要求などによる停止 |
+| 3 | 部分成功。リモート受領後のローカル未確定や、途中までの適用を含む |
 | 4 | Writer ロック競合 |
 | 5 | 結果不明の操作あり |
-| 6 | 手動確認が必要 |
-
-確認済み件数は読み戻しまで完了した操作の数です。リモート成功だけ記録されている操作は次回の復旧対象になります。
+| 6 | 手動確認が必要。実行可能な復旧がない場合や保留のみの場合を含む |
 
 ## 障害復旧とバックアップ
 
-1. 書き込みを停止し、`--disable-writes` で承認を解除します。状態 DB が開けない場合は、全プロセスを停止した状態で承認ファイルを隔離します。
-2. [復旧手順](TODOIST-STATE-RECOVERY.md) に沿って、全接続を閉じたDBを保全・復元します。承認ファイルはバックアップから復元しません。可能な限り復元先には別ディレクトリを使います。
-3. 確認できる各リモート操作をバックアップ時点以降まで照合し、紐付けと未解決操作を確認します。判断できない操作を別UUIDで作成し直すと重複する可能性があります。
-4. 照合が完了し、同期対象と今後の変更を確認できた時点で、対話的に書き込みを再承認します。新しいプレビューのハッシュを使用します。
+1. 適用を止め、`--disable-writes` で承認を解除します。DB を開けない場合は全接続を停止した上で、承認ファイルを隔離します。
+2. [バックアップ・復旧手順](TODOIST-STATE-RECOVERY.md) に沿い、別ディレクトリで復元を確認します。承認ファイルは復元対象から除外します。
+3. バックアップ以降の書き込みと UUID を照合します。未解決操作は元の意図を保持し、対象を確認しながら復旧します。
+4. 復元後に対象、承認範囲、上限を確認し、再承認とプレビューを行います。
 
-同じパスに古い内容を上書きすると、OSが作成時刻を保持する場合があります。CLIだけで古いDBへの巻き戻りを完全には検出できません。既存承認の解除と再承認は復元手順に含めます。初版は1 Todoistアカウントにつき1つの稼働StateStoreを使います。別マシン・別ディレクトリ間の排他はありません。
+同じパスへの上書きで OS が作成時刻を保持する場合があります。作成時刻から DB の巻き戻りを完全には検出できないため、復元前後の承認の取り扱いを手順に含めます。Writer 排他の範囲は1稼働 StateStore です。
 
-## Phase 3E の確認項目
+## Phase 3E の準備
 
-明示的に許可された検証環境で、Reader 権限と列ID、TodoistアカウントIDと個人用プロジェクト、少量の作成・更新と読み戻し、適用後の変更0件を確認します。続けて、ラベル名の正規化、期限クリアの応答と読み戻し、通信障害後の復旧、バックアップからの再開手順を確認します。期限クリアは検証が終わるまで無効にします。
+完了方向は実API未検証です。通常CLIには独立した子孫・セクション証拠を渡す設定やオプションがありません。アクティブ一覧だけを使う親子判定は合成テストに限定しています。完了方向の設定や承認を付けても、この証拠がない送信は保留します。自動再オープンは提供しません。
+
+Phase 3E は、ユーザーが許可した専用の Notion 課題・授業データソース、少数の合成課題、個人用の非共有・非公開 Todoist 検証プロジェクト、別の StateStore を用意してから始めます。Reader と Completion Writer は検証対象だけに接続し、ボット ID、親 DB、列と選択肢 ID、Todoist アカウント ID を確認します。最初は完了方向無効・少量上限で読み取りと作成・更新を確認します。完了の書き込みは専用対象と証拠、実施内容の承認をそろえた後の段階です。確認順は [完了同期の検証計画](TODOIST-COMPLETION-SYNC.md#10-実装順と本番検証) を参照してください。

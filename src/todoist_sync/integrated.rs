@@ -154,6 +154,7 @@ pub enum IntegratedHold {
     MetadataFields,
     Completion(Hold),
     NotionCompletionTargetMissing,
+    DirectionDisabled(ApprovalScope),
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
@@ -183,7 +184,10 @@ pub enum RecoveryOperation {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum ApprovalScope {
     MetadataWrite,
     CompleteTodoist,

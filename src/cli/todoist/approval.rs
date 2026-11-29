@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -7,13 +8,29 @@ use std::{
 
 use assignment_manager::{
     notion::state::check_path,
-    todoist_sync::{apply::policy_fingerprint, state::DATABASE_NAME},
+    todoist_sync::{
+        apply::policy_fingerprint,
+        integrated::{ApprovalScope, POLICY_VERSION},
+        state::{DATABASE_NAME, StateWriter},
+    },
 };
+use aws_lc_rs::digest::{SHA256, digest};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{Failure, Settings};
 
-const FILE_NAME: &str = "todoist-write-approval.v1.json";
+pub(super) const FILE_NAME: &str = "todoist-write-approval.v2.json";
+pub(super) const LEGACY_FILE: &str = "todoist-write-approval.v1.json";
+
+pub(super) const SCOPES: [ApprovalScope; 6] = [
+    ApprovalScope::MetadataWrite,
+    ApprovalScope::CompleteTodoist,
+    ApprovalScope::CompleteNotion,
+    ApprovalScope::MetadataRecovery,
+    ApprovalScope::TodoistCompletionRecovery,
+    ApprovalScope::NotionCompletionRecovery,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,15 +42,44 @@ pub(super) enum ApprovalStatus {
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Approval {
-    version: u8,
+struct Context {
     canonical_database: PathBuf,
     created_seconds: u64,
     created_nanos: u32,
     policy: String,
 }
 
-impl Approval {
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    context: Context,
+    approved_at: DateTime<Utc>,
+    scope: ApprovalScope,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Approvals {
+    version: u8,
+    grants: BTreeMap<ApprovalScope, Grant>,
+}
+
+impl Default for Approvals {
+    fn default() -> Self {
+        Self {
+            version: 2,
+            grants: BTreeMap::new(),
+        }
+    }
+}
+
+enum Stored {
+    Missing,
+    Stale,
+    Current(Approvals),
+}
+
+impl Context {
     fn current(config: &Settings) -> Result<Self, Failure> {
         let path = config.directory.join(DATABASE_NAME);
         check_path(&path).map_err(|_| Failure::failed("state_identity_unavailable"))?;
@@ -45,7 +91,7 @@ impl Approval {
             .map_err(|_| Failure::failed("state_identity_unavailable"))?
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Failure::failed("state_identity_unavailable"))?;
-        let policy = policy_fingerprint(
+        let metadata_policy = policy_fingerprint(
             &config.target,
             &config.notion,
             &config.properties,
@@ -53,8 +99,23 @@ impl Approval {
             config.limits,
         )
         .map_err(|_| Failure::failed("approval_policy_invalid"))?;
+        let payload = serde_json::to_vec(&(
+            "todoist-cli-approval-v2",
+            POLICY_VERSION,
+            metadata_policy,
+            &config.target,
+            &config.reader_bot_id,
+            &config.completion_writer,
+            config.completion_limits,
+            config.directions,
+        ))
+        .map_err(|_| Failure::failed("approval_policy_invalid"))?;
+        let policy = digest(&SHA256, &payload)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         Ok(Self {
-            version: 1,
             canonical_database,
             created_seconds: created.as_secs(),
             created_nanos: created.subsec_nanos(),
@@ -63,18 +124,16 @@ impl Approval {
     }
 }
 
-fn path(directory: &Path) -> Result<PathBuf, Failure> {
-    let path = directory.join(FILE_NAME);
+fn path(directory: &Path, name: &str) -> Result<PathBuf, Failure> {
+    let path = directory.join(name);
     check_path(&path).map_err(|_| Failure::failed("approval_unavailable"))?;
     Ok(path)
 }
 
-pub(super) fn status(config: &Settings) -> Result<ApprovalStatus, Failure> {
-    let file = match File::open(path(&config.directory)?) {
+fn load(config: &Settings) -> Result<Stored, Failure> {
+    let file = match File::open(path(&config.directory, FILE_NAME)?) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(ApprovalStatus::Missing);
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Stored::Missing),
         Err(_) => return Err(Failure::failed("approval_unavailable")),
     };
     if !file
@@ -85,40 +144,139 @@ pub(super) fn status(config: &Settings) -> Result<ApprovalStatus, Failure> {
         return Err(Failure::failed("approval_unavailable"));
     }
     let mut bytes = Vec::new();
-    file.take(16_385)
+    file.take(32_769)
         .read_to_end(&mut bytes)
         .map_err(|_| Failure::failed("approval_unavailable"))?;
-    let Some(stored) = (bytes.len() <= 16_384)
-        .then(|| serde_json::from_slice::<Approval>(&bytes).ok())
-        .flatten()
-    else {
-        return Ok(ApprovalStatus::Stale);
-    };
-    Ok(if stored == Approval::current(config)? {
-        ApprovalStatus::Current
-    } else {
-        ApprovalStatus::Stale
+    let parsed = (bytes.len() <= 32_768)
+        .then(|| serde_json::from_slice::<Approvals>(&bytes).ok())
+        .flatten();
+    Ok(match parsed {
+        Some(file) if file.version == 2 => Stored::Current(file),
+        _ => Stored::Stale,
     })
 }
 
-/// Called with the state writer held so revocation cannot race an apply.
-pub(super) fn enable(config: &Settings) -> Result<(), Failure> {
-    let mut temp = tempfile::NamedTempFile::new_in(&config.directory)
-        .map_err(|_| Failure::failed("approval_save_failed"))?;
-    serde_json::to_writer(temp.as_file_mut(), &Approval::current(config)?)
-        .map_err(|_| Failure::failed("approval_save_failed"))?;
-    temp.as_file()
-        .sync_all()
-        .map_err(|_| Failure::failed("approval_save_failed"))?;
-    temp.persist(path(&config.directory)?)
-        .map_err(|_| Failure::failed("approval_save_failed"))?;
-    Ok(())
+pub(super) fn legacy_exists(config: &Settings) -> Result<bool, Failure> {
+    path(&config.directory, LEGACY_FILE)?
+        .try_exists()
+        .map_err(|_| Failure::failed("approval_unavailable"))
 }
 
-pub(super) fn disable(config: &Settings) -> Result<(), Failure> {
-    match fs::remove_file(path(&config.directory)?) {
+pub(super) fn any_file(config: &Settings) -> Result<bool, Failure> {
+    Ok(!matches!(load(config)?, Stored::Missing) || legacy_exists(config)?)
+}
+
+pub(super) fn status(
+    config: &Settings,
+) -> Result<BTreeMap<ApprovalScope, ApprovalStatus>, Failure> {
+    let saved = load(config)?;
+    let legacy_exists = legacy_exists(config)?;
+    let context = if matches!(saved, Stored::Current(_)) && config.reader_bot_id.is_some() {
+        Some(Context::current(config)?)
+    } else {
+        None
+    };
+    Ok(SCOPES
+        .into_iter()
+        .map(|scope| {
+            let status = match &saved {
+                Stored::Current(file) => match file.grants.get(&scope) {
+                    Some(grant)
+                        if grant.scope == scope
+                            && Some(&grant.context) == context.as_ref()
+                            && config.directions.allows(scope) =>
+                    {
+                        ApprovalStatus::Current
+                    }
+                    Some(_) => ApprovalStatus::Stale,
+                    None if scope == ApprovalScope::MetadataWrite && legacy_exists => {
+                        ApprovalStatus::Stale
+                    }
+                    None => ApprovalStatus::Missing,
+                },
+                Stored::Stale => ApprovalStatus::Stale,
+                Stored::Missing if scope == ApprovalScope::MetadataWrite && legacy_exists => {
+                    ApprovalStatus::Stale
+                }
+                Stored::Missing => ApprovalStatus::Missing,
+            };
+            (scope, status)
+        })
+        .collect())
+}
+
+pub(super) fn authorized(
+    status: &BTreeMap<ApprovalScope, ApprovalStatus>,
+) -> BTreeSet<ApprovalScope> {
+    status
+        .iter()
+        .filter_map(|(&scope, &status)| (status == ApprovalStatus::Current).then_some(scope))
+        .collect()
+}
+
+/// The caller holds the same StateStore writer used by apply.
+pub(super) fn enable(
+    config: &Settings,
+    writer: &StateWriter,
+    scope: ApprovalScope,
+) -> Result<(), Failure> {
+    if writer.read().target() != &config.target
+        || !config.directions.allows(scope)
+        || config.reader_bot_id.is_none()
+    {
+        return Err(Failure::blocked("approval_scope_disabled"));
+    }
+    let mut file = match load(config)? {
+        Stored::Current(file) => file,
+        _ => Approvals::default(),
+    };
+    file.grants.insert(
+        scope,
+        Grant {
+            context: Context::current(config)?,
+            approved_at: Utc::now(),
+            scope,
+        },
+    );
+    save(config, &file)
+}
+
+pub(super) fn disable(
+    config: &Settings,
+    writer: &StateWriter,
+    scope: Option<ApprovalScope>,
+) -> Result<(), Failure> {
+    if writer.read().target() != &config.target {
+        return Err(Failure::blocked("scope_mismatch"));
+    }
+    if let Some(scope) = scope {
+        match load(config)? {
+            Stored::Current(mut file) => {
+                if file.grants.remove(&scope).is_some() {
+                    return save(config, &file);
+                }
+                return Ok(());
+            }
+            Stored::Missing => return Ok(()),
+            Stored::Stale => return Err(Failure::blocked("approval_revoke_all_required")),
+        }
+    }
+    match fs::remove_file(path(&config.directory, FILE_NAME)?) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(Failure::failed("approval_disable_failed")),
     }
+}
+
+fn save(config: &Settings, approval: &Approvals) -> Result<(), Failure> {
+    let mut temp = tempfile::NamedTempFile::new_in(&config.directory)
+        .map_err(|_| Failure::failed("approval_save_failed"))?;
+    serde_json::to_writer(temp.as_file_mut(), approval)
+        .map_err(|_| Failure::failed("approval_save_failed"))?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|_| Failure::failed("approval_save_failed"))?;
+    temp.persist(path(&config.directory, FILE_NAME)?)
+        .map_err(|_| Failure::failed("approval_save_failed"))?;
+    Ok(())
 }

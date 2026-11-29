@@ -13,7 +13,9 @@ const C: &str = "00000000-0000-4000-8000-000000000003";
 const DB: &str = "00000000-0000-4000-8000-000000000002";
 const C_DB: &str = "00000000-0000-4000-8000-000000000004";
 const PAGE: &str = "00000000-0000-4000-8000-000000000005";
+const OTHER_PAGE: &str = "00000000-0000-4000-8000-000000000006";
 const NOTION_TOKEN: &str = "synthetic-reader-fixture-token";
+const WRITER_TOKEN: &str = "synthetic-completion-writer-fixture-token";
 const TODOIST_TOKEN: &str = "synthetic-todoist-fixture-token";
 
 #[derive(Default)]
@@ -24,6 +26,11 @@ struct Remote {
     commands: Vec<Value>,
     receipt: Option<Value>,
     lose_first_receipt: bool,
+    notion_done: bool,
+    reader_mismatch: bool,
+    writer_mismatch: bool,
+    extra_title: Option<String>,
+    edit_after_add: bool,
 }
 
 struct Bridge {
@@ -44,7 +51,10 @@ impl Bridge {
         let worker = thread::spawn(move || {
             loop {
                 match listener.accept() {
-                    Ok((mut connection, _)) => state.lock().unwrap().respond(&mut connection),
+                    Ok((mut connection, _)) => {
+                        connection.set_nonblocking(false).unwrap();
+                        state.lock().unwrap().respond(&mut connection);
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         if !matches!(
                             stop.recv_timeout(Duration::from_millis(2)),
@@ -75,7 +85,17 @@ impl Bridge {
             .unwrap(),
             todoist: TodoistClient::for_mock(self.address, TODOIST_TOKEN, Duration::from_secs(2))
                 .unwrap(),
+            safety: None,
         })
+    }
+
+    fn writer(&self, _: &Settings) -> Result<NotionClient, Failure> {
+        Ok(NotionClient::for_assignment_read_fixture(
+            self.address,
+            WRITER_TOKEN,
+            Duration::from_secs(2),
+        )
+        .unwrap())
     }
 
     fn finish(self) {
@@ -113,9 +133,40 @@ impl Remote {
         let mut bytes = vec![0; length];
         reader.read_exact(&mut bytes).unwrap();
         let response = if url.path().starts_with("/v1/") {
-            assert_eq!(auth, format!("Bearer {NOTION_TOKEN}"));
+            let writer = auth == format!("Bearer {WRITER_TOKEN}");
+            if writer {
+                assert_eq!((method, url.path()), ("GET", "/v1/users/me"));
+            } else {
+                assert_eq!(auth, format!("Bearer {NOTION_TOKEN}"));
+            }
             let prop = |id: &str, kind: &str, value: Value| json!({"id":id,"type":kind,kind:value});
+            let page = |id: &str, title: &str, done: bool| {
+                json!({
+                    "object":"page","id":id,"in_trash":false,"url":format!("https://www.notion.so/{id}"),
+                    "last_edited_time":"2026-11-28T00:00:00Z","parent":{"type":"data_source_id","data_source_id":A,"database_id":DB},
+                    "properties":{
+                        "title":prop("title","title",json!([{"type":"text","text":{"content":title}}])),
+                        "due":prop("due","date",Value::Null),
+                        "course":{"id":"course","type":"relation","relation":[],"has_more":false},
+                        "url":prop("url","url",json!("https://example.invalid/?synthetic-private-url")),
+                        "sync":prop("sync","rich_text",json!([])), "source":prop("source","select",Value::Null),
+                        "status":prop("status","status",json!({"id":if done {"done"} else {"todo"},"name":"status"})),
+                        "priority":prop("priority","select",Value::Null),
+                        "notes":prop("notes","rich_text",json!([{"type":"text","text":{"content":"synthetic-private-note"}}])),
+                    }
+                })
+            };
             match (method, url.path()) {
+                ("GET", "/v1/users/me") => {
+                    let expected = if writer {
+                        if self.writer_mismatch { READER } else { WRITER }
+                    } else if self.reader_mismatch {
+                        WRITER
+                    } else {
+                        READER
+                    };
+                    json!({"object":"user","type":"bot","id":expected,"bot":{"owner":{"type":"workspace","workspace":true}}})
+                }
                 ("GET", path) if path == format!("/v1/data_sources/{A}") => data_source(
                     A,
                     DB,
@@ -134,22 +185,22 @@ impl Remote {
                 ("GET", path) if path == format!("/v1/data_sources/{C}") => {
                     data_source(C, C_DB, json!({"name":prop("title","title",json!({}))}))
                 }
-                ("POST", path) if path == format!("/v1/data_sources/{A}/query") => json!({
-                    "object":"list", "results":[{
-                        "object":"page","id":PAGE,"in_trash":false,"url":format!("https://www.notion.so/{PAGE}"),
-                        "last_edited_time":"2026-11-28T00:00:00Z","parent":{"type":"data_source_id","data_source_id":A,"database_id":DB},
-                        "properties":{
-                            "title":prop("title","title",json!([{"type":"text","text":{"content":self.title.as_deref().unwrap_or("合成課題")}}])),
-                            "due":prop("due","date",Value::Null),
-                            "course":{"id":"course","type":"relation","relation":[],"has_more":false},
-                            "url":prop("url","url",json!("https://example.invalid/?synthetic-private-url")),
-                            "sync":prop("sync","rich_text",json!([])), "source":prop("source","select",Value::Null),
-                            "status":prop("status","status",json!({"id":"todo","name":"Todo"})),
-                            "priority":prop("priority","select",Value::Null),
-                            "notes":prop("notes","rich_text",json!([{"type":"text","text":{"content":"synthetic-private-note"}}])),
-                        }
-                    }],"has_more":false,"next_cursor":null
-                }),
+                ("GET", path) if path == format!("/v1/pages/{PAGE}") => page(
+                    PAGE,
+                    self.title.as_deref().unwrap_or("合成課題"),
+                    self.notion_done,
+                ),
+                ("POST", path) if path == format!("/v1/data_sources/{A}/query") => {
+                    let mut pages = vec![page(
+                        PAGE,
+                        self.title.as_deref().unwrap_or("合成課題"),
+                        self.notion_done,
+                    )];
+                    if let Some(title) = &self.extra_title {
+                        pages.push(page(OTHER_PAGE, title, false));
+                    }
+                    json!({"object":"list","results":pages,"has_more":false,"next_cursor":null})
+                }
                 _ => panic!("unexpected Notion method or path"),
             }
         } else {
@@ -166,7 +217,7 @@ impl Remote {
                         url.query_pairs()
                             .any(|(key, value)| key == "project_id" && value == "SyntheticProject")
                     );
-                    json!({"results":self.task.iter().collect::<Vec<_>>(),"next_cursor":null})
+                    json!({"results":self.task.iter().filter(|task| task["checked"] != true).collect::<Vec<_>>(),"next_cursor":null})
                 }
                 ("GET", "/api/v1/tasks/SyntheticTask") => self.task.as_ref().unwrap().clone(),
                 ("POST", "/api/v1/sync") => {
@@ -180,13 +231,22 @@ impl Remote {
                         let commands: Vec<Value> = serde_json::from_str(commands).unwrap();
                         assert_eq!(commands.len(), 1);
                         let command = &commands[0];
-                        assert_eq!(command["type"], "item_add");
-                        assert_eq!(command["args"]["project_id"], "SyntheticProject");
-                        if let Some(receipt) = &self.receipt {
+                        if command["type"] == "item_complete" {
+                            assert_eq!(command["args"]["id"], "SyntheticTask");
+                            self.commands.push(command.clone());
+                            let task = self.task.as_mut().unwrap();
+                            task["checked"] = json!(true);
+                            task["completed_at"] = json!(chrono::Utc::now());
+                            let uuid = command["uuid"].as_str().unwrap();
+                            json!({"sync_status":{uuid:"ok"}})
+                        } else if let Some(receipt) = &self.receipt {
+                            assert_eq!(command["type"], "item_add");
                             assert_eq!(self.commands[0], *command);
                             self.commands.push(command.clone());
                             receipt.clone()
                         } else {
+                            assert_eq!(command["type"], "item_add");
+                            assert_eq!(command["args"]["project_id"], "SyntheticProject");
                             self.commands.push(command.clone());
                             let uuid = command["uuid"].as_str().unwrap();
                             let temp = command["temp_id"].as_str().unwrap();
@@ -198,6 +258,9 @@ impl Remote {
                             }));
                             let receipt = json!({"sync_status":{uuid:"ok"},"temp_id_mapping":{temp:"SyntheticTask"}});
                             self.receipt = Some(receipt.clone());
+                            if self.edit_after_add {
+                                self.extra_title = Some("途中で外部変更".into());
+                            }
                             if self.lose_first_receipt {
                                 return;
                             }
@@ -277,27 +340,68 @@ fn cli_loopback_initialization_approval_preview_apply_and_recovery() {
         assert!(!output.contains(secret));
     }
     assert_eq!(std::fs::read(&database).unwrap(), initial_database);
-    assert_eq!(approval::status(&config).unwrap(), ApprovalStatus::Missing);
+    assert_eq!(
+        approval::status(&config).unwrap()[&ApprovalScope::MetadataWrite],
+        ApprovalStatus::Missing
+    );
+    std::fs::write(
+        config.directory.join(approval::LEGACY_FILE),
+        r#"{"version":1}"#,
+    )
+    .unwrap();
+    let old_approval_hash =
+        IntegratedPlanHash::parse(brief["plan_hash"].as_str().unwrap()).unwrap();
+    let (exit, blocked) = run(
+        Action::Apply(old_approval_hash),
+        &config,
+        clients,
+        no_prompt,
+    )
+    .unwrap();
+    assert_eq!(exit, 2);
+    assert_eq!(blocked["error"], "approval_stale");
+    assert_eq!(std::fs::read(&database).unwrap(), initial_database);
+    assert!(bridge.remote.lock().unwrap().commands.is_empty());
     bridge.remote.lock().unwrap().project_public = true;
     assert_eq!(
-        run(Action::Enable, &config, clients, no_prompt)
-            .unwrap_err()
-            .code,
+        run(
+            Action::Enable(ApprovalScope::MetadataWrite),
+            &config,
+            clients,
+            no_prompt
+        )
+        .unwrap_err()
+        .code,
         "ineligible_project"
     );
     bridge.remote.lock().unwrap().project_public = false;
     assert_eq!(
-        run(Action::Enable, &config, clients, |_| false)
-            .unwrap_err()
-            .code,
+        run(
+            Action::Enable(ApprovalScope::MetadataWrite),
+            &config,
+            clients,
+            |_| false
+        )
+        .unwrap_err()
+        .code,
         "confirmation_required"
     );
-    assert_eq!(approval::status(&config).unwrap(), ApprovalStatus::Missing);
     assert_eq!(
-        run(Action::Enable, &config, clients, |_| true).unwrap().0,
+        approval::status(&config).unwrap()[&ApprovalScope::MetadataWrite],
+        ApprovalStatus::Stale
+    );
+    assert_eq!(
+        run(
+            Action::Enable(ApprovalScope::MetadataWrite),
+            &config,
+            clients,
+            |_| true
+        )
+        .unwrap()
+        .0,
         0
     );
-    let hash = PlanHash::parse(brief["plan_hash"].as_str().unwrap()).unwrap();
+    let hash = IntegratedPlanHash::parse(brief["plan_hash"].as_str().unwrap()).unwrap();
     bridge.remote.lock().unwrap().title = Some("プレビュー後の変更".into());
     let (exit, blocked) = run(Action::Apply(hash.clone()), &config, clients, no_prompt).unwrap();
     assert_eq!(exit, 2);
@@ -321,14 +425,28 @@ fn cli_loopback_initialization_approval_preview_apply_and_recovery() {
     let (_, preview) = run(Action::DryRun { detail: true }, &config, clients, no_prompt).unwrap();
     assert_eq!(preview["phase"], "recovery");
     assert_eq!(preview["recovery_sends"], 1);
-    let hash = PlanHash::parse(preview["plan_hash"].as_str().unwrap()).unwrap();
+    let hash = IntegratedPlanHash::parse(preview["plan_hash"].as_str().unwrap()).unwrap();
+    let (exit, blocked) = run(Action::Recover(hash.clone()), &config, clients, no_prompt).unwrap();
+    assert_eq!(exit, 2);
+    assert_eq!(blocked["missing_approvals"], json!(["metadata_recovery"]));
+    assert_eq!(
+        run(
+            Action::Enable(ApprovalScope::MetadataRecovery),
+            &config,
+            clients,
+            |_| true
+        )
+        .unwrap()
+        .0,
+        0
+    );
     bridge.remote.lock().unwrap().project_public = true;
     let (exit, blocked) = run(Action::Apply(hash.clone()), &config, clients, no_prompt).unwrap();
     assert_eq!(exit, 2);
     assert_eq!(blocked["error"], "ineligible_project");
     assert_eq!(bridge.remote.lock().unwrap().commands.len(), 1);
     bridge.remote.lock().unwrap().project_public = false;
-    let (exit, recovered) = run(Action::Apply(hash), &config, clients, no_prompt).unwrap();
+    let (exit, recovered) = run(Action::Recover(hash), &config, clients, no_prompt).unwrap();
     assert_eq!(exit, 0);
     assert_eq!(recovered["repreview_required"], true);
     assert_eq!(recovered["counts"]["recovered"], 1);
@@ -341,8 +459,27 @@ fn cli_loopback_initialization_approval_preview_apply_and_recovery() {
     .unwrap();
     assert_eq!(fresh["plan_counts"]["create"], 0);
     assert_eq!(fresh["plan_counts"]["update"], 0);
+    assert_eq!(fresh["phase"], "local_state");
+    let baseline_hash = IntegratedPlanHash::parse(fresh["plan_hash"].as_str().unwrap()).unwrap();
+    let (exit, baseline) = run(
+        Action::Apply(baseline_hash.clone()),
+        &config,
+        clients,
+        no_prompt,
+    )
+    .unwrap();
+    assert_eq!(exit, 0);
+    assert_eq!(baseline["counts"]["baseline_confirmed"], 1);
+    assert_eq!(baseline["repreview_required"], true);
     assert_eq!(
-        run(Action::Disable, &config, local_only, no_prompt)
+        run(Action::Apply(baseline_hash), &config, clients, no_prompt)
+            .unwrap()
+            .0,
+        2
+    );
+
+    assert_eq!(
+        run(Action::Disable(None), &config, local_only, no_prompt)
             .unwrap()
             .0,
         0
@@ -352,5 +489,230 @@ fn cli_loopback_initialization_approval_preview_apply_and_recovery() {
     assert_eq!(remote.commands.len(), 2);
     assert_eq!(remote.commands[0], remote.commands[1]);
     drop(remote);
+    bridge.finish();
+}
+
+struct IndependentProof;
+
+impl CompletionSafetyVerifier for IndependentProof {
+    fn verify(
+        &self,
+        _: assignment_manager::todoist_sync::completion::CompletionSafetyCheck<'_>,
+    ) -> assignment_manager::todoist_sync::completion::CompletionSafety {
+        use assignment_manager::todoist_sync::completion::{Children, CompletionSafety};
+        CompletionSafety {
+            children: Children::Absent,
+            section_verified: true,
+            ..CompletionSafety::default()
+        }
+    }
+}
+
+fn create_bound(bridge: &Bridge, config: &Settings) {
+    let clients = |config: &Settings| bridge.clients(config);
+    run(Action::Initialize, config, clients, no_prompt).unwrap();
+    run(
+        Action::Enable(ApprovalScope::MetadataWrite),
+        config,
+        clients,
+        |_| true,
+    )
+    .unwrap();
+    let (_, preview) = run(Action::DryRun { detail: false }, config, clients, no_prompt).unwrap();
+    let hash = IntegratedPlanHash::parse(preview["plan_hash"].as_str().unwrap()).unwrap();
+    let (code, applied) = run(Action::Apply(hash), config, clients, no_prompt).unwrap();
+    assert_eq!(code, 0, "{applied}");
+    assert_eq!(applied["counts"]["baseline_confirmed"], 1);
+}
+
+#[test]
+fn cli_todoist_completion_keeps_production_safety_gate_and_separate_approval() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = settings(
+        &temp.path().join("synthetic.json"),
+        &with_completion(config_json()),
+    );
+    let bridge = Bridge::start();
+    create_bound(&bridge, &config);
+    bridge.remote.lock().unwrap().notion_done = true;
+    let clients = |config: &Settings| bridge.clients(config);
+    let proved = |config: &Settings| {
+        let mut clients = bridge.clients(config)?;
+        clients.safety = Some(&IndependentProof);
+        Ok(clients)
+    };
+    let (_, preview) = run(Action::DryRun { detail: true }, &config, clients, no_prompt).unwrap();
+    assert_eq!(preview["plan_counts"]["held"], 1);
+    assert_eq!(preview["plan_counts"]["complete_todoist"], 0);
+    assert_eq!(preview["can_apply"], false);
+    let (_, preview) = run(Action::DryRun { detail: true }, &config, proved, no_prompt).unwrap();
+    assert_eq!(preview["plan_counts"]["complete_todoist"], 1);
+    let hash = IntegratedPlanHash::parse(preview["plan_hash"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        run(Action::Apply(hash.clone()), &config, proved, no_prompt)
+            .unwrap()
+            .0,
+        2
+    );
+    run(
+        Action::Enable(ApprovalScope::CompleteTodoist),
+        &config,
+        clients,
+        |_| true,
+    )
+    .unwrap();
+    let (_, still_held) =
+        run(Action::DryRun { detail: true }, &config, clients, no_prompt).unwrap();
+    let held_hash = IntegratedPlanHash::parse(still_held["plan_hash"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        run(Action::Apply(held_hash), &config, clients, no_prompt)
+            .unwrap()
+            .0,
+        6
+    );
+    assert_eq!(bridge.remote.lock().unwrap().commands.len(), 1);
+    let (exit, applied) = run(Action::Apply(hash), &config, proved, no_prompt).unwrap();
+    assert_eq!(exit, 0, "{applied}");
+    assert_eq!(applied["counts"]["baseline_confirmed"], 1);
+    assert_eq!(
+        bridge.remote.lock().unwrap().commands[1]["type"],
+        "item_complete"
+    );
+    bridge.finish();
+}
+
+#[test]
+fn cli_only_requests_writer_when_needed_and_rejects_missing_or_wrong_writer() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = settings(
+        &temp.path().join("synthetic.json"),
+        &with_completion(config_json()),
+    );
+    let bridge = Bridge::start();
+    create_bound(&bridge, &config);
+    {
+        let mut remote = bridge.remote.lock().unwrap();
+        let task = remote.task.as_mut().unwrap();
+        task["checked"] = json!(true);
+        task["completed_at"] = json!(chrono::Utc::now());
+    }
+    let proved = |config: &Settings| {
+        let mut clients = bridge.clients(config)?;
+        clients.safety = Some(&IndependentProof);
+        Ok(clients)
+    };
+    let missing = |_: &Settings| Err(Failure::blocked("notion_completion_writer_missing"));
+    let denied = |_: &Settings, _| panic!("unexpected confirmation");
+    let (_, preview) = super::super::run(
+        Action::DryRun { detail: true },
+        &config,
+        proved,
+        missing,
+        denied,
+    )
+    .unwrap();
+    assert_eq!(preview["required_approvals"], json!(["complete_notion"]));
+    assert_eq!(
+        preview["notion_writer_error"],
+        "notion_completion_writer_missing"
+    );
+    assert_eq!(preview["can_apply"], false);
+    let hash = IntegratedPlanHash::parse(preview["plan_hash"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        super::super::run(
+            Action::Apply(hash.clone()),
+            &config,
+            proved,
+            missing,
+            denied
+        )
+        .unwrap_err()
+        .code,
+        "notion_completion_writer_missing"
+    );
+    bridge.remote.lock().unwrap().writer_mismatch = true;
+    let load_writer = |config: &Settings| bridge.writer(config);
+    let (_, wrong) = super::super::run(
+        Action::DryRun { detail: true },
+        &config,
+        proved,
+        load_writer,
+        denied,
+    )
+    .unwrap();
+    assert_eq!(wrong["notion_writer_error"], "notion_credential_mismatch");
+    assert!(!wrong.to_string().contains(WRITER_TOKEN));
+    assert_eq!(
+        super::super::run(
+            Action::Enable(ApprovalScope::CompleteNotion),
+            &config,
+            proved,
+            load_writer,
+            denied
+        )
+        .unwrap_err()
+        .code,
+        "notion_credential_mismatch"
+    );
+    bridge.remote.lock().unwrap().writer_mismatch = false;
+    let (_, verified) = super::super::run(
+        Action::DryRun { detail: true },
+        &config,
+        proved,
+        load_writer,
+        denied,
+    )
+    .unwrap();
+    assert_eq!(verified["plan_hash"], hash.as_str());
+    assert_eq!(verified["notion_writer_error"], Value::Null);
+    bridge.remote.lock().unwrap().reader_mismatch = true;
+    assert_eq!(
+        super::super::run(
+            Action::DryRun { detail: true },
+            &config,
+            proved,
+            missing,
+            denied
+        )
+        .unwrap_err()
+        .code,
+        "notion_credential_mismatch"
+    );
+    assert_eq!(bridge.remote.lock().unwrap().commands.len(), 1);
+    bridge.finish();
+}
+
+#[test]
+fn cli_approval_lock_and_apply_lock_exclude_each_other_and_changed_batch_stops() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = settings(&temp.path().join("synthetic.json"), &config_json());
+    let bridge = Bridge::start();
+    let clients = |config: &Settings| bridge.clients(config);
+    run(Action::Initialize, &config, clients, no_prompt).unwrap();
+    run(
+        Action::Enable(ApprovalScope::MetadataWrite),
+        &config,
+        clients,
+        |_| true,
+    )
+    .unwrap();
+    {
+        let mut remote = bridge.remote.lock().unwrap();
+        remote.extra_title = Some("合成課題2".into());
+        remote.edit_after_add = true;
+    }
+    let (_, preview) = run(Action::DryRun { detail: true }, &config, clients, no_prompt).unwrap();
+    let hash = IntegratedPlanHash::parse(preview["plan_hash"].as_str().unwrap()).unwrap();
+    let writer = StateStore::open_writer(&config.directory, &config.target).unwrap();
+    let (exit, response) = run(Action::Apply(hash.clone()), &config, clients, no_prompt).unwrap();
+    assert_eq!(exit, 4, "{response}");
+    assert!(bridge.remote.lock().unwrap().commands.is_empty());
+    drop(writer);
+    let (exit, response) = run(Action::Apply(hash), &config, clients, no_prompt).unwrap();
+    assert_eq!(exit, 3, "{response}");
+    assert_eq!(response["counts"]["confirmed"], 1);
+    assert_eq!(response["counts"]["not_executed"], 1);
+    assert_eq!(response["repreview_required"], true);
+    assert_eq!(bridge.remote.lock().unwrap().commands.len(), 1);
     bridge.finish();
 }

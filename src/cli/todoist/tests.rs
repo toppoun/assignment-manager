@@ -2,6 +2,10 @@ use super::*;
 
 #[cfg(feature = "synthetic-https-fixture")]
 mod loopback;
+
+const READER: &str = "00000000-0000-4000-8000-000000000010";
+const WRITER: &str = "00000000-0000-4000-8000-000000000011";
+
 fn config_json() -> Value {
     json!({
         "notion":{
@@ -13,101 +17,163 @@ fn config_json() -> Value {
             "status":"status","priority":"priority","notes":"notes",
             "completed_status_ids":["done"],"incomplete_status_ids":["todo"]
         },
+        "notion_reader_bot_id":READER,
         "todoist_account_id":"SyntheticAccount", "todoist_project_id":"SyntheticProject",
         "state_directory":"todoist", "limits":{"create":2,"update":2}
     })
+}
+
+fn with_completion(mut json: Value) -> Value {
+    json["directions"] = json!({"to_todoist":true,"to_notion":true});
+    json["completion_limits"] = json!({"to_todoist":2,"to_notion":2});
+    json["notion_completion_writer"] = json!({
+        "bot_id":WRITER,
+        "parent_database_id":"00000000-0000-4000-8000-000000000002",
+        "complete_option_id":"done"
+    });
+    json
 }
 
 fn settings(path: &Path, json: &Value) -> Settings {
     Settings::parse(path, &serde_json::to_vec(json).unwrap()).unwrap()
 }
 
+fn run(
+    action: Action,
+    config: &Settings,
+    clients: impl FnOnce(&Settings) -> Result<Clients, Failure>,
+    confirm: impl FnOnce(&Settings) -> bool,
+) -> Result<Response, Failure> {
+    super::run(
+        action,
+        config,
+        clients,
+        |_| panic!("unexpected completion writer lookup"),
+        |config, _| confirm(config),
+    )
+}
+
+fn no_credentials(_: &Settings) -> Result<Clients, Failure> {
+    panic!("unexpected credential lookup")
+}
+
+fn no_prompt(_: &Settings) -> bool {
+    panic!("unexpected prompt")
+}
+
+fn hash() -> IntegratedPlanHash {
+    IntegratedPlanHash::parse(&format!("todoist-integrated-v1:{}", "00".repeat(32))).unwrap()
+}
+
 #[test]
-fn cli_requires_config_and_a_matching_form_of_apply_arguments() {
+fn cli_requires_config_and_rejects_legacy_hash_and_old_apply_spelling() {
     use crate::cli::{Arguments, Command};
-    let parse = |args: &[&str]| {
-        Arguments::parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+    let parse = |words: &[&str]| {
+        Arguments::parse(
+            &words
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect::<Vec<_>>(),
+        )
     };
     assert!(parse(&["sync", "todoist", "--status"]).is_err());
-    assert!(parse(&["--config", "synthetic.json", "sync", "todoist", "--apply"]).is_err());
-    assert!(
-        parse(&[
-            "--config",
-            "synthetic.json",
-            "sync",
-            "todoist",
-            "--dry-run",
-            "--enable-writes"
-        ])
-        .is_err()
-    );
-    assert!(
-        parse(&[
-            "--config",
-            "synthetic.json",
-            "sync",
-            "todoist",
+    let prefix = ["--config", "synthetic.json", "sync", "todoist"];
+    for options in [
+        vec!["--apply"],
+        vec!["--dry-run", "--enable-writes"],
+        vec!["--apply", "--expect-plan-hash", "wrong"],
+        vec![
             "--apply",
             "--expect-plan-hash",
-            "wrong"
-        ])
-        .is_err()
-    );
+            &format!("todoist-v1:{}", "ab".repeat(32)),
+        ],
+        vec!["--enable-writes", "--scope", "all"],
+        vec!["--sync", "--allow-write"],
+    ] {
+        assert!(parse(&[prefix.as_slice(), &options].concat()).is_err());
+    }
     assert!(matches!(
-        parse(&[
-            "--config",
-            "synthetic.json",
-            "sync",
-            "todoist",
-            "--dry-run",
-            "--show-plan",
-            "--json"
-        ])
-        .unwrap()
-        .command,
+        parse(&[prefix.as_slice(), &["--dry-run", "--show-plan", "--json"]].concat())
+            .unwrap()
+            .command,
         Command::Todoist(Action::DryRun { detail: true })
     ));
-    let hash = format!("todoist-v1:{}", "ab".repeat(32));
+    let hash = hash();
     assert!(matches!(
-        parse(&[
-            "--config",
-            "synthetic.json",
-            "sync",
-            "todoist",
-            "--apply",
-            "--expect-plan-hash",
-            &hash
-        ])
+        parse(
+            &[
+                prefix.as_slice(),
+                &["--apply", "--expect-plan-hash", hash.as_str()]
+            ]
+            .concat()
+        )
         .unwrap()
         .command,
         Command::Todoist(Action::Apply(_))
     ));
+    assert!(matches!(
+        parse(
+            &[
+                prefix.as_slice(),
+                &["--recover", "--expect-plan-hash", hash.as_str(), "--human"]
+            ]
+            .concat()
+        )
+        .unwrap()
+        .command,
+        Command::Todoist(Action::Human(_))
+    ));
+    assert_eq!(Action::parse(&["--migrate-state"]), Some(Action::Migrate));
 }
 
 #[test]
-fn settings_are_independent_of_lms_and_reject_secrets_and_unrecognized_policies() {
+fn settings_accept_legacy_schema_with_completion_disabled_and_reject_incomplete_completion() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("synthetic.json");
-    let mut json = config_json();
-    let config = settings(&path, &json);
-    assert!(!config.mapping.allow_due_clear);
-    assert_eq!(config.directory, directory.path().join("todoist"));
-    json["token"] = json!("synthetic-secret");
-    assert!(Settings::parse(&path, &serde_json::to_vec(&json).unwrap()).is_err());
-    json.as_object_mut().unwrap().remove("token");
-    json["management"] = json!({"labels":"replace_all"});
-    assert!(Settings::parse(&path, &serde_json::to_vec(&json).unwrap()).is_err());
-    json.as_object_mut().unwrap().remove("management");
-    json["assignment_read_properties"]["incomplete_status_ids"] = json!(["done"]);
-    assert!(Settings::parse(&path, &serde_json::to_vec(&json).unwrap()).is_err());
+    let mut legacy = config_json();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("notion_reader_bot_id");
+    let parsed = settings(&path, &legacy);
+    assert_eq!(parsed.reader_bot_id, None);
+    assert!(
+        !parsed.directions.to_todoist && !parsed.directions.to_notion && parsed.directions.metadata
+    );
+    assert_eq!(parsed.directory, directory.path().join("todoist"));
+    assert!(!parsed.mapping.allow_due_clear);
+
+    let valid = with_completion(config_json());
+    assert!(settings(&path, &valid).directions.to_notion);
+    for invalid in [
+        ("token", json!("synthetic-secret")),
+        ("management", json!({"labels":"replace_all"})),
+        ("completion_limits", json!({"to_todoist":1})),
+        ("directions", json!({"to_notion":"true"})),
+        ("notion_completion_writer", json!({"bot_id":WRITER})),
+        ("notion_reader_bot_id", json!(WRITER)),
+        ("notion_reader_bot_id", Value::Null),
+    ] {
+        let mut candidate = valid.clone();
+        candidate[invalid.0] = invalid.1;
+        assert!(
+            Settings::parse(&path, &serde_json::to_vec(&candidate).unwrap()).is_err(),
+            "{}",
+            invalid.0
+        );
+    }
+    let mut invalid = valid.clone();
+    invalid["notion_completion_writer"]["complete_option_id"] = json!("unknown");
+    assert!(Settings::parse(&path, &serde_json::to_vec(&invalid).unwrap()).is_err());
+    let mut invalid = valid;
+    invalid["assignment_read_properties"]["incomplete_status_ids"] = json!(["done"]);
+    assert!(Settings::parse(&path, &serde_json::to_vec(&invalid).unwrap()).is_err());
 }
 
 #[test]
-fn status_missing_database_and_approval_controls_do_not_load_credentials() {
+fn status_and_revocation_are_offline_and_legacy_approval_remains_stale() {
     let directory = tempfile::tempdir().unwrap();
     let config = settings(&directory.path().join("synthetic.json"), &config_json());
-    let no_credentials = |_: &Settings| panic!("unexpected credentials lookup");
-    let no_prompt = |_: &Settings| panic!("unexpected prompt");
     assert_eq!(
         run(Action::Status, &config, no_credentials, no_prompt)
             .unwrap_err()
@@ -116,114 +182,260 @@ fn status_missing_database_and_approval_controls_do_not_load_credentials() {
     );
     assert!(!config.directory.exists());
     StateStore::initialize(&config.directory, &config.target).unwrap();
-    let (exit, status) = run(Action::Status, &config, no_credentials, no_prompt).unwrap();
-    assert_eq!(exit, 0);
-    assert_eq!(status["pending"], 0);
-    assert_eq!(status["write_approval"], "missing");
-    let hash = PlanHash::parse(&format!("todoist-v1:{}", "00".repeat(32))).unwrap();
+    let (_, state) = run(Action::Status, &config, no_credentials, no_prompt).unwrap();
+    assert_eq!(state["schema_version"], 2);
+    assert_eq!(state["write_approval"], "missing");
+    std::fs::write(
+        config.directory.join(approval::LEGACY_FILE),
+        r#"{"version":1}"#,
+    )
+    .unwrap();
+    let (_, state) = run(Action::Status, &config, no_credentials, no_prompt).unwrap();
+    assert_eq!(state["write_approval"], "stale");
+    assert_eq!(state["legacy_approval_ignored"], true);
+    assert!(approval::authorized(&approval::status(&config).unwrap()).is_empty());
     assert_eq!(
-        run(Action::Apply(hash), &config, no_credentials, no_prompt)
-            .unwrap_err()
-            .code,
-        "approval_missing"
+        run(
+            Action::Enable(ApprovalScope::CompleteTodoist),
+            &config,
+            no_credentials,
+            no_prompt
+        )
+        .unwrap_err()
+        .code,
+        "approval_scope_disabled"
     );
-    let writer = StateStore::open_writer(&config.directory, &config.target).unwrap();
-    approval::enable(&config).unwrap();
-    drop(writer);
     assert_eq!(
-        run(Action::Status, &config, no_credentials, no_prompt)
-            .unwrap()
-            .1["write_approval"],
-        "current"
-    );
-    assert_eq!(
-        run(Action::Disable, &config, no_credentials, no_prompt)
+        run(Action::Disable(None), &config, no_credentials, no_prompt)
             .unwrap()
             .0,
         0
     );
-    assert_eq!(approval::status(&config).unwrap(), ApprovalStatus::Missing);
 }
 
 #[test]
-fn approval_is_scoped_to_target_directory_limits_and_policy() {
+fn scoped_approval_is_bound_to_policy_authentication_target_and_database() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("synthetic.json");
-    let mut json = config_json();
+    let json = with_completion(config_json());
     let original = settings(&path, &json);
     StateStore::initialize(&original.directory, &original.target).unwrap();
     let writer = StateStore::open_writer(&original.directory, &original.target).unwrap();
-    approval::enable(&original).unwrap();
+    for scope in approval::SCOPES {
+        approval::enable(&original, &writer, scope).unwrap();
+    }
     drop(writer);
+    let statuses = approval::status(&original).unwrap();
+    assert_eq!(approval::authorized(&statuses).len(), 6);
+    let filename = original.directory.join(approval::FILE_NAME);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&filename).unwrap()).unwrap();
+    assert_eq!(saved["version"], 2);
+    assert!(saved["grants"]["complete_todoist"]["approved_at"].is_string());
+
+    let mut edit = json.clone();
+    edit["completion_limits"]["to_notion"] = json!(3);
+    assert!(approval::authorized(&approval::status(&settings(&path, &edit)).unwrap()).is_empty());
+    edit = json.clone();
+    edit["notion_reader_bot_id"] = json!("00000000-0000-4000-8000-000000000099");
+    assert!(approval::authorized(&approval::status(&settings(&path, &edit)).unwrap()).is_empty());
+    edit = json;
+    edit["state_directory"] = json!("restored");
+    let restored = settings(&path, &edit);
+    StateStore::initialize(&restored.directory, &restored.target).unwrap();
+    std::fs::copy(filename, restored.directory.join(approval::FILE_NAME)).unwrap();
+    assert!(approval::authorized(&approval::status(&restored).unwrap()).is_empty());
+
+    run(
+        Action::Disable(Some(ApprovalScope::CompleteNotion)),
+        &original,
+        no_credentials,
+        no_prompt,
+    )
+    .unwrap();
+    let statuses = approval::status(&original).unwrap();
     assert_eq!(
-        approval::status(&original).unwrap(),
+        statuses[&ApprovalScope::CompleteNotion],
+        ApprovalStatus::Missing
+    );
+    assert_eq!(
+        statuses[&ApprovalScope::NotionCompletionRecovery],
         ApprovalStatus::Current
     );
-    json["limits"]["update"] = json!(3);
+    assert_eq!(approval::authorized(&statuses).len(), 5);
+
+    let writer = StateStore::open_writer(&original.directory, &original.target).unwrap();
     assert_eq!(
-        approval::status(&settings(&path, &json)).unwrap(),
-        ApprovalStatus::Stale
+        run(Action::Disable(None), &original, no_credentials, no_prompt)
+            .unwrap_err()
+            .exit,
+        4
     );
-    json["limits"]["update"] = json!(2);
-    json["mapping"] = json!({"allow_due_clear":true});
     assert_eq!(
-        approval::status(&settings(&path, &json)).unwrap(),
-        ApprovalStatus::Stale
+        run(
+            Action::Enable(ApprovalScope::MetadataWrite),
+            &original,
+            no_credentials,
+            no_prompt
+        )
+        .unwrap_err()
+        .exit,
+        4
     );
-    json.as_object_mut().unwrap().remove("mapping");
-    json["todoist_project_id"] = json!("OtherProject");
-    assert_eq!(
-        approval::status(&settings(&path, &json)).unwrap(),
-        ApprovalStatus::Stale
-    );
-    json["todoist_project_id"] = json!("SyntheticProject");
-    json["state_directory"] = json!("restored");
-    let restored = settings(&path, &json);
-    StateStore::initialize(&restored.directory, &restored.target).unwrap();
-    let name = "todoist-write-approval.v1.json";
-    std::fs::copy(original.directory.join(name), restored.directory.join(name)).unwrap();
-    assert_eq!(approval::status(&restored).unwrap(), ApprovalStatus::Stale);
+    drop(writer);
+    run(Action::Disable(None), &original, no_credentials, no_prompt).unwrap();
+    assert!(approval::authorized(&approval::status(&original).unwrap()).is_empty());
 }
 
 #[test]
-fn approval_issued_under_the_old_project_policy_is_stale() {
-    let directory = tempfile::tempdir().unwrap();
-    let config = settings(&directory.path().join("synthetic.json"), &config_json());
-    StateStore::initialize(&config.directory, &config.target).unwrap();
-    let _writer = StateStore::open_writer(&config.directory, &config.target).unwrap();
-    approval::enable(&config).unwrap();
-    let path = config.directory.join("todoist-write-approval.v1.json");
-    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let policy = saved["policy"].as_str().unwrap();
-    assert!(policy.starts_with("todoist-policy-v2:"));
-    saved["policy"] = json!(policy.replacen("todoist-policy-v2:", "todoist-policy-v1:", 1));
-    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-    assert_eq!(approval::status(&config).unwrap(), ApprovalStatus::Stale);
+fn migration_is_explicit_preserves_bindings_and_intents_and_refuses_unknown_schema() {
+    use assignment_manager::todoist_sync::CreateFields;
+    use rusqlite::{Connection, params};
+
+    const PAGE: &str = "00000000-0000-4000-8000-000000000020";
+    const NEW_PAGE: &str = "00000000-0000-4000-8000-000000000021";
+    const UUID: &str = "00000000-0000-4000-8000-000000000022";
+    const TEMP: &str = "00000000-0000-4000-8000-000000000023";
+    const DATE: &str = "2026-11-28T00:00:00.000000000Z";
+
+    let temp = tempfile::tempdir().unwrap();
+    let config = settings(&temp.path().join("synthetic.json"), &config_json());
+    std::fs::create_dir(&config.directory).unwrap();
+    let path = config
+        .directory
+        .join(assignment_manager::todoist_sync::state::DATABASE_NAME);
+    let conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "application_id", 0x414d5453)
+        .unwrap();
+    conn.pragma_update(None, "user_version", 1).unwrap();
+    conn.execute_batch(include_str!("../../todoist_sync/state/schema.sql"))
+        .unwrap();
+    let target = &config.target;
+    conn.execute(
+        "INSERT INTO target VALUES(1, ?1, ?2, ?3)",
+        params![
+            &target.notion_data_source_id,
+            &target.todoist_account_id,
+            &target.todoist_project_id
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO bindings(page_id, task_id, linked_at) VALUES(?1, 'BoundTask', ?2)",
+        params![PAGE, DATE],
+    )
+    .unwrap();
+    let description = format!(
+        "[Notionで開く](https://www.notion.so/{})",
+        NEW_PAGE.replace('-', "")
+    );
+    let create = CreateFields {
+        content: "合成".into(),
+        due: None,
+        priority: None,
+        labels: Default::default(),
+        description: description.clone(),
+    };
+    let command = format!(
+        r#"[{{"type":"item_add","uuid":"{UUID}","temp_id":"{TEMP}","args":{{"project_id":{},"content":"合成","auto_parse_labels":false,"description":{},"labels":[]}}}}]"#,
+        json!(target.todoist_project_id),
+        json!(description),
+    );
+    let operation = IntentOperation::Create {
+        temp_id: TEMP.into(),
+        fields: create,
+    };
+    conn.execute(
+        "INSERT INTO intents(uuid,page_id,kind,temp_id,operation_json,command_json,prepared_at,state)
+         VALUES(?1,?2,'create',?3,?4,?5,?6,'prepared')",
+        params![UUID,NEW_PAGE,TEMP,serde_json::to_string(&operation).unwrap(),command,DATE],
+    ).unwrap();
+    drop(conn);
+    let before = std::fs::read(&path).unwrap();
+    let (exit, status) = run(Action::Status, &config, no_credentials, no_prompt).unwrap();
+    assert_eq!(exit, 2);
+    assert_eq!(status["schema_version"], 1);
+    assert_eq!(
+        run(
+            Action::DryRun { detail: true },
+            &config,
+            no_credentials,
+            no_prompt
+        )
+        .unwrap_err()
+        .code,
+        "state_migration_required"
+    );
+    assert_eq!(
+        run(Action::Apply(hash()), &config, no_credentials, no_prompt)
+            .unwrap_err()
+            .code,
+        "state_migration_required"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    let (_, result) = run(Action::Migrate, &config, no_credentials, no_prompt).unwrap();
+    assert_eq!(result["schema_before"], 1);
+    assert_eq!(result["schema_version"], 2);
+    assert_eq!(result["bindings"], 1);
+    assert_eq!(result["pending"], 1);
+    let store = StateStore::open_read_only(&config.directory, target).unwrap();
+    let pending = store.pending_intents().unwrap();
+    assert_eq!(pending[0].uuid(), UUID);
+    assert_eq!(store.binding(PAGE).unwrap().unwrap().task_id, "BoundTask");
+    assert!(store.completion_baseline(PAGE).unwrap().is_none());
+    drop(store);
+    let conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "user_version", 99).unwrap();
+    assert_eq!(
+        run(Action::Migrate, &config, no_credentials, no_prompt)
+            .unwrap_err()
+            .code,
+        "state_version_unsupported"
+    );
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
+            .unwrap(),
+        99
+    );
 }
 
 #[test]
-fn failed_or_partial_results_keep_stable_exit_status_and_counts() {
-    use assignment_manager::todoist_sync::apply::{AppliedOperation, OperationStatus};
-    let report = ApplyReport {
-        block: Some(RunBlock::OperationNeedsRecovery),
-        planned_create: 2,
-        operations: vec![AppliedOperation {
-            page_id: "synthetic".into(),
-            uuid: None,
-            recovery: false,
-            sent: true,
-            unresolved_outcome: false,
-            remote_succeeded: true,
-            status: OperationStatus::ReadbackMismatch,
-        }],
-        ..ApplyReport::default()
+fn result_codes_distinguish_partial_unknown_and_manual_review() {
+    use assignment_manager::todoist_sync::integrated::execution::IntegratedOperationReport;
+    let entry = |status, remote_acknowledged| IntegratedOperationReport {
+        page_id: "synthetic".into(),
+        status,
+        uuid: None,
+        remote_acknowledged,
+        baseline_confirmed: false,
+    };
+    let report = IntegratedApplyReport {
+        block: Some(IntegratedBlock::OperationUnconfirmed),
+        operations: vec![entry(IntegratedStatus::ReadbackPending, true)],
+        ..Default::default()
     };
     let (exit, response) = apply_output(&report, None);
     assert_eq!(exit, 3);
-    assert_eq!(response["status"], "partial");
     assert_eq!(response["counts"]["remote_succeeded"], 1);
     assert_eq!(response["counts"]["confirmed"], 0);
-    assert_eq!(response.to_string().lines().count(), 1);
+    let report = IntegratedApplyReport {
+        operations: vec![entry(IntegratedStatus::OutcomeUnknown, false)],
+        ..report
+    };
+    assert_eq!(apply_output(&report, None).0, 5);
+    let report = IntegratedApplyReport {
+        block: Some(IntegratedBlock::RecoveryHeld),
+        operations: vec![entry(IntegratedStatus::Held, false)],
+        ..Default::default()
+    };
+    let (exit, response) = apply_output(&report, None);
+    assert_eq!(exit, 6);
+    assert_eq!(response["status"], "needs_review");
+    assert_eq!(response["counts"]["needs_review"], 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&format!("{response:#}")).unwrap(),
+        response
+    );
     assert_eq!(
         visible_text("title https://example.invalid/?synthetic-token"),
         "[redacted]"

@@ -34,9 +34,56 @@ pub struct IntegratedApplyInput<'a> {
     pub notion_writer: Option<&'a NotionCompletionWriter<'a>>,
     pub safety: Option<&'a dyn CompletionSafetyVerifier>,
     pub completion_limits: CompletionLimits,
+    pub review_policy: Option<ReviewPolicy<'a>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WriteDirections {
+    pub metadata: bool,
+    pub to_todoist: bool,
+    pub to_notion: bool,
+}
+
+impl Default for WriteDirections {
+    fn default() -> Self {
+        Self {
+            metadata: true,
+            to_todoist: false,
+            to_notion: false,
+        }
+    }
+}
+
+impl WriteDirections {
+    pub fn allows(self, scope: ApprovalScope) -> bool {
+        match scope {
+            ApprovalScope::MetadataWrite | ApprovalScope::MetadataRecovery => self.metadata,
+            ApprovalScope::CompleteTodoist | ApprovalScope::TodoistCompletionRecovery => {
+                self.to_todoist
+            }
+            ApprovalScope::CompleteNotion | ApprovalScope::NotionCompletionRecovery => {
+                self.to_notion
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ReviewPolicy<'a> {
+    pub reader_bot_id: &'a str,
+    pub notion_completion_target: Option<&'a crate::notion::NotionCompletionTarget>,
+    pub directions: WriteDirections,
 }
 
 impl<'a> IntegratedApplyInput<'a> {
+    fn completion_target(&self) -> Option<&'a crate::notion::NotionCompletionTarget> {
+        match self.review_policy {
+            Some(policy) => policy.notion_completion_target,
+            None => self.notion_writer.map(NotionCompletionWriter::target),
+        }
+    }
+
     fn todoist_completion(&self, page_id: &'a str) -> TodoistCompletionInput<'a> {
         TodoistCompletionInput {
             notion: self.metadata.notion,
@@ -65,6 +112,7 @@ impl<'a> IntegratedApplyInput<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IntegratedPhase {
     Recovery,
     LocalState,
@@ -98,6 +146,22 @@ impl IntegratedPreview {
             && self.recovery_metadata_limits.is_empty()
             && self.recovery_completion_limits.is_empty()
     }
+
+    /// A writer is needed to execute a Notion PATCH, or to resolve an
+    /// enabled Notion recovery whose fresh writer read has not happened yet.
+    pub fn needs_notion_writer(&self) -> bool {
+        self.required_scopes
+            .contains(&ApprovalScope::CompleteNotion)
+            || self
+                .required_scopes
+                .contains(&ApprovalScope::NotionCompletionRecovery)
+            || (self.phase == IntegratedPhase::Recovery
+                && self.selected_recovery.is_none()
+                && self
+                    .recovery
+                    .values()
+                    .any(|decision| *decision == RecoveryDisposition::NotionWriterMissing))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -113,9 +177,12 @@ pub enum IntegratedBlock {
     Limits,
     RecoveryHeld,
     OperationUnconfirmed,
+    ApprovalDenied,
+    NotionWriterMissing,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IntegratedStatus {
     Unchanged,
     Held,
@@ -129,7 +196,7 @@ pub enum IntegratedStatus {
     StateWriteFailed,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct IntegratedOperationReport {
     pub page_id: String,
     pub status: IntegratedStatus,
@@ -175,6 +242,30 @@ pub(in crate::todoist_sync) fn apply_at(
     approval: &IntegratedApproval,
     now: &impl Fn() -> DateTime<Utc>,
 ) -> IntegratedApplyReport {
+    apply_reviewed_at(
+        input,
+        &approval.hash,
+        |_, _| Some(approval.scopes.clone()),
+        now,
+    )
+}
+
+/// The callback reads durable approvals after hash and limit validation,
+/// while the same writer lock remains held through execution.
+pub fn apply_integrated_reviewed(
+    input: IntegratedApplyInput<'_>,
+    expected: &IntegratedPlanHash,
+    authorize: impl FnOnce(&StateStore, &IntegratedPreview) -> Option<BTreeSet<ApprovalScope>>,
+) -> IntegratedApplyReport {
+    apply_reviewed_at(input, expected, authorize, &Utc::now)
+}
+
+fn apply_reviewed_at(
+    input: IntegratedApplyInput<'_>,
+    expected: &IntegratedPlanHash,
+    authorize: impl FnOnce(&StateStore, &IntegratedPreview) -> Option<BTreeSet<ApprovalScope>>,
+    now: &impl Fn() -> DateTime<Utc>,
+) -> IntegratedApplyReport {
     let mut report = IntegratedApplyReport::default();
     let result = (|| {
         let writer = StateStore::open_writer(input.metadata.state_directory, input.metadata.target)
@@ -218,19 +309,23 @@ pub(in crate::todoist_sync) fn apply_at(
                 }
             })
             .collect();
-        if preview.hash != approval.hash {
+        if &preview.hash != expected {
             return Err(IntegratedBlock::PlanChanged);
         }
         if !preview.within_limits() {
             return Err(IntegratedBlock::Limits);
         }
+        let scopes = authorize(writer.read(), preview).ok_or(IntegratedBlock::ApprovalDenied)?;
         let missing: BTreeSet<_> = preview
             .required_scopes
-            .difference(&approval.scopes)
+            .difference(&scopes)
             .copied()
             .collect();
         if !missing.is_empty() {
             return Err(IntegratedBlock::ApprovalMissing(missing));
+        }
+        if preview.needs_notion_writer() && input.notion_writer.is_none() {
+            return Err(IntegratedBlock::NotionWriterMissing);
         }
         match preview.phase {
             IntegratedPhase::Recovery => {

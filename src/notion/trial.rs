@@ -223,6 +223,12 @@ impl NotionClient {
         Ok(())
     }
 
+    /// Verify the bot authenticated by this client without writing any data.
+    pub fn verify_workspace_bot(&self, expected: &str) -> Result<(), NotionError> {
+        let expected = uuid(expected).ok_or(NotionError::Configuration)?;
+        self.verify_bot(&expected)
+    }
+
     pub(crate) fn workspace_bot_id(&self) -> Result<String, NotionError> {
         let user: Value = self.read(|| self.request(Method::GET, "/v1/users/me", &[]))?;
         let owner = &user["bot"]["owner"];

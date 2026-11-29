@@ -119,6 +119,14 @@ impl StoreSummary {
 }
 
 impl StateStore {
+    /// Inspect a known schema and its target without migrating or opening a writer.
+    pub fn inspect_version(directory: &Path, target: &SyncTarget) -> Result<i32, StateError> {
+        let conn = open_connection(directory, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let version = schema_version(&conn)?;
+        validate_store(&conn, &normalized_target(target)?, version)?;
+        Ok(version)
+    }
+
     /// Explicitly publish a new database. An existing file is always refused.
     pub fn initialize(directory: &Path, target: &SyncTarget) -> Result<(), StateError> {
         initialize(directory, target, || Ok(()))

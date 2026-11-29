@@ -70,13 +70,19 @@ struct LabelRevocation {
 /// Read and verify both targets and the complete paginated collections. Used
 /// before explicitly initializing a store, when there is no local state yet.
 pub fn verify_target(input: &ApplyInput<'_>) -> Result<(), RunBlock> {
+    verify_target_parent(input).map(|_| ())
+}
+
+/// Verify both targets and return the observed parent of the assignments source.
+pub fn verify_target_parent(input: &ApplyInput<'_>) -> Result<String, RunBlock> {
     let view = Observation::read(input, input.target)?;
     let empty = SyncState {
         target: input.target.clone(),
         bindings: Vec::new(),
         pending_page_ids: BTreeSet::new(),
     };
-    view.plan(input, &empty).map(|_| ())
+    view.plan(input, &empty)?;
+    Ok(view.notion_parent)
 }
 
 /// Read-only preview of precisely one apply phase. This never acquires a writer

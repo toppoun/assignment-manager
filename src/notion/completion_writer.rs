@@ -19,7 +19,7 @@ pub struct NotionCompletionTarget {
 }
 
 impl NotionCompletionTarget {
-    pub(crate) fn normalized(mut self) -> Result<Self, NotionError> {
+    pub fn normalized(mut self) -> Result<Self, NotionError> {
         self.data_source_id = uuid(&self.data_source_id).ok_or(NotionError::Configuration)?;
         self.parent_database_id =
             uuid(&self.parent_database_id).ok_or(NotionError::Configuration)?;
@@ -61,8 +61,7 @@ impl<'a> NotionCompletionWriter<'a> {
         &self.target
     }
 
-    pub(crate) fn verify_identity(&self) -> Result<(), NotionError> {
-        self.client.require_api_write_origin()?;
+    pub fn verify_identity(&self) -> Result<(), NotionError> {
         self.client.verify_bot(&self.target.writer_bot_id)
     }
 
@@ -78,6 +77,7 @@ impl<'a> NotionCompletionWriter<'a> {
         {
             return Err(NotionError::Configuration);
         }
+        self.client.require_api_write_origin()?;
         self.verify_identity()?;
         let observation = self.client.read_scoped_assignment_completion(
             &self.target.data_source_id,

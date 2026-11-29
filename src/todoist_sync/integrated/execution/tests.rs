@@ -18,8 +18,8 @@ use crate::{
             execution::{
                 IntegratedApplyInput, IntegratedApproval, IntegratedBlock, IntegratedPhase,
                 IntegratedPlanHash, IntegratedPreview, IntegratedStatus, RecoveryDisposition,
-                apply_at as apply_integrated_at, apply_integrated,
-                preview_at as preview_integrated_at, preview_integrated,
+                ReviewPolicy, WriteDirections, apply_at as apply_integrated_at, apply_integrated,
+                apply_integrated_reviewed, preview_at as preview_integrated_at, preview_integrated,
             },
         },
         state::{CompletionReadback, DATABASE_NAME},
@@ -63,6 +63,7 @@ struct Fixture<'a> {
     notion: Vec<notion_mock::Exchange>,
     todoist: Script,
     writer: bool,
+    managed: bool,
     proof: bool,
     patches: usize,
 }
@@ -74,6 +75,7 @@ impl<'a> Fixture<'a> {
             notion: Vec::new(),
             todoist: case.script(),
             writer: false,
+            managed: false,
             proof: false,
             patches: 0,
         }
@@ -84,11 +86,17 @@ impl<'a> Fixture<'a> {
     }
 
     fn capture_as(&mut self, rows: &[Value], details: &[&'static str], reader: &str) -> &mut Self {
+        if self.managed {
+            self.notion.push(bot(reader));
+        }
         self.notion
             .extend(snapshot::sync_snapshot(rows.to_vec(), None));
-        self.notion.push(bot(reader));
+        if !self.managed {
+            self.notion.push(bot(reader));
+        }
         if self.writer {
-            self.notion.push(bot(BOT));
+            self.notion
+                .push(bot(if self.managed { OTHER_BOT } else { BOT }));
         }
         self.todoist.observe();
         for &path in details {
@@ -99,7 +107,8 @@ impl<'a> Fixture<'a> {
 
     fn single(&mut self, done: bool) -> &mut Self {
         if self.writer {
-            self.notion.push(bot(BOT));
+            self.notion
+                .push(bot(if self.managed { OTHER_BOT } else { BOT }));
         }
         self.notion.extend(snapshot::completion_page(done, false));
         self.todoist.observe().readback(TASK_PATH);
@@ -137,7 +146,7 @@ impl<'a> Fixture<'a> {
                 NotionCompletionTarget {
                     data_source_id: target.notion_data_source_id.clone(),
                     parent_database_id: PARENT.into(),
-                    writer_bot_id: BOT.into(),
+                    writer_bot_id: if self.managed { OTHER_BOT } else { BOT }.into(),
                     status_property_id: "private".into(),
                     complete_option_id: "done".into(),
                 },
@@ -163,6 +172,14 @@ impl<'a> Fixture<'a> {
                 to_todoist: 3,
                 to_notion: 3,
             },
+            review_policy: self.managed.then(|| ReviewPolicy {
+                reader_bot_id: BOT,
+                notion_completion_target: writer.as_ref().map(NotionCompletionWriter::target),
+                directions: WriteDirections {
+                    to_notion: true,
+                    ..WriteDirections::default()
+                },
+            }),
         });
         assert_eq!(notion.read_counts(), (counts.0 - self.patches, 0));
         notion_server.join().unwrap();
@@ -334,6 +351,7 @@ fn integrated_completion_to_notion_measures_one_status_only_patch() {
     set_complete(&case, "2026-11-28T02:05:00Z");
     let mut script = Fixture::new(&case);
     script.writer = true;
+    script.managed = true;
     script.proof = true;
     let rows = [row(PAGE_A, TITLE, false)];
     for _ in 0..3 {
@@ -346,13 +364,49 @@ fn integrated_completion_to_notion_measures_one_status_only_patch() {
             preview.required_scopes,
             BTreeSet::from([ApprovalScope::CompleteNotion])
         );
-        let report = apply_integrated(input, &approve(&preview));
+        let report = apply_integrated_reviewed(input, &preview.hash, |store, checked| {
+            assert_eq!(store.target(), &case.target);
+            assert_eq!(
+                checked.required_scopes,
+                BTreeSet::from([ApprovalScope::CompleteNotion])
+            );
+            Some(BTreeSet::from([ApprovalScope::CompleteNotion]))
+        });
         assert_eq!(report.block, None);
         assert!(report.operations[0].baseline_confirmed);
         assert_eq!(report.operations[0].status, IntegratedStatus::Confirmed);
     });
     assert!(case.remote.lock().unwrap().commands.is_empty());
     confirmed_baseline(&case, PAGE_A, CompletionState::Complete);
+}
+
+#[test]
+fn integrated_review_policy_keeps_a_disabled_direction_held_even_with_proof() {
+    let case = Scenario::new();
+    case.seed_binding(TITLE, None, None);
+    open_baseline(&case);
+    let mut script = Fixture::new(&case);
+    script.managed = true;
+    script.proof = true;
+    let rows = [row(PAGE_A, TITLE, true)];
+    script
+        .capture(&rows, &[TASK_PATH])
+        .capture(&rows, &[TASK_PATH]);
+    script.run((8, 8), |input| {
+        let preview = preview_integrated(input).unwrap();
+        assert!(preview.required_scopes.is_empty());
+        assert_eq!(
+            preview.plan.entries[0].action,
+            crate::todoist_sync::integrated::IntegratedAction::Held(
+                crate::todoist_sync::integrated::IntegratedHold::DirectionDisabled(
+                    ApprovalScope::CompleteTodoist
+                )
+            )
+        );
+        let report = apply_integrated(input, &approve(&preview));
+        assert_eq!(report.operations[0].status, IntegratedStatus::Held);
+    });
+    assert!(case.remote.lock().unwrap().commands.is_empty());
 }
 
 #[test]

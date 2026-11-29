@@ -50,7 +50,8 @@ pub struct BaselineRecord<'a> {
     pub state: CompletionState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompletionLimits {
     pub to_todoist: usize,
     pub to_notion: usize,

@@ -9,14 +9,21 @@ use std::{
     path::Path,
 };
 
+#[cfg(test)]
+use assignment_manager::todoist_sync::completion::CompletionSafetyVerifier;
 use assignment_manager::{
-    notion::NotionClient,
+    notion::{NotionClient, NotionCompletionWriter, NotionError},
     todoist::TodoistClient,
     todoist_sync::{
-        PlanAction, SyncPlan, UpdateFields,
-        apply::{
-            self, ApplyInput, ApplyReport, OperationStatus, PlanHash, Preview, RecoveryDecision,
-            RunBlock, RunStatus,
+        UpdateFields,
+        apply::{self, ApplyInput, RunBlock},
+        integrated::{
+            ApprovalScope, IntegratedAction, RecoveryOperation,
+            execution::{
+                IntegratedApplyInput, IntegratedApplyReport, IntegratedBlock, IntegratedPhase,
+                IntegratedPlanHash, IntegratedPreview, IntegratedStatus, RecoveryDisposition,
+                apply_integrated_reviewed, preview_integrated,
+            },
         },
         state::{IntentOperation, StateError, StateStore},
     },
@@ -29,30 +36,71 @@ use super::{config::ConfigError, credentials};
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Initialize,
+    Migrate,
     Status,
     DryRun { detail: bool },
-    Enable,
-    Disable,
-    Apply(PlanHash),
+    Enable(ApprovalScope),
+    Disable(Option<ApprovalScope>),
+    Apply(IntegratedPlanHash),
+    Recover(IntegratedPlanHash),
     RegisterToken,
     RegisterReader,
+    RegisterWriter,
+    Human(Box<Action>),
 }
 
 impl Action {
     pub fn parse(words: &[&str]) -> Option<Self> {
-        let words = words.strip_suffix(&["--json"]).unwrap_or(words);
-        Some(match words {
+        let human = words.ends_with(&["--human"]);
+        let words = words
+            .strip_suffix(&["--json"])
+            .or_else(|| words.strip_suffix(&["--human"]))
+            .unwrap_or(words);
+        let action = match words {
             ["--initialize"] => Self::Initialize,
+            ["--migrate-state"] => Self::Migrate,
             ["--status"] => Self::Status,
             ["--dry-run"] => Self::DryRun { detail: false },
-            ["--dry-run", "--show-plan"] => Self::DryRun { detail: true },
-            ["--enable-writes"] => Self::Enable,
-            ["--disable-writes"] => Self::Disable,
-            ["--apply", "--expect-plan-hash", hash] => Self::Apply(PlanHash::parse(hash)?),
+            ["--dry-run", "--show-plan"] | ["--show-plan"] => Self::DryRun { detail: true },
+            ["--enable-writes"] => Self::Enable(ApprovalScope::MetadataWrite),
+            ["--enable-writes", "--scope", scope] => Self::Enable(parse_scope(scope)?),
+            ["--disable-writes"] => Self::Disable(None),
+            ["--disable-writes", "--scope", scope] => Self::Disable(Some(parse_scope(scope)?)),
+            ["--apply", "--expect-plan-hash", hash] => {
+                Self::Apply(IntegratedPlanHash::parse(hash)?)
+            }
+            ["--recover", "--expect-plan-hash", hash] => {
+                Self::Recover(IntegratedPlanHash::parse(hash)?)
+            }
             ["--set-notion-reader"] => Self::RegisterReader,
+            ["--set-notion-completion-writer"] => Self::RegisterWriter,
             _ => return None,
+        };
+        Some(if human {
+            Self::Human(Box::new(action))
+        } else {
+            action
         })
     }
+}
+
+fn parse_scope(value: &str) -> Option<ApprovalScope> {
+    Some(match value {
+        "metadata" => ApprovalScope::MetadataWrite,
+        "complete-todoist" => ApprovalScope::CompleteTodoist,
+        "complete-notion" => ApprovalScope::CompleteNotion,
+        "recover-metadata" => ApprovalScope::MetadataRecovery,
+        "recover-todoist" => ApprovalScope::TodoistCompletionRecovery,
+        "recover-notion" => ApprovalScope::NotionCompletionRecovery,
+        _ => return None,
+    })
+}
+
+fn needs_writer(scope: ApprovalScope) -> bool {
+    matches!(
+        scope,
+        ApprovalScope::CompleteNotion | ApprovalScope::NotionCompletionRecovery
+    )
 }
 
 type Response = (u8, Value);
@@ -81,6 +129,14 @@ impl Failure {
         }
     }
 
+    fn review(code: &'static str) -> Self {
+        Self {
+            status: "needs_review",
+            code,
+            exit: 6,
+        }
+    }
+
     fn state(error: StateError) -> Self {
         match error {
             StateError::Busy => Self {
@@ -90,10 +146,19 @@ impl Failure {
             },
             StateError::MissingDatabase => Self::blocked("state_missing"),
             StateError::AlreadyInitialized => Self::blocked("already_initialized"),
+            StateError::MigrationRequired => Self::blocked("state_migration_required"),
             StateError::ScopeMismatch => Self::blocked("scope_mismatch"),
             StateError::UnsupportedVersion => Self::blocked("state_version_unsupported"),
             StateError::InvalidDatabase => Self::failed("state_invalid"),
             _ => Self::failed("state_unavailable"),
+        }
+    }
+
+    fn notion(error: NotionError) -> Self {
+        if error == NotionError::CredentialMismatch {
+            Self::blocked("notion_credential_mismatch")
+        } else {
+            Self::failed("notion_read_failed")
         }
     }
 
@@ -106,7 +171,7 @@ impl Failure {
             RunBlock::PlanHashMismatch => Self::blocked("plan_hash_mismatch"),
             RunBlock::PlanChanged => Self::blocked("plan_changed"),
             RunBlock::Limits(_) => Self::blocked("limits_exceeded"),
-            RunBlock::Notion(_) => Self::failed("notion_read_failed"),
+            RunBlock::Notion(error) => Self::notion(*error),
             RunBlock::Todoist(_) => Self::failed("todoist_read_failed"),
             RunBlock::Plan(_) => Self::failed("plan_unavailable"),
             RunBlock::PlanEncoding => Self::failed("plan_encoding_failed"),
@@ -115,10 +180,41 @@ impl Failure {
         }
     }
 
+    fn integrated(block: &IntegratedBlock) -> Self {
+        use assignment_manager::todoist_sync::completion::CompletionApplyError;
+
+        match block {
+            IntegratedBlock::State(error) => Self::state(*error),
+            IntegratedBlock::Metadata(block) => Self::block(block),
+            IntegratedBlock::Notion(error) => Self::notion(*error),
+            IntegratedBlock::Plan(_) => Self::failed("plan_unavailable"),
+            IntegratedBlock::Encoding => Self::failed("plan_encoding_failed"),
+            IntegratedBlock::PlanChanged => Self::blocked("plan_hash_mismatch"),
+            IntegratedBlock::ApprovalMissing(_) => Self::blocked("approval_missing"),
+            IntegratedBlock::ApprovalDenied => Self::blocked("approval_denied"),
+            IntegratedBlock::Limits => Self::blocked("limits_exceeded"),
+            IntegratedBlock::NotionWriterMissing => {
+                Self::blocked("notion_completion_writer_missing")
+            }
+            IntegratedBlock::RecoveryHeld => Self::review("recovery_held"),
+            IntegratedBlock::OperationUnconfirmed => Self::failed("operation_unconfirmed"),
+            IntegratedBlock::Completion(error) => match error {
+                CompletionApplyError::State(error) => Self::state(*error),
+                CompletionApplyError::Notion(error) => Self::notion(*error),
+                CompletionApplyError::ScopeMismatch => Self::blocked("scope_mismatch"),
+                CompletionApplyError::IneligibleProject => Self::blocked("ineligible_project"),
+                CompletionApplyError::Changed
+                | CompletionApplyError::ApprovalMismatch
+                | CompletionApplyError::ApprovalDenied => Self::blocked("plan_changed"),
+                _ => Self::failed("completion_unconfirmed"),
+            },
+        }
+    }
+
     fn response(self) -> Response {
         (
             self.exit,
-            json!({"version":1,"status":self.status,"error":self.code,"plan_hash":null}),
+            json!({"version":2,"status":self.status,"error":self.code,"plan_hash":null}),
         )
     }
 }
@@ -126,19 +222,24 @@ impl Failure {
 struct Clients {
     notion: NotionClient,
     todoist: TodoistClient,
+    #[cfg(test)]
+    safety: Option<&'static dyn CompletionSafetyVerifier>,
 }
 
 impl Clients {
     fn load(config: &Settings) -> Result<Self, Failure> {
+        reader_bot(config)?;
         Ok(Self {
             notion: credentials::notion_client(&config.target.notion_data_source_id)
                 .map_err(|error| Failure::blocked(error.code()))?,
             todoist: credentials::todoist_client(&config.target)
                 .map_err(|error| Failure::blocked(error.code()))?,
+            #[cfg(test)]
+            safety: None,
         })
     }
 
-    fn input<'a>(&'a self, config: &'a Settings) -> ApplyInput<'a> {
+    fn read_input<'a>(&'a self, config: &'a Settings) -> ApplyInput<'a> {
         ApplyInput {
             notion: &self.notion,
             notion_target: &config.notion,
@@ -150,9 +251,77 @@ impl Clients {
             limits: config.limits,
         }
     }
+
+    fn input<'a>(
+        &'a self,
+        config: &'a Settings,
+        writer: Option<&'a NotionCompletionWriter<'a>>,
+    ) -> Result<IntegratedApplyInput<'a>, Failure> {
+        let policy = config
+            .review_policy()
+            .ok_or_else(|| Failure::blocked("notion_reader_identity_required"))?;
+        Ok(IntegratedApplyInput {
+            metadata: self.read_input(config),
+            notion_writer: writer,
+            #[cfg(test)]
+            safety: self.safety,
+            #[cfg(not(test))]
+            safety: None,
+            completion_limits: config.completion_limits,
+            review_policy: Some(policy),
+        })
+    }
+
+    fn verify_target(&self, config: &Settings) -> Result<(), Failure> {
+        self.notion
+            .verify_workspace_bot(reader_bot(config)?)
+            .map_err(Failure::notion)?;
+        let parent = apply::verify_target_parent(&self.read_input(config))
+            .map_err(|block| Failure::block(&block))?;
+        if config
+            .completion_writer
+            .as_ref()
+            .is_some_and(|writer| writer.parent_database_id != parent)
+        {
+            return Err(Failure::blocked("scope_mismatch"));
+        }
+        Ok(())
+    }
+}
+
+fn reader_bot(config: &Settings) -> Result<&str, Failure> {
+    config
+        .reader_bot_id
+        .as_deref()
+        .ok_or_else(|| Failure::blocked("notion_reader_identity_required"))
+}
+
+fn load_notion_writer(config: &Settings) -> Result<NotionClient, Failure> {
+    credentials::todoist_notion_writer(&config.target).map_err(|error| {
+        if error == credentials::CredentialStatus::Missing {
+            Failure::blocked("notion_completion_writer_missing")
+        } else {
+            Failure::blocked(error.code())
+        }
+    })
+}
+
+fn make_writer<'a>(
+    config: &Settings,
+    client: &'a NotionClient,
+) -> Result<NotionCompletionWriter<'a>, Failure> {
+    let target = config
+        .completion_writer
+        .clone()
+        .ok_or_else(|| Failure::blocked("notion_completion_writer_not_configured"))?;
+    NotionCompletionWriter::new(client, target).map_err(Failure::notion)
 }
 
 pub(super) fn run_cli(action: Action, path: &Path) -> u8 {
+    let (action, human) = match action {
+        Action::Human(action) => (*action, true),
+        action => (action, false),
+    };
     let result = Settings::read(path)
         .map_err(|error| {
             Failure::blocked(match error {
@@ -162,22 +331,41 @@ pub(super) fn run_cli(action: Action, path: &Path) -> u8 {
             })
         })
         .and_then(|config| match action {
-            Action::RegisterToken | Action::RegisterReader => {
-                let result = if action == Action::RegisterToken {
-                    credentials::register_todoist(&config.target)
-                } else {
-                    credentials::register_todoist_reader(&config.target.notion_data_source_id)
+            Action::RegisterToken | Action::RegisterReader | Action::RegisterWriter => {
+                let result = match action {
+                    Action::RegisterToken => credentials::register_todoist(&config.target),
+                    Action::RegisterReader => credentials::register_todoist_reader(
+                        &config.target.notion_data_source_id,
+                        reader_bot(&config)?,
+                    ),
+                    Action::RegisterWriter => credentials::register_todoist_notion_writer(
+                        &config.target,
+                        config.completion_writer.as_ref().ok_or_else(|| {
+                            Failure::blocked("notion_completion_writer_not_configured")
+                        })?,
+                    ),
+                    _ => unreachable!(),
                 };
                 result.map_err(|error| Failure::blocked(error.code()))?;
                 Ok((
                     0,
-                    json!({"version":1,"status":"credential_stored","target":config.target}),
+                    json!({"version":2,"status":"credential_stored","target":config.target}),
                 ))
             }
-            _ => run(action, &config, Clients::load, confirm_writes),
+            _ => run(
+                action,
+                &config,
+                Clients::load,
+                load_notion_writer,
+                confirm_writes,
+            ),
         });
     let (exit, output) = result.unwrap_or_else(Failure::response);
-    println!("{output}");
+    if human {
+        println!("{output:#}");
+    } else {
+        println!("{output}");
+    }
     exit
 }
 
@@ -185,7 +373,8 @@ fn run(
     action: Action,
     config: &Settings,
     clients: impl FnOnce(&Settings) -> Result<Clients, Failure>,
-    confirm: impl FnOnce(&Settings) -> bool,
+    writer_client: impl FnOnce(&Settings) -> Result<NotionClient, Failure>,
+    confirm: impl FnOnce(&Settings, ApprovalScope) -> bool,
 ) -> Result<Response, Failure> {
     let read =
         || StateStore::open_read_only(&config.directory, &config.target).map_err(Failure::state);
@@ -193,99 +382,194 @@ fn run(
         || StateStore::open_writer(&config.directory, &config.target).map_err(Failure::state);
     match action {
         Action::Initialize => {
-            match StateStore::open_read_only(&config.directory, &config.target) {
+            match read() {
                 Ok(_) => return Err(Failure::blocked("already_initialized")),
-                Err(StateError::MissingDatabase) => {}
-                Err(error) => return Err(Failure::state(error)),
+                Err(error) if error.code == "state_missing" => {}
+                Err(error) => return Err(error),
             }
-            if approval::status(config)? != ApprovalStatus::Missing {
+            if approval::any_file(config)? {
                 return Err(Failure::blocked("stale_approval_at_initialization"));
             }
-            apply::verify_target(&clients(config)?.input(config))
-                .map_err(|block| Failure::block(&block))?;
+            clients(config)?.verify_target(config)?;
             StateStore::initialize(&config.directory, &config.target).map_err(Failure::state)?;
             Ok((
                 0,
-                json!({"version":1,"status":"initialized","target":config.target,"write_approval":"missing"}),
+                json!({"version":2,"status":"initialized","schema_version":2,"target":config.target,"write_approval":"missing"}),
             ))
         }
-        Action::Status => {
+        Action::Migrate => {
+            let before = StateStore::inspect_version(&config.directory, &config.target)
+                .map_err(Failure::state)?;
+            eprintln!(
+                "Todoist state migration {}",
+                json!({
+                    "target":config.target, "state_directory":config.directory, "schema_before":before,
+                })
+            );
+            StateStore::migrate(&config.directory, &config.target).map_err(Failure::state)?;
             let store = read()?;
             let summary = store.summary().map_err(Failure::state)?;
             Ok((
                 0,
+                json!({"version":2,"status":if before == 1 { "migrated" } else { "already_current" },
+                "target":store.target(),"state_directory":config.directory,
+                "schema_before":before,"schema_version":2,"bindings":summary.bindings,
+                "pending":summary.pending(),"legacy_approval_ignored":approval::legacy_exists(config)?}),
+            ))
+        }
+        Action::Status => {
+            let store = match read() {
+                Ok(store) => store,
+                Err(error) if error.code == "state_migration_required" => {
+                    return Ok((
+                        2,
+                        json!({"version":2,"status":"blocked","error":error.code,
+                        "schema_version":1,"target":config.target,"state_directory":config.directory}),
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+            let summary = store.summary().map_err(Failure::state)?;
+            let approvals = approval::status(config)?;
+            Ok((
+                0,
                 json!({
-                    "version":1, "status":"ready", "database":"valid", "target":store.target(),
-                    "bindings":summary.bindings, "pending":summary.pending(), "intents_by_state":summary.intents,
-                    "write_approval":approval::status(config)?
+                    "version":2,"status":"ready","database":"valid","schema_version":2,"target":store.target(),
+                    "bindings":summary.bindings,"pending":summary.pending(),"intents_by_state":summary.intents,
+                    "write_approval":approvals[&ApprovalScope::MetadataWrite],"approvals":approvals,
+                    "legacy_approval_ignored":approval::legacy_exists(config)?,"directions":config.directions,
+                    "completion_api_validation":"pending",
                 }),
             ))
         }
         Action::DryRun { detail } => {
             read()?;
-            let preview = apply::preview(&clients(config)?.input(config))
-                .map_err(|block| Failure::block(&block))?;
-            Ok((0, preview_output(&preview, config, detail)))
+            reader_bot(config)?;
+            let clients = clients(config)?;
+            let initial = preview_integrated(clients.input(config, None)?)
+                .map_err(|block| Failure::integrated(&block))?;
+            let (preview, writer_error) = if initial.needs_notion_writer() {
+                match writer_client(config).and_then(|client| {
+                    let writer = make_writer(config, &client)?;
+                    preview_integrated(clients.input(config, Some(&writer))?)
+                        .map_err(|block| Failure::integrated(&block))
+                }) {
+                    Ok(verified) => (verified, None),
+                    Err(error) => (initial, Some(error.code)),
+                }
+            } else {
+                (initial, None)
+            };
+            Ok((0, preview_output(&preview, config, detail, writer_error)?))
         }
-        Action::Enable => {
-            let _writer = writer()?;
-            apply::verify_target(&clients(config)?.input(config))
-                .map_err(|block| Failure::block(&block))?;
-            if !confirm(config) {
+        Action::Enable(scope) => {
+            let writer = writer()?;
+            if !config.directions.allows(scope) {
+                return Err(Failure::blocked("approval_scope_disabled"));
+            }
+            reader_bot(config)?;
+            clients(config)?.verify_target(config)?;
+            if needs_writer(scope) {
+                let client = writer_client(config)?;
+                make_writer(config, &client)?
+                    .verify_identity()
+                    .map_err(Failure::notion)?;
+            }
+            if !confirm(config, scope) {
                 return Err(Failure::blocked("confirmation_required"));
             }
-            approval::enable(config)?;
+            approval::enable(config, &writer, scope)?;
             Ok((
                 0,
-                json!({"version":1,"status":"write_approval_enabled","target":config.target}),
+                json!({"version":2,"status":"write_approval_enabled","target":config.target,"scope":scope}),
             ))
         }
-        Action::Disable => {
-            let _writer = writer()?;
-            approval::disable(config)?;
+        Action::Disable(scope) => {
+            let writer = writer()?;
+            approval::disable(config, &writer, scope)?;
             Ok((
                 0,
-                json!({"version":1,"status":"write_approval_disabled","target":config.target}),
+                json!({"version":2,"status":"write_approval_disabled","target":config.target,"scope":scope}),
             ))
         }
-        Action::Apply(hash) => {
+        Action::Apply(ref hash) | Action::Recover(ref hash) => {
             read()?;
-            require_approval(config)?;
+            reader_bot(config)?;
             let clients = clients(config)?;
-            // Verify again while the apply library holds the same writer used to
-            // enable/disable approval. The callback runs only after the hash gate.
-            let mut approval_error = None;
-            let report = apply::apply_reviewed(clients.input(config), &hash, |_, _| {
-                approval_error = require_approval(config).err();
-                approval_error.is_none()
-            });
-            Ok(apply_output(&report, approval_error.as_ref()))
+            let writer_client = if config.directions.to_notion {
+                let initial = preview_integrated(clients.input(config, None)?)
+                    .map_err(|block| Failure::integrated(&block))?;
+                initial
+                    .needs_notion_writer()
+                    .then(|| writer_client(config))
+                    .transpose()?
+            } else {
+                None
+            };
+            let notion_writer = writer_client
+                .as_ref()
+                .map(|client| make_writer(config, client))
+                .transpose()?;
+            let mut gate_error = None;
+            let report = apply_integrated_reviewed(
+                clients.input(config, notion_writer.as_ref())?,
+                hash,
+                |_, preview| {
+                    if matches!(action, Action::Recover(_))
+                        && preview.phase != IntegratedPhase::Recovery
+                    {
+                        gate_error = Some(Failure::blocked("recovery_phase_required"));
+                        return None;
+                    }
+                    match approval::status(config) {
+                        Ok(approvals) => {
+                            let scopes = approval::authorized(&approvals);
+                            if preview
+                                .required_scopes
+                                .iter()
+                                .any(|scope| approvals[scope] == ApprovalStatus::Stale)
+                            {
+                                gate_error = Some(Failure::blocked("approval_stale"));
+                            }
+                            Some(scopes)
+                        }
+                        Err(error) => {
+                            gate_error = Some(error);
+                            None
+                        }
+                    }
+                },
+            );
+            Ok(apply_output(&report, gate_error.as_ref()))
         }
-        Action::RegisterToken | Action::RegisterReader => {
-            unreachable!("registration handled separately")
+        Action::RegisterToken
+        | Action::RegisterReader
+        | Action::RegisterWriter
+        | Action::Human(_) => {
+            unreachable!("handled by the CLI before dispatch")
         }
     }
 }
 
-fn require_approval(config: &Settings) -> Result<(), Failure> {
-    match approval::status(config)? {
-        ApprovalStatus::Current => Ok(()),
-        ApprovalStatus::Missing => Err(Failure::blocked("approval_missing")),
-        ApprovalStatus::Stale => Err(Failure::blocked("approval_stale")),
-    }
-}
-
-fn confirm_writes(config: &Settings) -> bool {
+fn confirm_writes(config: &Settings, scope: ApprovalScope) -> bool {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return false;
     }
     eprintln!(
-        "Enable Todoist item_add/item_update for Notion {} and Todoist {}/{}? Create limit {}, update limit {}, due clearing {}. Type ENABLE to confirm.",
+        "Enable {:?} for Notion {} (Reader {}, Completion Writer {}) and Todoist {}/{}? Limits create {}, update {}, complete Todoist {}, complete Notion {}. Due clearing {}. Type ENABLE to confirm.",
+        scope,
         config.target.notion_data_source_id,
+        config.reader_bot_id.as_deref().unwrap_or("unconfigured"),
+        config
+            .completion_writer
+            .as_ref()
+            .map_or("unconfigured", |writer| writer.writer_bot_id.as_str()),
         config.target.todoist_account_id,
         config.target.todoist_project_id,
         config.limits.create,
         config.limits.update,
+        config.completion_limits.to_todoist,
+        config.completion_limits.to_notion,
         if config.mapping.allow_due_clear {
             "allowed"
         } else {
@@ -296,72 +580,121 @@ fn confirm_writes(config: &Settings) -> bool {
     io::stdin().read_line(&mut confirmation).is_ok() && confirmation.trim_end() == "ENABLE"
 }
 
-fn diagnostics(plan: &SyncPlan, preview: &Preview) -> BTreeMap<String, usize> {
-    let mut counts = BTreeMap::new();
-    let mut add = |value: Value| {
-        let code = match value {
-            Value::String(code) => Some(code),
-            Value::Object(object) => object.into_iter().next().map(|(key, _)| key),
-            _ => None,
+fn preview_output(
+    preview: &IntegratedPreview,
+    config: &Settings,
+    detail: bool,
+    writer_error: Option<&str>,
+) -> Result<Value, Failure> {
+    let approvals = approval::status(config)?;
+    let missing: Vec<_> = preview
+        .required_scopes
+        .iter()
+        .filter(|scope| approvals[scope] != ApprovalStatus::Current)
+        .collect();
+    let mut counts = BTreeMap::<&str, usize>::from([
+        ("create", 0),
+        ("update", 0),
+        ("complete_todoist", 0),
+        ("complete_notion", 0),
+        ("initialize_baseline", 0),
+        ("update_baseline", 0),
+        ("recover", 0),
+        ("unchanged", 0),
+        ("skipped", 0),
+        ("held", 0),
+        ("held_fields", 0),
+    ]);
+    let mut pending = BTreeMap::new();
+    let mut baselines = BTreeMap::new();
+    let mut held = Vec::new();
+    for entry in &preview.plan.entries {
+        let kind = match &entry.action {
+            IntegratedAction::CreateTodoist(_) => "create",
+            IntegratedAction::UpdateTodoist(_) => "update",
+            IntegratedAction::CompleteTodoist(_) => "complete_todoist",
+            IntegratedAction::CompleteNotion { .. } => "complete_notion",
+            IntegratedAction::InitializeBaseline(_) => "initialize_baseline",
+            IntegratedAction::UpdateBaseline(_) => "update_baseline",
+            IntegratedAction::Recover(intent) => {
+                *pending.entry(intent.state).or_insert(0) += 1;
+                "recover"
+            }
+            IntegratedAction::Unchanged => "unchanged",
+            IntegratedAction::Skipped(_) => "skipped",
+            IntegratedAction::Held(reason) => {
+                held.push(json!({"page_id":entry.page_id,"reason":reason}));
+                "held"
+            }
         };
-        if let Some(code) = code {
-            *counts.entry(code).or_insert(0) += 1;
-        }
-    };
-    for entry in &plan.entries {
-        match &entry.action {
-            PlanAction::Held(reason) => add(json!(reason)),
-            PlanAction::Skipped(reason) => add(json!(reason)),
-            _ => {}
-        }
-        for field in &entry.held_fields {
-            add(json!(&field.reason));
-        }
-    }
-    for operation in &preview.recovery {
-        if let RecoveryDecision::Hold(reason) = operation.decision {
-            add(json!(reason));
-        }
-    }
-    counts
-}
-
-fn preview_output(preview: &Preview, config: &Settings, detail: bool) -> Value {
-    let mut recovery = BTreeMap::new();
-    for operation in &preview.recovery {
-        *recovery.entry(operation.intent.state()).or_insert(0) += 1;
+        *counts.entry(kind).or_insert(0) += 1;
+        *counts.entry("held_fields").or_insert(0) += entry.held_fields.len();
+        let baseline = match entry.baseline.as_ref().map(|baseline| baseline.state) {
+            Some(assignment_manager::todoist_sync::completion::CompletionState::Complete) => {
+                "complete"
+            }
+            Some(assignment_manager::todoist_sync::completion::CompletionState::Incomplete) => {
+                "incomplete"
+            }
+            None if entry.task_id.is_some() => "missing",
+            None => continue,
+        };
+        *baselines.entry(baseline).or_insert(0) += 1;
     }
     let mut output = json!({
-        "version":1, "status":"preview", "target":preview.plan.target, "phase":preview.phase,
-        "plan_hash":preview.hash, "plan_counts":preview.plan.counts, "limits":config.limits,
-        "active_tasks":preview.active_tasks, "project_capacity":preview.project_capacity,
-        "remaining_capacity":preview.project_capacity.saturating_sub(preview.active_tasks),
-        "phase_limit_errors":preview.exceeded_limits,
-        "new_plan_limit_errors":preview.plan.exceeded_limits,
-        "pending_by_state":recovery, "diagnostics":diagnostics(&preview.plan, preview),
-        "recovery_sends":preview.recovery.iter().filter(|row| matches!(row.decision, RecoveryDecision::Send(_))).count(),
-        "recovery_readbacks":preview.recovery.iter().filter(|row| row.decision == RecoveryDecision::Readback).count(),
+        "version":2,"status":"preview","target":preview.plan.target,"phase":preview.phase,
+        "plan_hash":preview.hash.as_str(),"plan_counts":counts,"limits":preview.plan.limits,"directions":config.directions,
+        "active_tasks":preview.plan.active_tasks,"project_capacity":preview.plan.project_capacity,
+        "remaining_capacity":preview.plan.project_capacity.saturating_sub(preview.plan.active_tasks),
+        "metadata_limit_errors":preview.plan.exceeded_metadata_limits,
+        "completion_limit_errors":preview.plan.exceeded_completion_limits,
+        "recovery_metadata_limit_errors":preview.recovery_metadata_limits,
+        "recovery_completion_limit_errors":preview.recovery_completion_limits,
+        "required_approvals":preview.required_scopes,"missing_approvals":missing,"approvals":approvals,
+        "pending_by_state":pending,"baselines":baselines,"held":held,"recovery":preview.recovery,
+        "selected_recovery":preview.selected_recovery,
+        "recovery_sends":preview.recovery.values().filter(|decision| matches!(decision,
+            RecoveryDisposition::Metadata(apply::RecoveryDecision::Send(_))
+            | RecoveryDisposition::Todoist(assignment_manager::todoist_sync::completion::TodoistRecoveryAction::FirstSend
+                | assignment_manager::todoist_sync::completion::TodoistRecoveryAction::Replay)
+            | RecoveryDisposition::Notion(assignment_manager::todoist_sync::completion::NotionRecoveryAction::FirstSend))).count(),
+        "can_apply":preview.within_limits() && missing.is_empty() && writer_error.is_none()
+            && (preview.phase != IntegratedPhase::Unchanged || counts["held"] == 0)
+            && (preview.phase != IntegratedPhase::Recovery || preview.selected_recovery.is_some()),
+        "notion_writer_error":writer_error,"completion_api_validation":"pending",
     });
     if detail {
         output["entries"] = json!(preview.plan.entries.iter().map(|entry| {
             let operation = match &entry.action {
-                PlanAction::Create(fields) => json!({"create":create_fields(fields)}),
-                PlanAction::Update(changes) => json!({"update":update_fields(changes)}),
+                IntegratedAction::CreateTodoist(fields) => json!({"create":create_fields(fields)}),
+                IntegratedAction::UpdateTodoist(changes) => json!({"update":update_fields(changes)}),
+                IntegratedAction::Recover(intent) => {
+                    let fields = match &intent.operation {
+                        RecoveryOperation::Metadata { intent, remote_task_id, .. } => {
+                            let operation = match intent {
+                                IntentOperation::Create { temp_id, fields } => json!({"create":create_fields(fields),"temp_id":temp_id}),
+                                IntentOperation::Update { task_id, changes } => json!({"update":update_fields(changes),"task_id":task_id}),
+                            };
+                            json!({"operation":operation,"remote_task_id":remote_task_id})
+                        }
+                        RecoveryOperation::Completion { intent, expectation, before, .. } => {
+                            json!({"operation":intent,"expectation":expectation,"before":before})
+                        }
+                    };
+                    json!({"recover":{"uuid":intent.uuid,"state":intent.state,"details":fields}})
+                }
                 other => json!(other),
             };
-            json!({"page_id":entry.page_id,"task_id":entry.task_id,"operation":operation,"held_fields":entry.held_fields})
+            json!({"page_id":entry.page_id,"task_id":entry.task_id,"operation":operation,
+                "baseline":entry.baseline,"notion":entry.notion,"todoist":entry.todoist,"held_fields":entry.held_fields})
         }).collect::<Vec<_>>());
-        output["recovery"] = json!(preview.recovery.iter().map(|row| {
-            let intent = &row.intent;
-            let operation = match intent.operation() {
-                IntentOperation::Create { temp_id, fields } => json!({"create":create_fields(fields),"temp_id":temp_id}),
-                IntentOperation::Update { task_id, changes } => json!({"update":update_fields(changes),"task_id":task_id}),
-            };
-            json!({"page_id":intent.page_id(),"uuid":intent.uuid(),"state":intent.state(),
-                   "decision":row.decision,"remote_task_id":intent.remote_task_id(),"operation":operation})
+        output["label_revocations"] = json!(preview.label_revocations.iter().map(|row| {
+            json!({"page_id":row.page_id,"task_id":row.task_id,
+                "before":row.before.iter().map(|label| visible_text(label)).collect::<Vec<_>>(),
+                "retained":row.retained.iter().map(|label| visible_text(label)).collect::<Vec<_>>()})
         }).collect::<Vec<_>>());
     }
-    output
+    Ok(output)
 }
 
 fn visible_text(value: &str) -> &str {
@@ -410,60 +743,59 @@ fn managed_line(value: &str) -> Option<&str> {
     })
 }
 
-fn apply_output(report: &ApplyReport, approval_error: Option<&Failure>) -> Response {
-    let counts = report.counts();
-    let failure = approval_error
-        .map(|failure| (failure.status, failure.code, failure.exit))
-        .or_else(|| {
-            report
-                .block
-                .as_ref()
-                .map(Failure::block)
-                .map(|f| (f.status, f.code, f.exit))
-        });
-    let (status, exit) = if let Some((status, _, exit)) = failure
-        && counts.sent == 0
-        && counts.confirmed == 0
-        && matches!(status, "blocked" | "busy")
-    {
-        (status, exit)
-    } else {
-        match report.status() {
-            RunStatus::Succeeded => ("succeeded", 0),
-            RunStatus::Unchanged => ("unchanged", 0),
-            RunStatus::Blocked => ("blocked", 2),
-            RunStatus::Partial => ("partial", 3),
-            RunStatus::Busy => ("busy", 4),
-            RunStatus::OutcomeUnknown => ("outcome_unknown", 5),
-            RunStatus::NeedsReview => ("needs_review", 6),
-            RunStatus::Failed => ("failed", 1),
-        }
+fn apply_output(report: &IntegratedApplyReport, gate_error: Option<&Failure>) -> Response {
+    use IntegratedStatus::*;
+    let failed = report.block.as_ref().map(Failure::integrated);
+    let failure = gate_error.or(failed.as_ref());
+    let count = |status| {
+        report
+            .operations
+            .iter()
+            .filter(|op| op.status == status)
+            .count()
     };
-    let mut operation_diagnostics = BTreeMap::new();
-    for operation in &report.operations {
-        let code = match operation.status {
-            OperationStatus::Deferred(reason) => {
-                json!(reason).as_str().unwrap_or("deferred").to_owned()
-            }
-            OperationStatus::ReadbackFailed(_) => "readback_failed".to_owned(),
-            OperationStatus::ReadbackMismatch => "readback_mismatch".to_owned(),
-            OperationStatus::StateFailed(_) => "state_save_failed".to_owned(),
-            _ => continue,
-        };
-        *operation_diagnostics.entry(code).or_insert(0) += 1;
-    }
+    let confirmed = count(Confirmed);
+    let unknown = count(OutcomeUnknown);
+    let remote_succeeded = report
+        .operations
+        .iter()
+        .filter(|op| op.remote_acknowledged)
+        .count();
+    let changed = confirmed + count(BaselineConfirmed) + count(LabelsRevoked);
+    let (status, exit) = if unknown != 0 {
+        ("outcome_unknown", 5)
+    } else if let Some(failure) = failure {
+        if changed != 0 || remote_succeeded != 0 {
+            ("partial", 3)
+        } else {
+            (failure.status, failure.exit)
+        }
+    } else if changed != 0 && count(Held) != 0 {
+        ("partial", 3)
+    } else if changed != 0 {
+        ("succeeded", 0)
+    } else if count(Held) != 0 {
+        ("needs_review", 6)
+    } else {
+        ("unchanged", 0)
+    };
+    let missing = match &report.block {
+        Some(IntegratedBlock::ApprovalMissing(scopes)) => Some(scopes),
+        _ => None,
+    };
     (
         exit,
         json!({
-            "version":1, "status":status, "error":failure.map(|(_,code,_)| code),
-            "repreview_required":report.repreview_required,
-            "operation_diagnostics":operation_diagnostics,
+            "version":2,"status":status,"error":failure.map(|failure| failure.code),
+            "phase":report.phase,"repreview_required":report.repreview_required,"missing_approvals":missing,
             "counts":{
-                "planned_create":report.planned_create, "planned_update":report.planned_update,
-                "sent":counts.sent, "remote_succeeded":counts.remote_succeeded, "confirmed":counts.confirmed,
-                "rejected":counts.rejected, "unknown":counts.unknown, "recovered":counts.recovered,
-                "held":counts.held, "held_fields":report.held_fields,
-            }
+                "executed":changed + count(Rejected) + unknown + count(ReadbackPending) + count(StateWriteFailed),
+                "confirmed":confirmed,"baseline_confirmed":report.operations.iter().filter(|op| op.baseline_confirmed).count(),
+                "remote_succeeded":remote_succeeded,"rejected":count(Rejected),"unknown":unknown,
+                "recovered":if report.phase == Some(IntegratedPhase::Recovery) { confirmed } else { 0 },
+                "held":count(Held),"not_executed":count(NotExecuted),"readback_pending":count(ReadbackPending),
+                "needs_review":count(Held) + count(ReadbackPending) + count(StateWriteFailed),
+            },"operations":report.operations,
         }),
     )
 }

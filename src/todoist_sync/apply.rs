@@ -29,7 +29,7 @@ mod reviewed;
 mod tests;
 pub use reviewed::{
     PlanHash, Preview, PreviewPhase, RecoveryDecision, RecoveryPreview, apply_reviewed,
-    policy_fingerprint, preview, verify_target,
+    policy_fingerprint, preview, verify_target, verify_target_parent,
 };
 
 #[derive(Clone, Copy)]
