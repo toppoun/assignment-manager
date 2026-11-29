@@ -525,7 +525,9 @@ fn links_are_scoped_to_the_notion_page_and_credentials_are_never_forwarded() {
         url(2),
         url(1).replace("www.notion.so", "www.notion.so.example.invalid"),
         url(1).replace("www.notion.so", "token@www.notion.so"),
+        url(1).replace("www.notion.so", "@www.notion.so"),
         url(1).replace("www.notion.so", "www.notion.so:8443"),
+        url(1).replace("www.notion.so/", "www.notion.so/extra/../"),
         format!("{}?token=synthetic", url(1)),
         format!("{}#token=synthetic", url(1)),
     ] {
@@ -542,6 +544,100 @@ fn links_are_scoped_to_the_notion_page_and_credentials_are_never_forwarded() {
         );
         assert!(!format!("{plan:?}").contains("token=synthetic"));
     }
+}
+
+#[test]
+fn notion_page_url_formats_produce_the_same_managed_link() {
+    let page_id = id(1);
+    let compact = page_id.replace('-', "");
+    let mut assignment = page(1, "Synthetic Assignment A");
+    for url in [
+        format!("https://app.notion.com/p/Synthetic-Assignment-A-{compact}"),
+        format!("https://app.notion.com/p/試験-課題-{compact}"),
+        format!("https://app.notion.com/p/{compact}"),
+        format!("https://app.notion.com/p/{page_id}"),
+        format!("https://notion.so:443/Synthetic-Assignment-A-{page_id}"),
+        format!("https://www.notion.so/SyntheticWorkspace/{compact}"),
+        format!("https://www.notion.so/{compact}"),
+    ] {
+        assignment.page_url = url;
+        assert_eq!(
+            super::mapping::page_link(&assignment),
+            Ok(link(1)),
+            "{}",
+            assignment.page_url
+        );
+    }
+}
+
+#[test]
+fn notion_app_page_urls_reject_invalid_authorities_paths_and_page_ids() {
+    let compact = id(1).replace('-', "");
+    let other = id(2).replace('-', "");
+    let mut assignment = page(1, "Synthetic Assignment A");
+    for url in [
+        format!("https://app.notion.com/p/Synthetic-Assignment-A-{other}"),
+        format!("https://app.notion.com/p/{other}"),
+        format!(
+            "https://app.notion.com/p/Synthetic-Assignment-A-{}g",
+            &compact[..31]
+        ),
+        format!("https://app.notion.com/p/Synthetic-Assignment-A-{compact}0"),
+        format!("https://app.notion.com/p/Synthetic-Assignment-A{compact}"),
+        format!("https://app.notion.com/p/-{compact}"),
+        format!("https://app.notion.com/{compact}"),
+        format!("https://app.notion.com/pages/{compact}"),
+        format!("https://app.notion.com/p/{compact}/"),
+        format!("https://app.notion.com/p/extra/{compact}"),
+        format!("https://app.notion.com/p//{compact}"),
+        format!("https://app.notion.com/p/extra/../{compact}"),
+        format!("https://app.notion.com/extra/%2e%2e/p/{compact}"),
+        format!("https://app.notion.com/p/Synthetic%2fAssignment-{compact}"),
+        format!("https://app.notion.com/p/Synthetic%5CAssignment-{compact}"),
+        format!("https://app.notion.com.example.invalid/p/{compact}"),
+        format!("https://workspace.app.notion.com/p/{compact}"),
+        format!("http://app.notion.com/p/{compact}"),
+        format!("https://synthetic:secret@app.notion.com/p/{compact}"),
+        format!("https://@app.notion.com/p/{compact}"),
+        format!("https://app.notion.com:8443/p/{compact}"),
+        format!("https://app.notion.com:/p/{compact}"),
+        format!("https://app.notion.com/p/{compact}?synthetic"),
+        format!("https://app.notion.com/p/{compact}#synthetic"),
+    ] {
+        assignment.page_url = url;
+        assert_eq!(
+            super::mapping::page_link(&assignment),
+            Err(FieldHoldReason::InvalidPageUrl),
+            "{}",
+            assignment.page_url
+        );
+    }
+}
+
+#[test]
+fn notion_app_page_url_keeps_existing_managed_description_ownership() {
+    let mut assignment = page(1, "元の課題");
+    assignment.page_url = format!(
+        "https://app.notion.com/p/Synthetic-Assignment-A-{}",
+        id(1).replace('-', "")
+    );
+    let app_link = format!("[Notionで開く]({})", assignment.page_url);
+    let mut scenario = Scenario::bound(assignment);
+    scenario.tasks[0].description = format!("手動の説明\r\n{}", link(1));
+    let plan = scenario.plan();
+    assert_eq!(plan.entries[0].action, PlanAction::Unchanged);
+    assert!(plan.entries[0].held_fields.is_empty());
+
+    // A new API URL is not evidence that a description line was issued by the sync.
+    scenario.state.bindings[0].managed.description_line = Some(app_link.clone());
+    scenario.tasks[0].description = app_link;
+    assert_eq!(
+        scenario.plan().entries[0].held_fields,
+        [held(
+            Field::Description,
+            FieldHoldReason::AmbiguousDescription
+        )]
+    );
 }
 
 #[test]

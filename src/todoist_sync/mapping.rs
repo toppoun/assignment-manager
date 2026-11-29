@@ -148,42 +148,73 @@ fn label_keys(labels: &BTreeSet<String>) -> BTreeSet<String> {
 }
 
 pub(super) fn page_link(page: &NotionAssignmentPage) -> Result<String, FieldHoldReason> {
-    if !matches_page_url(&page.page_url, &page.page_id) {
+    if !matches_page_url(&page.page_url, &page.page_id, true) {
         return Err(FieldHoldReason::InvalidPageUrl);
     }
     let compact_id = page.page_id.replace('-', "");
     Ok(format!("{LINK_PREFIX}https://www.notion.so/{compact_id})"))
 }
 
-fn matches_page_url(raw: &str, page_id: &str) -> bool {
-    if !raw.starts_with("https://")
-        || raw
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+fn matches_page_url(raw: &str, page_id: &str, from_api: bool) -> bool {
+    let Some((authority, path)) = raw
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    if raw
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
     {
         return false;
     }
     let Ok(url) = Url::parse(raw) else {
         return false;
     };
-    if !matches!(url.host_str(), Some("notion.so" | "www.notion.so"))
-        || url.port().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    // Check the original authority too, including empty userinfo and ports the parser removes.
+    if !authority
+        .strip_suffix(":443")
+        .unwrap_or(authority)
+        .eq_ignore_ascii_case(host)
         || url.query().is_some()
         || url.fragment().is_some()
     {
         return false;
     }
-    let Some(last) = url.path_segments().and_then(|mut parts| parts.next_back()) else {
+    let Some(mut parts) = url.path_segments() else {
         return false;
     };
+    // Reject empty and dot segments before accepting a path normalized by the parser.
+    let original_parts = path.split('/');
+    if original_parts.clone().any(str::is_empty) || original_parts.count() != parts.clone().count()
+    {
+        return false;
+    }
+    let Some(last) = parts.next_back() else {
+        return false;
+    };
+    match host {
+        "notion.so" | "www.notion.so" => {}
+        "app.notion.com" if from_api && parts.eq(["p"]) => {
+            if last
+                .as_bytes()
+                .windows(3)
+                .any(|part| part.eq_ignore_ascii_case(b"%2f") || part.eq_ignore_ascii_case(b"%5c"))
+            {
+                return false;
+            }
+        }
+        _ => return false,
+    }
     // A Notion page may be addressed by its ID alone or by a slug ending in the ID.
     [32, 36].into_iter().any(|size| {
         let Some(start) = last.len().checked_sub(size) else {
             return false;
         };
-        (start == 0 || last.as_bytes()[start - 1] == b'-')
+        (start == 0 || (start > 1 && last.as_bytes()[start - 1] == b'-'))
             && last
                 .get(start..)
                 .and_then(normalize_data_source_id)
@@ -195,7 +226,7 @@ fn matches_page_url(raw: &str, page_id: &str) -> bool {
 pub(super) fn is_page_link_line(line: &str, page_id: &str) -> bool {
     line.strip_prefix(LINK_PREFIX)
         .and_then(|value| value.strip_suffix(')'))
-        .is_some_and(|url| matches_page_url(url, page_id))
+        .is_some_and(|url| matches_page_url(url, page_id, false))
 }
 
 pub(super) fn description_change(

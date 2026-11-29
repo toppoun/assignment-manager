@@ -14,7 +14,7 @@ use crate::{
             CompletionSafetyVerifier, CompletionState, NotionCurrent, NotionObservation, Read,
         },
         integrated::{
-            ApprovalScope,
+            ApprovalScope, IntegratedAction,
             execution::{
                 IntegratedApplyInput, IntegratedApproval, IntegratedBlock, IntegratedPhase,
                 IntegratedPlanHash, IntegratedPreview, IntegratedStatus, RecoveryDisposition,
@@ -261,6 +261,32 @@ fn integrated_no_changes_measures_only_two_shared_captures() {
         assert_eq!(report.operations[0].status, IntegratedStatus::Unchanged);
         assert!(!report.repreview_required);
     });
+}
+
+#[test]
+fn integrated_preview_creates_a_candidate_from_a_notion_app_page_url() {
+    let case = Scenario::new();
+    let mut assignment = row(PAGE_A, "Synthetic Assignment A", false);
+    assignment["url"] = json!(format!(
+        "https://app.notion.com/p/Synthetic-Assignment-A-{}",
+        PAGE_A.replace('-', "")
+    ));
+    let mut script = Fixture::new(&case);
+    script.capture(&[assignment], &[]);
+    script.run((4, 3), |input| {
+        let preview = preview_integrated(input).unwrap();
+        assert_eq!(preview.phase, IntegratedPhase::NewWrites);
+        let [entry] = preview.plan.entries.as_slice() else {
+            panic!("expected one assignment in the plan");
+        };
+        assert_eq!(entry.page_id, PAGE_A);
+        assert!(entry.held_fields.is_empty());
+        let IntegratedAction::CreateTodoist(fields) = &entry.action else {
+            panic!("expected a Todoist creation candidate");
+        };
+        assert_eq!(fields.description, link(PAGE_A));
+    });
+    assert!(case.remote.lock().unwrap().commands.is_empty());
 }
 
 #[test]
