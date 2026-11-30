@@ -5,7 +5,7 @@
 ## 現在の状態（2026-11-30）
 
 - ブランチ `feature/notion-sync`。製品コードの基準は `d706e8680f8aea812edb3af8f58b201d361b9434`（`feat(todoist): guard backup restoration and safely cancel restores`）。その上に文書コミット `f4d62e9`（`docs: establish agent guidelines and development handoff`）がある。
-- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）は承認され、`c9ca4c2` でコミットした。Phase 3E-5C-3（外部変更・計画失効・競合保護の監査と試験の追加）は承認され、コミットした。**Phase 3E-5C は終了**。Windows へ移行して `8f699c2` で Phase 3E-5C-W（5C 全体の回帰検証）を実施し、失敗 0 だった（承認済み）。**Phase 3E-5C-W は完了**。コミットは `76a7e9b`。Phase 3E-5D（実環境の所有権保護）は 2026-11-30 に Windows で D0〜D6 と D8 を実施し、D7（不可逆操作）は実施していない。管理ラベル所有権の合成テストを追加した。授業ラベルの現行挙動は正式な仕様として採用した。5D は最終差分レビューを終えてコミットした。Phase 3E-5E は 5E-0（現状調査と計画、承認済み）の後、5E-1（[ベンチマーク基盤](#phase-3e-5e-1ベンチマーク基盤2026-11-30承認済み)）も承認され、[最終レビューと仕様確定](#phase-3e-5e-1-最終レビュー仕様確定コミット2026-11-30)を経てコミットした。5E-2 以降は未着手。
+- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）は承認され、`c9ca4c2` でコミットした。Phase 3E-5C-3（外部変更・計画失効・競合保護の監査と試験の追加）は承認され、コミットした。**Phase 3E-5C は終了**。Windows へ移行して `8f699c2` で Phase 3E-5C-W（5C 全体の回帰検証）を実施し、失敗 0 だった（承認済み）。**Phase 3E-5C-W は完了**。コミットは `76a7e9b`。Phase 3E-5D（実環境の所有権保護）は 2026-11-30 に Windows で D0〜D6 と D8 を実施し、D7（不可逆操作）は実施していない。管理ラベル所有権の合成テストを追加した。授業ラベルの現行挙動は正式な仕様として採用した。5D は最終差分レビューを終えてコミットした。Phase 3E-5E は 5E-0（現状調査と計画、承認済み）の後、5E-1（[ベンチマーク基盤](#phase-3e-5e-1ベンチマーク基盤2026-11-30承認済み)）も承認され、[最終レビューと仕様確定](#phase-3e-5e-1-最終レビュー仕様確定コミット2026-11-30)を経てコミットした。5E-2（[規模別性能測定](#phase-3e-5e-2-規模別性能測定2026-11-30承認済みコミット済み)）は r2 を正式な基準値として承認され、最終レビューを経てコミットした。
 - 現行の版: 計画ハッシュ `todoist-integrated-v5`、通常承認 `integrated-sync-v3`、復旧承認 `integrated-sync-v2`、Todoist StateStore schema v2。コードの定数（`src/todoist_sync/integrated.rs`、`src/todoist_sync/integrated/execution/preview.rs`、`src/todoist_sync/state.rs`）と一致することを確認済み。LMS 用 DB の schema v3（`src/persistence.rs`）は別物。
 
 ## 実装済み
@@ -891,3 +891,58 @@ Remove-Item Env:AM_BENCH, Env:AM_BENCH_SAMPLES
 - 5E-2 の着手の指示があること。
 - 条件は計画書 §6.8（通常規模は暖機 1・本測定 20、ストレスは暖機 1・本測定 5、通信遅延なし、release）。条件の JSON は §6.3 の項目で作る。完了意図の事前蓄積は未対応なので、5E-2 の条件に含めない。
 - 製品コードの変更、実 API へのアクセスはしない。
+
+## Phase 3E-5E-2 規模別性能測定（2026-11-30、承認済み・コミット済み）
+
+開始時は `feature/notion-sync`、HEAD `c804920`。commit、push はしていない。製品コードは変更していない。
+
+### 経過
+
+1. 最初の試走で、紐付け 1,000 件以上の条件に個別 GET の未到達が出て中断した。
+2. 合成サーバーを keep-alive にし、異常な試行を検出して集計から除くようにして本測定した（r1）。API 要求数の結果、keep-alive 対応、異常検出は承認済み。未到達の直接の仕組みは未確定として記録し、追加調査はしない。
+3. r1 の大規模条件の時間は合成サーバーの query の負荷が大半だったので、一覧の該当ページだけを複製するようにした。応答と最終状態は改善前とバイト単位で一致。
+4. 59 条件を再測定した（r2）。**r2 が最適化前の正式な基準値**（[性能調査と計画](TODOIST-PERFORMANCE-PLAN.md) §6.12、`docs/benchmarks/5e-2/results-r2.csv`）。
+
+### 結果
+
+全 2,931 段階が期待値と一致し、異常 0。要求数などの決定的な値は r1 と一致した。完了 5,000 の dry-run は r1 の 3.7 秒から 0.52 秒になった。サーバーの負荷は 2〜3 割残る。r2 の電源プランは「バランス」（r1 は「究極のパフォーマンス」）。時間を比べるときは条件をそろえる。
+
+### 検証
+
+Windows、`--locked --offline`。`cargo fmt --all --check`、`git diff --check`、両構成の Clippy は成功。`cargo test` は通常版 905 成功（lib 839、bin 40、cli 14、doctest 12）、全機能版 972 成功（lib 873、bin 67、cli 20、doctest 12）、失敗 0、各 1 ignored（`windows_saved_moodle_crl_offline`）。前回からの増加の各 2 件は一覧と外部変更の試験。Linux・macOS は未実行。
+
+### 未コミットの変更
+
+- テストコード: `todoist/tests.rs`、`bench.rs`、`bench/{data,runner,server,expect,server_tests}.rs`
+- 文書と条件: この文書、性能調査と計画、`docs/benchmarks/5e-2/`（`README.md`、`normal.json`、`stress.json`、`recheck.json`、`compare.json`、`summarize.py`、`results.csv`、`results-r2.csv`）。`server_tests.rs` の 1 件は条件ファイルを読むので、テストと条件ファイルは同じコミットに含める。
+
+### 最終レビュー（2026-12-01）
+
+指示により r2（`results-r2.csv`）を最適化前の正式な基準値とし、測定基盤の追加の高速化はしない。新規・未追跡ファイルを含む差分を確認した。**問題は見つからず、コードは直していない**（文書だけ追記）。
+
+| 観点 | 結果 |
+| --- | --- |
+| keep-alive の境界 | `Request::read_from` は同じ `BufReader` で 1 要求ずつ `Content-Length` だけ読む。`chunked` には対応しないが、製品の reqwest クライアントは本文に `Content-Length` を付けるので該当しない（`server_tests` の分割本体・連続要求で確認済み） |
+| `Connection: close` | 要求が close なら応答に `Connection: close` を付けて接続を終える。無応答の注入（status 0）も保持後に閉じる |
+| `WSAPoll` | 戻り値 0 は待機継続（停止・アイドル上限まで）、正（`POLLHUP`・`POLLERR` を含む）は読み取りへ進み、0 バイトかエラーなら終了、`SOCKET_ERROR`（-1）は終了。`windows-sys` の `Win32_Networking_WinSock` は既存の `cfg(windows)` 依存で、依存の追加はない |
+| 非 Windows | `wait_for_request` は常に true で、ブロッキング読み取りと `shutdown`・読み取りタイムアウトに頼る。**macOS・Linux では未実行で、コンパイルも未確認** |
+| 終了処理 | `Drop` で停止フラグ → 自己接続で accept を起こす → 各接続を `shutdown` して join。子プロセスは 30 分で打ち切り。自己接続が失敗すると join が戻らない理論上の窓がある（ループバックなので実害は小さい） |
+| ページング | 並び順のまま読み飛ばしてページを複製。0 件・割り切れる件数・1 件/ページを試験済み |
+| 状態変更後の応答 | キャッシュなし。外部変更が次の要求に現れ、確認済み計画が `PlanChanged` になる試験あり |
+| 障害注入 | `failed` キーによる再試行判定、`apply_first`・`after_write` は keep-alive でも同じ動作。障害のある条件は `expect` の対象外（`not_applicable`） |
+| 異常試行 | 期待値との不一致・パニックを `anomaly` に記録し、試行ごと集計から除き、最後に失敗させる |
+| API 回数 | `expect.rs` が §2 の式で段階ごとに照合。5E-2 の全条件が対象であることを試験で確認 |
+| テストビルド限定 | `bench` は `integrated/execution/tests.rs` の `#[path]` 経由で、`apply.rs` の `#[cfg(test)] mod tests` の配下 |
+| 秘密情報 | 実 ID・トークン・課題データなし（合成値、ループバックのみ） |
+
+測定記録の保全:
+
+- `results.csv`（r1）と `results-r2.csv`（r2）を保持。生ログから作り直した r2 の CSV はバイト単位で一致、r1 は共通 23 列が全行一致。生ログのハッシュは `docs/benchmarks/5e-2/README.md` の表と一致。
+- 生ログをリポジトリ外の `D:/am-bench-archive/5e-2/` に退避した（13 MB、`SHA256SUMS` 付き、既存ファイルなし）。`target/am-bench/` の原本も残している。生ログはコミットしない。
+- r1 と r2 の電源プラン・CPU 負荷・空きメモリの違いは README に記録した。測定回数（20／5）と seed（1）は同じ。
+
+文書だけの修正なので全回帰は再実行していない（直前の検証: 通常版 905 成功、全機能版 972 成功、各 1 件 ignored、59 条件 2,931 段階・異常 0）。
+
+### 次の工程
+
+- 5E-3（障害・運用負荷測定）。下記。
