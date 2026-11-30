@@ -154,12 +154,22 @@ assignment-manager --config .\todoist.synthetic.json sync todoist --recover --ex
 
 `state_journal_recovery_required` は、読み取り専用の `--status` や `--dry-run` では SQLite のロールバックができないことを示します。既存の `--disable-writes` で API 接続なしにローカル回復と承認解除ができます。`--apply` と `--recover` も SQLite が回復を要求した場合だけ Writer ロックの下で回復し、その後に通常のハッシュ・承認・復旧条件を確認します。DB と journal の保全、再試行条件、停止条件は復旧ガイドに従ってください。 [hot rollback journal からの復旧](TODOIST-STATE-RECOVERY.md#異常終了後に-hot-rollback-journal-が残った場合)
 
-1. 適用を止め、`--disable-writes` で承認を解除します。DB を開けない場合は全接続を停止した上で、承認ファイルを隔離します。
-2. [バックアップ・復旧手順](TODOIST-STATE-RECOVERY.md) に沿い、別ディレクトリで復元を確認します。承認ファイルは復元対象から除外します。
-3. バックアップ以降の書き込みと UUID を照合します。未解決操作は元の意図を保持し、対象を確認しながら復旧します。
-4. 復元後に対象、承認範囲、上限を確認し、再承認とプレビューを行います。
+バックアップを復元する場合は、旧稼働先と定期実行を停止し、稼働 DB と復元元の接続を閉じます。次のコマンドは承認解除を含むローカル操作です。パスはコマンドの作業ディレクトリを基準に指定できます。
 
-同じパスへの上書きで OS が作成時刻を保持する場合があります。作成時刻から DB の巻き戻りを完全には検出できないため、復元前後の承認の取り扱いを手順に含めます。Writer 排他の範囲は1稼働 StateStore です。
+```powershell
+assignment-manager --config .\todoist.synthetic.json sync todoist --begin-restore
+assignment-manager --config .\todoist.synthetic.json sync todoist --begin-restore --from .\backup\todoist-state.sqlite3
+assignment-manager --config .\todoist.synthetic.json sync todoist --status --human
+```
+
+`--from` 付きの実行だけでも、停止記録の永続化、承認解除、DB 差し替えの順で行います。停止中は `status`・意図調査・プレビューに `restore_stop` と `can_apply: false` が表示されます。`apply`、`recover`、承認発行、初期化、移行を拒否し、`disable-writes` でも停止は保持します。承認ファイルや停止記録をバックアップから復元しないでください。元の稼働 DB に戻す場合は、定期同期を停止したまま次を実行します。
+
+```powershell
+assignment-manager --config .\todoist.synthetic.json sync todoist --cancel-restore
+```
+
+元 DB の検証・差し替え・承認解除が済み、停止が解除されると `restore_cancelled` と `repreview_required: true` を返します。復帰後は新しいプレビューと必要な承認を用意してください。古いバックアップを使い続ける場合は、バックアップより後の独立した証跡が必要なので停止を維持します。 [管理された復元と保護範囲](TODOIST-STATE-RECOVERY.md#管理されたバックアップ復元)
+
 
 ## Phase 3E の準備
 

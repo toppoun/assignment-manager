@@ -1061,7 +1061,7 @@ fn execute(args: Arguments) -> Result<u8, CliError> {
     if args.command == Command::Help {
         println!("{USAGE}");
         println!(
-            "Todoist: --config PATH sync todoist <--initialize | --migrate-state | --status [--intent UUID] | --dry-run [--show-plan] | --enable-writes [--scope SCOPE] | --disable-writes [--scope SCOPE] | (--apply | --recover) --expect-plan-hash HASH | --set-notion-reader> [--json | --human]\nScopes: metadata, complete-todoist, complete-notion, recover-metadata, recover-todoist, recover-notion\n--config PATH credentials set todoist|notion-completion-writer"
+            "Todoist: --config PATH sync todoist <--initialize | --migrate-state | --begin-restore [--from BACKUP] | --cancel-restore | --status [--intent UUID] | --dry-run [--show-plan] | --enable-writes [--scope SCOPE] | --disable-writes [--scope SCOPE] | (--apply | --recover) --expect-plan-hash HASH | --set-notion-reader> [--json | --human]\nScopes: metadata, complete-todoist, complete-notion, recover-metadata, recover-todoist, recover-notion\n--config PATH credentials set todoist|notion-completion-writer"
         );
         println!(
             "WebClass retained session: university-check webclass --authenticate --allow-university-read\nWebClass retained fetch: append --headless to the courses-only or course-id browser command"

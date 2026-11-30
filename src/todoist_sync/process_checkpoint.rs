@@ -13,6 +13,16 @@ pub(super) enum Checkpoint {
     BeforeReceipt,
     AfterReceipt,
     Confirmed,
+    RestoreStopSaved,
+    RestoreBeforeReplace,
+    RestoreAfterReplace,
+    RestoreValidating,
+    CancelBeforeReplace,
+    CancelAfterReplace,
+    CancelValidating,
+    CancelGrantsRevoked,
+    CancelBeforeRelease,
+    CancelAfterRelease,
 }
 
 thread_local! {

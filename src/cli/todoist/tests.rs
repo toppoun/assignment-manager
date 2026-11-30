@@ -3,6 +3,7 @@ use super::*;
 mod journal;
 #[cfg(feature = "synthetic-https-fixture")]
 mod loopback;
+pub(super) mod restore;
 
 const READER: &str = "00000000-0000-4000-8000-000000000010";
 const WRITER: &str = "00000000-0000-4000-8000-000000000011";

@@ -1401,3 +1401,141 @@ fn cli_needs_review_confirms_the_saved_update_without_writes() {
     );
     bridge.finish();
 }
+
+#[test]
+fn restore_stop_overrides_current_grants_and_both_old_and_fresh_plan_hashes() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = settings(&temp.path().join("synthetic.json"), &config_json());
+    let bridge = Bridge::start();
+    let clients = |config: &Settings| bridge.clients(config);
+    let plan = || {
+        run(Action::DryRun { detail: true }, &config, clients, no_prompt)
+            .unwrap()
+            .1
+    };
+    let hash_of =
+        |plan: &Value| IntegratedPlanHash::parse(plan["plan_hash"].as_str().unwrap()).unwrap();
+    create_bound(&bridge, &config);
+    run(
+        Action::Enable(ApprovalScope::MetadataRecovery),
+        &config,
+        clients,
+        |_| true,
+    )
+    .unwrap();
+    let granted = config.directory.join(approval::FILE_NAME);
+    let saved_grants = fs::read(&granted).unwrap();
+    let db = database(&config);
+    let created = fs::metadata(&db).unwrap().created().unwrap();
+    let saved_db = fs::read(&db).unwrap();
+    let confirmed_uuid = bridge.remote.lock().unwrap().commands[0]["uuid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bridge.remote.lock().unwrap().title = Some("後から更新した課題".into());
+    let old_plan = plan();
+    assert_eq!(old_plan["can_apply"], true);
+    let (code, update) = run(
+        Action::Apply(hash_of(&old_plan)),
+        &config,
+        clients,
+        no_prompt,
+    )
+    .unwrap();
+    assert_eq!(code, 0, "{update}");
+    assert_eq!(bridge.remote.lock().unwrap().commands.len(), 2);
+    run(
+        Action::BeginRestore(None),
+        &config,
+        no_credentials,
+        no_prompt,
+    )
+    .unwrap();
+    assert!(!granted.exists());
+    // Failure model from the restore investigation: the operator overwrites
+    // the existing inode and leaves its valid approvals in place.
+    fs::write(&db, &saved_db).unwrap();
+    fs::write(&granted, saved_grants).unwrap();
+    assert_eq!(fs::metadata(&db).unwrap().created().unwrap(), created);
+    let (_, status) = run(Action::Status, &config, no_credentials, no_prompt).unwrap();
+    assert_eq!(status["approvals"]["metadata_write"], "current");
+    assert_eq!(status["approvals"]["metadata_recovery"], "current");
+    assert_eq!(status["restore_stop"], "restore_pending");
+    let (_, intent) = run(
+        Action::InspectIntent(confirmed_uuid),
+        &config,
+        no_credentials,
+        no_prompt,
+    )
+    .unwrap();
+    assert_eq!(intent["intent"]["state"], "confirmed");
+    assert_eq!(intent["restore_stop"], "restore_pending");
+    let fresh = plan();
+    assert_eq!(fresh["status"], "preview");
+    assert!(fresh["entries"].is_array());
+    assert_eq!(fresh["can_apply"], false);
+    assert_eq!(fresh["restore_stop"], "restore_pending");
+    for hash in [hash_of(&old_plan), hash_of(&fresh)] {
+        for action in [Action::Apply(hash.clone()), Action::Recover(hash)] {
+            assert_eq!(
+                run(action, &config, no_credentials, no_prompt)
+                    .unwrap_err()
+                    .code,
+                "restore_pending"
+            );
+        }
+    }
+    assert_eq!(fs::read(&db).unwrap(), saved_db);
+    assert_eq!(bridge.remote.lock().unwrap().commands.len(), 2);
+    bridge.finish();
+}
+
+#[test]
+fn cancel_restore_requires_a_new_preview_and_approval_without_sending() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = settings(&temp.path().join("synthetic.json"), &config_json());
+    let bridge = Bridge::start();
+    let clients = |config: &Settings| bridge.clients(config);
+    create_bound(&bridge, &config);
+    let plan = || {
+        run(Action::DryRun { detail: true }, &config, clients, no_prompt)
+            .unwrap()
+            .1
+    };
+    let hash_of =
+        |plan: &Value| IntegratedPlanHash::parse(plan["plan_hash"].as_str().unwrap()).unwrap();
+    bridge.remote.lock().unwrap().title = Some("元DBに戻った後の更新".into());
+    let previously_approved = plan();
+    assert_eq!(previously_approved["can_apply"], true);
+    run(
+        Action::BeginRestore(None),
+        &config,
+        no_credentials,
+        no_prompt,
+    )
+    .unwrap();
+    let pending_plan = plan();
+    assert_eq!(pending_plan["can_apply"], false);
+    let (code, result) = run(Action::CancelRestore, &config, no_credentials, no_prompt).unwrap();
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["repreview_required"], true);
+    let fresh = plan();
+    assert_eq!(fresh["can_apply"], false);
+    let (_, report) = run(Action::Apply(hash_of(&fresh)), &config, clients, no_prompt).unwrap();
+    assert_eq!(report["error"], "approval_missing");
+
+    run(
+        Action::Enable(ApprovalScope::MetadataWrite),
+        &config,
+        clients,
+        |_| true,
+    )
+    .unwrap();
+    for stale in [previously_approved, pending_plan] {
+        let (_, report) = run(Action::Apply(hash_of(&stale)), &config, clients, no_prompt).unwrap();
+        assert_eq!(report["error"], "plan_hash_mismatch");
+    }
+    assert_eq!(plan()["can_apply"], true);
+    assert_eq!(bridge.remote.lock().unwrap().commands.len(), 1);
+    bridge.finish();
+}

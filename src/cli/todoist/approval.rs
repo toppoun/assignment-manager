@@ -21,8 +21,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{Failure, Settings};
 
-pub(super) const FILE_NAME: &str = "todoist-write-approval.v2.json";
-pub(super) const LEGACY_FILE: &str = "todoist-write-approval.v1.json";
+pub(super) use assignment_manager::todoist_sync::state::{
+    LEGACY_APPROVAL_FILE as LEGACY_FILE, WRITE_APPROVAL_FILE as FILE_NAME,
+};
 
 pub(super) const SCOPES: [ApprovalScope; 6] = [
     ApprovalScope::MetadataWrite,
@@ -256,14 +257,8 @@ pub(super) fn enable(
     save(config, &file)
 }
 
-pub(super) fn disable(
-    config: &Settings,
-    writer: &StateWriter,
-    scope: Option<ApprovalScope>,
-) -> Result<(), Failure> {
-    if writer.read().target() != &config.target {
-        return Err(Failure::blocked("scope_mismatch"));
-    }
+/// Call while holding the Writer lock, including during a managed restore.
+pub(super) fn disable(config: &Settings, scope: Option<ApprovalScope>) -> Result<(), Failure> {
     if let Some(scope) = scope {
         match load(config)? {
             Stored::Current(mut file) => {
@@ -276,7 +271,18 @@ pub(super) fn disable(
             Stored::Stale => return Err(Failure::blocked("approval_revoke_all_required")),
         }
     }
-    match fs::remove_file(path(&config.directory, FILE_NAME)?) {
+    remove(config, FILE_NAME)
+}
+
+pub(super) fn revoke_for_restore(config: &Settings) -> Result<(), Failure> {
+    disable(config, None)?;
+    #[cfg(test)]
+    super::tests::restore::approval_revocation_checkpoint();
+    remove(config, LEGACY_FILE)
+}
+
+fn remove(config: &Settings, filename: &str) -> Result<(), Failure> {
+    match fs::remove_file(path(&config.directory, filename)?) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(Failure::failed("approval_disable_failed")),

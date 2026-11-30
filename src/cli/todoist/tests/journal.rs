@@ -26,7 +26,7 @@ pub(super) fn database(config: &Settings) -> PathBuf {
     config.directory.join(DATABASE_NAME)
 }
 
-struct ChildGuard(Child);
+pub(super) struct ChildGuard(Child);
 
 impl ChildGuard {
     fn wait_with_stdin_open(&mut self) -> std::io::Result<ExitStatus> {
@@ -35,6 +35,18 @@ impl ChildGuard {
         let status = self.0.wait();
         drop(stdin);
         status
+    }
+
+    pub(super) fn kill_and_check(&mut self) {
+        self.0.kill().unwrap();
+        let status = self.wait_with_stdin_open().unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "{status}");
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(!status.success(), "{status}");
     }
 }
 
@@ -50,41 +62,42 @@ fn pause_child(config: &Settings, instruction: &str) -> (ChildGuard, tempfile::T
     let sql_path = control.path().join("pending.sql");
     fs::write(&sql_path, instruction).unwrap();
     let name = concat!(module_path!(), "::journal_spill_child");
+    let child = pause_test_child(
+        name.split_once("::").unwrap().1,
+        CHILD_ENV,
+        &sql_path,
+        &control.path().join("flushed"),
+    );
+    (child, control)
+}
+
+pub(super) fn pause_test_child(
+    name: &str,
+    variable: &str,
+    value: &Path,
+    marker: &Path,
+) -> ChildGuard {
     let mut child = ChildGuard(
         Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
-            .env(CHILD_ENV, sql_path)
+            .args(["--exact", name, "--nocapture"])
+            .env(variable, value)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
     );
     let start = Instant::now();
-    while !control.path().join("flushed").is_file() {
-        assert!(
-            child.0.try_wait().unwrap().is_none(),
-            "journal child exited early"
-        );
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "journal child timed out"
-        );
+    while !marker.is_file() {
+        assert!(child.0.try_wait().unwrap().is_none(), "child exited early");
+        assert!(start.elapsed() < Duration::from_secs(10), "child timed out");
         thread::sleep(Duration::from_millis(5));
     }
-    (child, control)
+    child
 }
 
 pub(super) fn interrupt_sql(config: &Settings, sql: &str) {
     let (mut child, _control) = pause_child(config, sql);
-    child.0.kill().unwrap();
-    let status = child.wait_with_stdin_open().unwrap();
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status}");
-    }
-    #[cfg(not(target_os = "macos"))]
-    assert!(!status.success(), "{status}");
+    child.kill_and_check();
     assert!(fs::metadata(journal_path(config)).unwrap().len() > 512);
     let conn =
         Connection::open_with_flags(database(config), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();

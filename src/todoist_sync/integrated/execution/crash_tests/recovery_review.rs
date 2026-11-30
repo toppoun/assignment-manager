@@ -18,6 +18,9 @@ use super::*;
 #[path = "isolation_tests.rs"]
 mod isolation_tests;
 
+#[path = "restore_tests.rs"]
+mod restore_tests;
+
 const EXTRA: &str = "00000000-0000-4000-8000-000000000008";
 const HEALTHY: &str = "00000000-0000-4000-8000-000000000009";
 const NORMAL: IntegratedLimits = IntegratedLimits {

@@ -117,6 +117,8 @@ pub struct Revocation {
 #[derive(PartialEq, Eq, Serialize)]
 pub(super) struct Identity {
     database: (PathBuf, SystemTime),
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore_cancellation: Option<String>,
     policy: String,
     notion_reader: String,
     pub(super) notion_parent: String,
@@ -490,6 +492,8 @@ fn read_identity(
     }
     Ok(Identity {
         database: (path, created),
+        restore_cancellation: StateStore::last_restore_cancellation(metadata.state_directory)
+            .map_err(IntegratedBlock::State)?,
         policy,
         notion_reader,
         notion_parent: shared.notion_parent.clone(),

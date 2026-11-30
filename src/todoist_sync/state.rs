@@ -6,6 +6,7 @@
 mod completion;
 mod inspection;
 mod intent;
+mod restore;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +38,8 @@ pub use intent::{
     FirstSend, FirstSendRejection, IntentOperation, IntentRecord, IntentState, ReplayEligibility,
 };
 
+pub use restore::{LEGACY_APPROVAL_FILE, RestoreGuard, RestoreStatus, WRITE_APPROVAL_FILE};
+
 const APPLICATION_ID: i32 = 0x414d5453; // AMTS
 const LEGACY_SCHEMA_VERSION: i32 = 1;
 const SCHEMA_VERSION: i32 = 2;
@@ -64,6 +67,16 @@ pub enum StateError {
     IntentNotFound,
     InvalidTransition,
     ReadbackMismatch,
+    RestorePending,
+    RestoreStopInvalid,
+    RestoreStopScopeMismatch,
+    RestoreStopSaveFailed,
+    RestoreSidecarPresent,
+    NoRestoreStop,
+    RestoreOriginalMissing,
+    RestoreOriginalUnverified,
+    RestoreApprovalRevokeFailed,
+    RestoreStopReleaseFailed,
 }
 
 impl fmt::Display for StateError {
@@ -78,6 +91,7 @@ impl Error for StateError {}
 pub struct StateStore {
     conn: Connection,
     target: SyncTarget,
+    _restore_read_lock: Option<File>,
 }
 
 /// The writer holds the directory's OS lock until it and its connection drop.
@@ -124,10 +138,9 @@ impl StoreSummary {
 impl StateStore {
     /// Inspect a known schema and its target without migrating or opening a writer.
     pub fn inspect_version(directory: &Path, target: &SyncTarget) -> Result<i32, StateError> {
-        let conn = open_connection(directory, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let version = schema_version(&conn)?;
-        validate_store(&conn, &normalized_target(target)?, version)?;
-        Ok(version)
+        let target = normalized_target(target)?;
+        let _lock = restore::inspection_lock(directory, &target)?;
+        inspect_version_locked(directory, &target)
     }
 
     /// Explicitly publish a new database. An existing file is always refused.
@@ -137,17 +150,26 @@ impl StateStore {
 
     /// Open a preview connection without creating a database or a lock file.
     pub fn open_read_only(directory: &Path, target: &SyncTarget) -> Result<Self, StateError> {
-        open_current(
-            directory,
-            normalized_target(target)?,
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
+        let target = normalized_target(target)?;
+        let mut lock = restore::inspection_lock(directory, &target)?;
+        let mut store = open_current(directory, target.clone(), OpenFlags::SQLITE_OPEN_READ_ONLY);
+        if lock.is_none() {
+            // If a restore started during the open, discard the old connection.
+            lock = restore::inspection_lock(directory, &target)?;
+            if lock.is_some() {
+                drop(store);
+                store = open_current(directory, target, OpenFlags::SQLITE_OPEN_READ_ONLY);
+            }
+        }
+        let mut store = store?;
+        store._restore_read_lock = lock;
+        Ok(store)
     }
 
     /// Open an initialized store exclusively for apply or recovery.
     pub fn open_writer(directory: &Path, target: &SyncTarget) -> Result<StateWriter, StateError> {
         let target = normalized_target(target)?;
-        let lock = lock_existing(directory)?;
+        let lock = lock_for_write(directory, &target)?;
         let store = open_current(directory, target, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         store
             .conn
@@ -160,7 +182,7 @@ impl StateStore {
     /// A valid v2 database is accepted without a schema change.
     pub fn migrate(directory: &Path, target: &SyncTarget) -> Result<(), StateError> {
         let target = normalized_target(target)?;
-        let _lock = lock_existing(directory)?;
+        let _lock = lock_for_write(directory, &target)?;
         let mut conn = open_connection(directory, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(sql_error)?;
@@ -346,6 +368,7 @@ fn initialize(
     let path = database_path(directory)?;
     fs::create_dir_all(directory).map_err(|_| StateError::Io)?;
     let _lock = acquire_lock(directory)?;
+    StateStore::check_restore_stop(directory, &target)?;
     if regular_file(&path)? {
         return Err(StateError::AlreadyInitialized);
     }
@@ -388,11 +411,14 @@ fn initialize(
     Ok(())
 }
 
-fn lock_existing(directory: &Path) -> Result<File, StateError> {
+fn lock_for_write(directory: &Path, target: &SyncTarget) -> Result<File, StateError> {
     if !regular_file(&database_path(directory)?)? {
+        StateStore::check_restore_stop(directory, target)?;
         return Err(StateError::MissingDatabase);
     }
-    acquire_lock(directory)
+    let lock = acquire_lock(directory)?;
+    StateStore::check_restore_stop(directory, target)?;
+    Ok(lock)
 }
 
 fn open_current(
@@ -406,16 +432,30 @@ fn open_current(
     if version == LEGACY_SCHEMA_VERSION {
         return Err(StateError::MigrationRequired);
     }
-    Ok(StateStore { conn, target })
+    Ok(StateStore {
+        conn,
+        target,
+        _restore_read_lock: None,
+    })
+}
+
+fn inspect_version_locked(directory: &Path, target: &SyncTarget) -> Result<i32, StateError> {
+    let conn = open_connection(directory, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let version = schema_version(&conn)?;
+    validate_store(&conn, target, version)?;
+    Ok(version)
 }
 
 fn open_connection(directory: &Path, flags: OpenFlags) -> Result<Connection, StateError> {
-    let path = database_path(directory)?;
-    if !regular_file(&path)? {
+    open_database(&database_path(directory)?, flags)
+}
+
+fn open_database(path: &Path, flags: OpenFlags) -> Result<Connection, StateError> {
+    if !regular_file(path)? {
         return Err(StateError::MissingDatabase);
     }
     let mut header = [0; 16];
-    File::open(&path)
+    File::open(path)
         .map_err(|_| StateError::Io)?
         .read_exact(&mut header)
         .map_err(|error| {
@@ -428,7 +468,7 @@ fn open_connection(directory: &Path, flags: OpenFlags) -> Result<Connection, Sta
     if &header != b"SQLite format 3\0" {
         return Err(StateError::InvalidDatabase);
     }
-    let conn = Connection::open_with_flags(&path, flags).map_err(sql_error)?;
+    let conn = Connection::open_with_flags(path, flags).map_err(sql_error)?;
     conn.busy_timeout(Duration::from_secs(2))
         .map_err(sql_error)?;
     conn.pragma_update(None, "trusted_schema", false)

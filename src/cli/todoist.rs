@@ -6,7 +6,7 @@ mod tests;
 use std::{
     collections::BTreeMap,
     io::{self, IsTerminal},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use assignment_manager::{
@@ -25,7 +25,7 @@ use assignment_manager::{
                 preview_integrated,
             },
         },
-        state::{InspectedOperation, IntentOperation, StateError, StateStore},
+        state::{InspectedOperation, IntentOperation, RestoreStatus, StateError, StateStore},
     },
 };
 use serde_json::{Value, json};
@@ -37,6 +37,8 @@ use super::{config::ConfigError, credentials};
 pub(super) enum Action {
     Initialize,
     Migrate,
+    BeginRestore(Option<PathBuf>),
+    CancelRestore,
     Status,
     InspectIntent(String),
     DryRun { detail: bool },
@@ -60,6 +62,11 @@ impl Action {
         let action = match words {
             ["--initialize"] => Self::Initialize,
             ["--migrate-state"] => Self::Migrate,
+            ["--begin-restore"] => Self::BeginRestore(None),
+            ["--cancel-restore"] => Self::CancelRestore,
+            ["--begin-restore", "--from", path] if !path.is_empty() => {
+                Self::BeginRestore(Some(PathBuf::from(path)))
+            }
             ["--status"] => Self::Status,
             ["--status", "--intent", uuid] => Self::InspectIntent((*uuid).into()),
             ["--dry-run"] => Self::DryRun { detail: false },
@@ -146,6 +153,18 @@ impl Failure {
                 code: "target_busy",
                 exit: 4,
             },
+            StateError::RestorePending => Self::blocked("restore_pending"),
+            StateError::RestoreStopInvalid => Self::blocked("restore_stop_invalid"),
+            StateError::RestoreStopScopeMismatch => Self::blocked("restore_stop_scope_mismatch"),
+            StateError::RestoreStopSaveFailed => Self::failed("restore_stop_save_failed"),
+            StateError::RestoreSidecarPresent => Self::blocked("restore_sidecar_present"),
+            StateError::NoRestoreStop => Self::blocked("restore_not_started"),
+            StateError::RestoreOriginalMissing => Self::blocked("restore_original_missing"),
+            StateError::RestoreOriginalUnverified => Self::blocked("restore_original_unverified"),
+            StateError::RestoreApprovalRevokeFailed => {
+                Self::failed("restore_approval_revoke_failed")
+            }
+            StateError::RestoreStopReleaseFailed => Self::failed("restore_stop_release_failed"),
             StateError::MissingDatabase => Self::blocked("state_missing"),
             StateError::JournalRecoveryRequired => Self::blocked("state_journal_recovery_required"),
             StateError::AlreadyInitialized => Self::blocked("already_initialized"),
@@ -372,6 +391,49 @@ fn run(
     writer_client: impl FnOnce(&Settings) -> Result<NotionClient, Failure>,
     confirm: impl FnOnce(&Settings, ApprovalScope) -> bool,
 ) -> Result<Response, Failure> {
+    if matches!(
+        action,
+        Action::Initialize
+            | Action::Migrate
+            | Action::Enable(_)
+            | Action::Apply(_)
+            | Action::Recover(_)
+    ) {
+        StateStore::check_restore_stop(&config.directory, &config.target)
+            .map_err(Failure::state)?;
+    }
+    let show_stop = matches!(
+        action,
+        Action::Status
+            | Action::InspectIntent(_)
+            | Action::DryRun { .. }
+            | Action::BeginRestore(_)
+            | Action::CancelRestore
+            | Action::Disable(_)
+    );
+    let result = run_action(action, config, clients, writer_client, confirm);
+    if show_stop {
+        let reason = match StateStore::restore_status(&config.directory, &config.target) {
+            RestoreStatus::Clear => return result,
+            RestoreStatus::Pending => "restore_pending",
+            RestoreStatus::Invalid => "restore_stop_invalid",
+            RestoreStatus::ScopeMismatch => "restore_stop_scope_mismatch",
+        };
+        let (exit, mut output) = result.unwrap_or_else(Failure::response);
+        output["restore_stop"] = json!(reason);
+        output["can_apply"] = json!(false);
+        return Ok((exit, output));
+    }
+    result
+}
+
+fn run_action(
+    action: Action,
+    config: &Settings,
+    clients: impl FnOnce(&Settings) -> Result<Clients, Failure>,
+    writer_client: impl FnOnce(&Settings) -> Result<NotionClient, Failure>,
+    confirm: impl FnOnce(&Settings, ApprovalScope) -> bool,
+) -> Result<Response, Failure> {
     let open_read_only = || StateStore::open_read_only(&config.directory, &config.target);
     let read = || open_read_only().map_err(Failure::state);
     let writer =
@@ -411,6 +473,35 @@ fn run(
                 "target":store.target(),"state_directory":config.directory,
                 "schema_before":before,"schema_version":2,"bindings":summary.bindings,
                 "pending":summary.pending(),"legacy_approval_ignored":approval::legacy_exists(config)?}),
+            ))
+        }
+        Action::BeginRestore(source) => {
+            let guard = StateStore::begin_restore(&config.directory, &config.target)
+                .map_err(Failure::state)?;
+            approval::revoke_for_restore(config)?;
+            if let Some(source) = &source {
+                let path = std::path::absolute(source)
+                    .map_err(|_| Failure::blocked("restore_source_invalid"))?;
+                guard.install_backup(&path).map_err(|error| match error {
+                    StateError::InvalidInput => Failure::blocked("restore_source_invalid"),
+                    error => Failure::state(error),
+                })?;
+            } else {
+                guard.preserve_original().map_err(Failure::state)?;
+            }
+            Ok((
+                0,
+                json!({"version":2,"status":"restore_pending","target":config.target,
+                    "database_replaced":source.is_some(),"can_apply":false}),
+            ))
+        }
+        Action::CancelRestore => {
+            StateStore::cancel_restore(&config.directory, &config.target)
+                .map_err(Failure::state)?;
+            Ok((
+                0,
+                json!({"version":2,"status":"restore_cancelled","target":config.target,
+                    "can_apply":false,"repreview_required":true}),
             ))
         }
         Action::Status => {
@@ -512,8 +603,10 @@ fn run(
             ))
         }
         Action::Disable(scope) => {
-            let writer = writer()?;
-            approval::disable(config, &writer, scope)?;
+            StateStore::with_approval_revocation(&config.directory, &config.target, || {
+                approval::disable(config, scope)
+            })
+            .map_err(Failure::state)??;
             Ok((
                 0,
                 json!({"version":2,"status":"write_approval_disabled","target":config.target,"scope":scope}),

@@ -1043,26 +1043,13 @@ fn cli_fixture_exercises_both_sources_and_never_changes_the_state_database() {
     }
 }
 
-#[test]
-fn todoist_intent_status_is_local_and_diagnoses_unavailable_state() {
-    use assignment_manager::{
-        todoist::{CommandOutcome, CommandResult, Task},
-        todoist_sync::{
-            CreateFields, SyncTarget,
-            state::{DATABASE_NAME, FirstSendRejection, IntentOperation, StateStore},
-        },
-    };
-    use serde_json::{Value, json};
+fn todoist_test_config() -> (
+    assignment_manager::todoist_sync::SyncTarget,
+    serde_json::Value,
+) {
+    use assignment_manager::todoist_sync::SyncTarget;
+    use serde_json::json;
 
-    const UUID: &str = "00000000-0000-4000-8000-000000000011";
-    const PAGE: &str = "00000000-0000-4000-8000-000000000012";
-    const TEMP: &str = "00000000-0000-4000-8000-000000000013";
-    const OTHER_UUID: &str = "00000000-0000-4000-8000-000000000014";
-    const OTHER_TEMP: &str = "00000000-0000-4000-8000-000000000015";
-    const PRIVATE: &str = "synthetic-private-task-title";
-    let temp = tempfile::tempdir().unwrap();
-    let config_path = test_home(&temp).join("synthetic.json");
-    let directory = test_home(&temp).join("todoist");
     let target = SyncTarget {
         notion_data_source_id: TARGET.into(),
         todoist_account_id: "SyntheticAccount".into(),
@@ -1078,6 +1065,30 @@ fn todoist_intent_status_is_local_and_diagnoses_unavailable_state() {
         "todoist_project_id":target.todoist_project_id,
         "state_directory":"todoist","limits":{"create":2,"update":2}
     });
+    (target, config)
+}
+
+#[test]
+fn todoist_intent_status_is_local_and_diagnoses_unavailable_state() {
+    use assignment_manager::{
+        todoist::{CommandOutcome, CommandResult, Task},
+        todoist_sync::{
+            CreateFields,
+            state::{DATABASE_NAME, FirstSendRejection, IntentOperation, StateStore},
+        },
+    };
+    use serde_json::{Value, json};
+
+    const UUID: &str = "00000000-0000-4000-8000-000000000011";
+    const PAGE: &str = "00000000-0000-4000-8000-000000000012";
+    const TEMP: &str = "00000000-0000-4000-8000-000000000013";
+    const OTHER_UUID: &str = "00000000-0000-4000-8000-000000000014";
+    const OTHER_TEMP: &str = "00000000-0000-4000-8000-000000000015";
+    const PRIVATE: &str = "synthetic-private-task-title";
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = test_home(&temp).join("synthetic.json");
+    let directory = test_home(&temp).join("todoist");
+    let (target, config) = todoist_test_config();
     let write =
         |config: &Value| fs::write(&config_path, serde_json::to_vec(config).unwrap()).unwrap();
     write(&config);
@@ -1217,4 +1228,82 @@ fn todoist_intent_status_is_local_and_diagnoses_unavailable_state() {
     drop(conn);
     fs::write(db, "corrupt fixture").unwrap();
     expect_error(UUID, 1, "state_invalid");
+}
+
+#[test]
+fn todoist_restore_stop_is_enforced_by_new_cli_processes() {
+    use assignment_manager::todoist_sync::state::{DATABASE_NAME, StateStore};
+    use serde_json::Value;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = test_home(&temp);
+    let (target, mut settings) = todoist_test_config();
+    let config = root.join("synthetic.json");
+    fs::write(&config, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let backup_dir = root.join("offline");
+    StateStore::initialize(&backup_dir, &target).unwrap();
+    let backup = backup_dir.join(DATABASE_NAME);
+    let execute = |args: &[&str]| {
+        let command = ["--config", config.to_str().unwrap(), "sync", "todoist"];
+        let output = call(&temp, &[command.as_slice(), args].concat());
+        assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+        (
+            output.status.code(),
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        )
+    };
+
+    let (code, prepared) = execute(&["--begin-restore"]);
+    assert_eq!(code, Some(0), "{prepared}");
+    assert_eq!(prepared["database_replaced"], false);
+    let (code, info) = execute(&["--status"]);
+    assert_eq!(code, Some(2), "{info}");
+    assert_eq!(info["error"], "state_missing");
+    assert_eq!(info["restore_stop"], "restore_pending");
+    let (code, restored) = execute(&["--begin-restore", "--from", backup.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{restored}");
+    assert_eq!(restored["database_replaced"], true);
+    let state_dir = root.join("todoist");
+    let database = state_dir.join(DATABASE_NAME);
+    let stop = state_dir.join("todoist-restore-stop.v1.json");
+    let content = fs::read(&database).unwrap();
+    let record = fs::read(&stop).unwrap();
+    let v5 = format!("todoist-integrated-v5:{}", "0".repeat(64));
+    for args in [
+        &["--apply", "--expect-plan-hash", &v5][..],
+        &["--recover", "--expect-plan-hash", &v5],
+        &["--enable-writes"],
+        &["--enable-writes", "--scope", "recover-metadata"],
+        &["--initialize"],
+        &["--migrate-state"],
+    ] {
+        let (code, out) = execute(args);
+        assert_eq!(code, Some(2), "{args:?}: {out}");
+        assert_eq!(out["error"], "restore_pending");
+    }
+    assert_eq!(execute(&["--disable-writes"]).0, Some(0));
+    assert_eq!(fs::read(&stop).unwrap(), record);
+    assert_eq!(fs::read(&database).unwrap(), content);
+    assert_eq!(fs::read(&backup).unwrap(), content);
+    let (code, missing) = execute(&["--cancel-restore"]);
+    assert_eq!(code, Some(2), "{missing}");
+    assert_eq!(missing["error"], "restore_original_missing");
+    assert_eq!(fs::read(&stop).unwrap(), record);
+
+    settings["state_directory"] = serde_json::json!("restorable");
+    fs::write(&config, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let restorable = root.join("restorable");
+    StateStore::initialize(&restorable, &target).unwrap();
+    let original = fs::read(restorable.join(DATABASE_NAME)).unwrap();
+    let (code, restored) = execute(&["--begin-restore", "--from", backup.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{restored}");
+    let (code, cancelled) = execute(&["--cancel-restore", "--json"]);
+    assert_eq!(code, Some(0), "{cancelled}");
+    assert_eq!(cancelled["status"], "restore_cancelled");
+    assert_eq!(cancelled["repreview_required"], true);
+    assert_eq!(fs::read(restorable.join(DATABASE_NAME)).unwrap(), original);
+    let (code, status) = execute(&["--status"]);
+    assert_eq!(code, Some(0), "{status}");
+    assert!(status.get("restore_stop").is_none());
+    assert_eq!(status["write_approval"], "missing");
 }

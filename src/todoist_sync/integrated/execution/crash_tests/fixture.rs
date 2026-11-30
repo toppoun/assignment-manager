@@ -49,6 +49,10 @@ pub(super) enum Action {
     Preview,
     ProbeReadOnly,
     OpenWriter,
+    Restore {
+        source: PathBuf,
+    },
+    CancelRestore,
     Apply {
         hash: String,
         scopes: BTreeSet<ApprovalScope>,
@@ -96,6 +100,15 @@ pub(super) fn run_child() {
         Action::OpenWriter => summarize(
             StateStore::open_writer(directory, &target).and_then(|writer| writer.read().summary()),
         ),
+        Action::Restore { source } => {
+            let result = StateStore::begin_restore(directory, &target)
+                .and_then(|guard| guard.install_backup(&source));
+            json!({"block": result.err().map(|error| format!("{error:?}"))})
+        }
+        Action::CancelRestore => {
+            let result = StateStore::cancel_restore(directory, &target);
+            json!({"block": result.err().map(|error| format!("{error:?}"))})
+        }
         Action::ProbeReadOnly => {
             let result = open_sqlite_read_only(&directory.join(DATABASE_NAME)).and_then(|conn| {
                 conn.pragma_query_value(None, "application_id", |row| row.get::<_, i32>(0))
@@ -282,6 +295,17 @@ impl Server {
         action: Action,
         stop: Option<Stop>,
     ) -> Value {
+        self.run_observing_checkpoint(case, directions, action, stop, || {})
+    }
+
+    pub(super) fn run_observing_checkpoint(
+        &self,
+        case: &Scenario,
+        directions: WriteDirections,
+        action: Action,
+        stop: Option<Stop>,
+        observe: impl FnOnce(),
+    ) -> Value {
         let run_dir = tempfile::tempdir_in(case.directory.path()).unwrap();
         let marker = run_dir.path().join("checkpoint");
         let before = self.log.lock().unwrap().requests.len();
@@ -309,6 +333,8 @@ impl Server {
             Action::Preview => "dry-run",
             Action::ProbeReadOnly => "read-only SQLite probe",
             Action::OpenWriter => "open-writer",
+            Action::Restore { .. } => "restore",
+            Action::CancelRestore => "cancel-restore",
             Action::Apply { recover: true, .. } => "recover",
             Action::Apply { .. } => "apply",
         };
@@ -340,6 +366,8 @@ impl Server {
                 child.exercise_database_fault(case, run_dir.path(), fault)
             }
             Some(_) => {
+                child.wait_at(&marker, label);
+                observe();
                 child.kill_at(&marker, label);
                 Value::Null
             }

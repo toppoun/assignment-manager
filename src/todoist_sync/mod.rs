@@ -23,7 +23,8 @@ use crate::{
 
 pub use plan::plan_sync;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SyncTarget {
     pub notion_data_source_id: String,
     pub todoist_account_id: String,
