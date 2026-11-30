@@ -5,7 +5,7 @@
 ## 現在の状態（2026-11-30）
 
 - ブランチ `feature/notion-sync`。製品コードの基準は `d706e8680f8aea812edb3af8f58b201d361b9434`（`feat(todoist): guard backup restoration and safely cancel restores`）。その上に文書コミット `f4d62e9`（`docs: establish agent guidelines and development handoff`）がある。
-- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）は承認され、`c9ca4c2` でコミットした。Phase 3E-5C-3（外部変更・計画失効・競合保護の監査と試験の追加）は承認され、コミットした。**Phase 3E-5C は終了**。次は Windows へ移行し、5C 全体の回帰検証を行ってから Phase 3E-5D の実環境検証へ進む。
+- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）は承認され、`c9ca4c2` でコミットした。Phase 3E-5C-3（外部変更・計画失効・競合保護の監査と試験の追加）は承認され、コミットした。**Phase 3E-5C は終了**。Windows へ移行して `8f699c2` で Phase 3E-5C-W（5C 全体の回帰検証）を実施し、失敗 0 だった（承認済み）。**Phase 3E-5C-W は完了**。次は Phase 3E-5D（実環境検証）で、準備（5D-0）から始める。実 API での検証は未着手。
 - 現行の版: 計画ハッシュ `todoist-integrated-v5`、通常承認 `integrated-sync-v3`、復旧承認 `integrated-sync-v2`、Todoist StateStore schema v2。コードの定数（`src/todoist_sync/integrated.rs`、`src/todoist_sync/integrated/execution/preview.rs`、`src/todoist_sync/state.rs`）と一致することを確認済み。LMS 用 DB の schema v3（`src/persistence.rs`）は別物。
 
 ## 実装済み
@@ -36,6 +36,7 @@ Notion スナップショット取得、Todoist API クライアント、メタ�
 | macOS 26（Apple M2、Rust 1.97.1） | 3E-5C-3（2026-11-30） | 既定並列の全回帰で通常版874成功・4件 ignored、全機能版932成功・4件 ignored、失敗0。新規の外部変更・承認の試験は各20回成功。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
 | macOS 26（Apple M2、Rust 1.97.1） | 3E-5C-2（2026-11-30） | 既定並列の全回帰で通常版869成功・4件 ignored、全機能版927成功・4件 ignored、失敗0（`tests/cli.rs`・doctest まで実行）。新規の競合試験は単独30回と、bin・`tests/cli.rs` 全体での10回反復がすべて成功。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
 | macOS 26（Apple M2、Rust 1.97.1） | 3E-5C-1B（2026-11-30） | 既定並列の全回帰3回で、通常版は867成功・4件 ignored、全機能版は921成功・4件 ignored。両構成とも毎回 lib・bin・`tests/cli.rs`・doctest まで実行され、失敗0。bin の既定並列40回は両構成とも全回成功。予期しない `Busy` 0件。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
+| Windows 11（x86_64 MSVC、Rust 1.97.1） | 3E-5C-W（2026-11-30、`8f699c2`） | 既定並列の全回帰で通常版867成功・1件 ignored、全機能版931成功・1件 ignored、失敗0。重点試験は4スレッドで両構成5回ずつ成功。予期しない `Busy` 0件。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
 | Windows 11（x86_64 MSVC、Rust 1.97.1） | 3E-5W（2026-11-30） | 通常版858件成功・1件 ignored、全機能版918件成功・1件 ignored、失敗0件。重点反復は両構成5回とも成功、`Busy` なし。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
 
 詳細は [TODOIST-STATE-RECOVERY.md の Phase 3E-5C 引き継ぎ](TODOIST-STATE-RECOVERY.md#phase-3e-5c-への-macos-並列テスト引き継ぎ) を参照する。
@@ -48,7 +49,7 @@ Notion スナップショット取得、Todoist API クライアント、メタ�
 
 | OS | 未検証 |
 | --- | --- |
-| Windows | 5C 関連の変更（5C-1B のテスト基盤、5C-2・5C-3 の試験）の全回帰（5C-W で実施予定）。既定並列の全件回帰の反復（3E-5W では各構成1回のみ）。`MoveFileExW` の書き抜きが電源断後に保たれるか、他プロセスが開いている稼働 DB の置換時の挙動（ウイルス対策・インデクサーによる共有違反を含む）。CLI バイナリ（`tests/cli.rs`）経由の Todoist 操作は重点反復の対象外 |
+| Windows | 既定並列の全件回帰の反復（3E-5W・5C-W とも各構成1回のみ）。spawn gate を外した再現（`AM_BUSY_REPRO_UNPROTECTED`）。実バイナリでの apply・recover の Writer 競合（全 OS 共通の制約）。`MoveFileExW` の書き抜きが電源断後に保たれるか、他プロセスが開いている稼働 DB の置換時の挙動（ウイルス対策・インデクサーによる共有違反を含む） |
 | macOS | `tests/cli.rs` の同じ機構による `Busy`（理論上あり得るが、単独実行15回と全回帰9回で再現なし、未対策） |
 | Linux | 全件回帰、復元・取り消し、強制終了、排他、5C 関連の変更 |
 | 全 OS | 物理的な電源断とストレージ媒体の永続性 |
@@ -62,7 +63,7 @@ Notion スナップショット取得、Todoist API クライアント、メタ�
 5C-1A〜5C-3 は macOS 上の Claude Code で実施した。5C-W は Windows で行い、macOS の結果だけで Windows を検証済みとしない。
 4. Phase 3E-5C-2：別プロセス間の CLI 排他（承認済み、`c9ca4c2`）
 5. Phase 3E-5C-3：外部変更・計画失効・競合保護（承認済み、コミット済み）。**Phase 3E-5C 終了**
-5a. **Phase 3E-5C-W**：Windows で 5C 全体の回帰検証。通常版・全機能版の全回帰、5C-1B のテスト基盤（lib のゲート、bin の範囲排他）、5C-2 の別プロセス競合試験（`contention`、`tests/cli.rs` の実バイナリ試験）、5C-3 の外部変更・承認試験。macOS の結果だけで完了としない
+5a. **Phase 3E-5C-W**：Windows で 5C 全体の回帰検証。通常版・全機能版の全回帰、5C-1B のテスト基盤（lib のゲート、bin の範囲排他）、5C-2 の別プロセス競合試験（`contention`、`tests/cli.rs` の実バイナリ試験）、5C-3 の外部変更・承認試験。macOS の結果だけで完了としない（承認済み、完了）
 6. Phase 3E-5D：実環境での所有権保護
 7. Phase 3E-5E：性能測定・API 要求数の改善
 8. Phase 3E-5F：最終レビュー
@@ -649,3 +650,71 @@ macOS 26、Apple M2、Rust 1.97.1。5C-2 を `c9ca4c2` でコミットした後�
 | `src/todoist_sync/integrated/execution/tests.rs` | 上のモジュールの登録 |
 | `src/cli/todoist/tests.rs` | 承認の束縛の試験1件 |
 | `docs/HANDOFF.md` | 5C-2 のコミット記録と 5C-3 の記録 |
+
+## Phase 3E-5C-W：Windows での 5C 全体の回帰検証（2026-11-30、承認済み）
+
+HEAD `8f699c2`（開始時の作業ツリーはクリーン）で実施した。製品コード・テストコードは変更していない。`--ignored`、実 API、実資格情報、`local/` には触れていない。対象は 3E-5W と同じく core の Rust 回帰だけ。
+
+### 実行環境
+
+Windows 11 Home 10.0.26200、`x86_64-pc-windows-msvc`、rustc・cargo 1.97.1、clippy 0.1.97、rustfmt 1.9.0。依存は既存のキャッシュで `--offline` 解決。ビルド先は 3E-5W と同じく `target/w5-default`（通常版）と `target/w5-all`（全機能版）に分けた。コマンドは Git Bash から実行した。
+
+### 静的チェックと全回帰
+
+`cargo fmt --all --check`、両構成の Clippy（`--all-targets -- -D warnings`）、`git diff --check`（作業ツリーと `d706e86..HEAD`）はすべて成功。全回帰は `cargo test --locked --offline`（全機能版は `--all-features`）を既定並列で各1回。
+
+| 対象 | 通常版 | 全機能版 | 3E-5W からの増分 |
+| --- | --- | --- | --- |
+| lib | 801成功・1件 ignored | 835成功・1件 ignored | +6／+6（再現試験1、外部変更5） |
+| bin | 40成功 | 64成功 | +1／+5（承認の束縛1、全機能版は `contention` 4） |
+| `tests/cli.rs` | 14成功 | 20成功 | +2／+2（実バイナリの競合試験と子の入口） |
+| doctest | 12成功 | 12成功 | 0 |
+| 合計 | **867成功・1件 ignored・失敗0** | **931成功・1件 ignored・失敗0** | +9／+13 |
+
+ignored は両構成とも `windows_moodle_tls::tests::windows_saved_moodle_crl_offline`。増分は macOS の 5B-3C-3（866／920）から 5C-3 の期待件数（875／933）への増分 +9／+13 と一致する。OS 間の件数差は、3E-5W に記した OS 別の `cfg` によると考えられる（1件単位の照合は未実施）。
+
+### 重点反復
+
+`--test-threads=4`、各構成5回。libtest の部分一致で、lib と bin は1回の `cargo test --lib --bins`、`tests/cli.rs` は別の `cargo test --test cli` で実行した。
+
+以下の略記を使う。`state::` は `todoist_sync::state::tests::`、`apply::` は `todoist_sync::apply::tests::`。
+
+| 区分 | フィルタ | 通常版（lib／bin／cli） | 全機能版（lib／bin／cli） |
+| --- | --- | --- | --- |
+| spawn gate | `writer_reopen_survives_concurrent_child_spawns` | 1／0／0 | 1／0／0 |
+| Writer lock | `state::process_lock_excludes_writers_but_allows_preview_and_releases_after_exit`、`state::hold_writer_in_child`、`state::failed_initialization_does_not_publish_a_partial_database`、`state::completion::only_explicit_migration_upgrades_v1_and_uses_the_writer_lock`、`apply::integrated_tests::integrated_apply_fails_before_network_when_a_distinct_process_holds_the_writer`、`apply::integrated_tests::integrated_lock_child`、`apply::approval_scope_and_store_failures_stop_before_any_send`、`apply::reviewed_preview_does_not_return_a_hash_on_incomplete_acquisition_and_detects_writer_contention`、`restore_stop_cannot_start_while_apply_or_recover_owns_the_writer`、`cli_approval_lock_and_apply_lock_exclude_each_other_and_changed_batch_stops`、`cli_hot_journal_respects_writer_held_by_another_process`、`restore_stop_serializes_with_an_approval_issuer` | 9／2／0 | 9／3／0 |
+| CLI プロセス間の競合 | `cli::todoist::tests::loopback::contention::`。`tests/cli.rs` は `todoist_cli_processes_are_refused_while_another_process_owns_the_writer`、`hold_todoist_writer_child`、`todoist_restore_stop_is_enforced_by_new_cli_processes`、`a_second_process_is_rejected_and_a_killed_process_releases_the_lock`、`hold_test_lock_child` | 0／0／5 | 0／4／5 |
+| 強制終了・ロック再取得 | `apply::integrated_tests::crash_tests::`、`cli::todoist::tests::journal::`、`restore_stop_survives_a_kill_between_revoking_the_two_approval_files` | 41／5／0 | 41／5／0 |
+| 外部変更 | `apply::integrated_tests::external_change_tests::` | 5／0／0 | 5／0／0 |
+| 計画ハッシュ不一致 | `integrated_plan_hash_changes_for_edits_and_authentication_without_touching_state`、`integrated_recovery_replay_window_changes_hash_without_creating_or_sending`、`integrated_remaining_set_rejects_both_a_changed_row_and_an_unapproved_new_row`、`reviewed_hash_mismatch_precedes_readback_and_any_local_ownership_changes`、`reviewed_matching_hash_applies_and_mismatched_source_sends_nothing`、`reviewed_pending_state_and_replay_expiration_change_the_hash_without_mutation` | 6／0／0 | 6／0／0 |
+| 承認失効 | `approvals_do_not_cover_changed_directions_limits_target_or_writer`、`scoped_approval_is_bound_to_policy_authentication_target_and_database`、`status_and_revocation_are_offline_and_legacy_approval_remains_stale`、`cli_only_requests_writer_when_needed_and_rejects_missing_or_wrong_writer`、`integrated_missing_scope_or_limit_blocks_the_whole_batch`、`integrated_review_policy_keeps_a_disabled_direction_held`、`reviewed_recovery_needs_approval_and_cannot_apply_the_background_plan`、`after_recovery_new_plan_requires_its_own_approval`、`project_becoming_public_or_shared_after_approval_stops_before_send` | 5／3／0 | 5／4／0 |
+
+上の区分に加えて `cli::todoist::tests::` 全体（bin）を指定した。区分の間には重複がある。重複を除いた実行件数は、通常版が lib 66・bin 23・cli 5（計94件）、全機能版が lib 66・bin 38・cli 5（計109件）。`hold_*`・`*_child` は子プロセスの入口で、件数に含む。
+
+| 構成 | 件数 | 1〜5回目 | 1回の所要時間 |
+| --- | ---: | --- | --- |
+| 通常版 | 94 | 5回とも成功、失敗0 | 約36秒 |
+| 全機能版 | 109 | 5回とも成功、失敗0 | 約54〜58秒 |
+
+### `Busy` の区別
+
+`AM_BUSY_DIAG` で lib の `Busy` を記録した。
+
+| 実行 | `flock` | `flock_shared` | SQLite（注入） | `flock_notion` | 計 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 全回帰・通常版 | 24 | 4 | 7 | 84 | 119 |
+| 全回帰・全機能版 | 24 | 4 | 7 | 86 | 121 |
+| 重点反復（両構成の各回） | 24 | 4 | 7 | 0 | 35 |
+
+- すべて成功した試験からの記録で、**予期しない `Busy` は0件**。重点反復は10回とも試験名ごとの内訳が同じだった。
+- `flock`・`flock_shared` は排他を検証する試験と、その子プロセス（`sync_process_child`）。SQLite は `sync_process_child` の COMMIT 失敗の注入（`DatabaseBusy`、拡張コード5）。
+- `flock_notion` は、Notion 側 `TargetLock` の保持中の再取得が `Busy` になることを試験が期待する箇所と、`webclass_browser` の Profile 排他試験。全機能版の +2 は feature 限定の Moodle trial 試験2件。
+- 総数は macOS の 5C-1B の記録（119件・121件）と同じ。
+- bin と `tests/cli.rs` は lib の `cfg(test)` が効かず記録が出ない。意図的な競合は、それを検証する試験の成功で確認した。
+
+### Windows 固有の問題と残存リスク
+
+- コンパイル・実行とも Windows 固有の問題は観測されなかった。終了後にテストプロセスは残っていない。
+- spawn gate の試験は成功したが、ゲートを外した対照は実行していない。この結果だけでは、Windows にゲートが必要かどうかは分からない。
+- 全回帰は各構成1回だけで、低頻度の競合がないことは保証しない。
+- 5C の残存リスク（条件付き更新の未確認、再照合後の競合窓、実バイナリの apply・recover の競合、別 StateStore・別マシンの排他なし、実 API 未検証）と、Linux 未検証は変わらない。
