@@ -944,6 +944,7 @@ fn recovery_selection_rejects_new_priority_lost_readback_and_incomplete_listing(
     let case = case(vec![row(PAGE_A, TITLE, false), row(SECOND, TITLE, false)]);
     let early = seed_task(&case, PAGE_A, 21, false);
     let later = seed_task(&case, SECOND, 22, false);
+    case.scenario.writer().require_review(&id(21)).unwrap();
     let hidden = case
         .scenario
         .remote
@@ -1071,6 +1072,111 @@ fn recovery_selection_requires_notion_readback_approval_ahead_of_approved_metada
         );
     });
     assert_eq!(pending_except(&case, ""), protected);
+    assert!(case.commands().is_empty());
+    assert!(case.server.patch_log().is_empty());
+}
+
+#[test]
+fn needs_review_requires_the_receipt_binding_and_exact_managed_fields() {
+    for (field, changed) in [
+        ("labels", json!(["外部ラベル"])),
+        ("description", json!("外部説明")),
+        ("project_id", json!("OtherProject")),
+        ("parent_id", json!("OtherParent")),
+        ("is_deleted", json!(true)),
+    ] {
+        let case = case(vec![row(PAGE_A, TITLE, false)]);
+        let task_id = seed_task(&case, PAGE_A, 21, false);
+        let uuid = id(21);
+        case.scenario.writer().require_review(&uuid).unwrap();
+        with_input(&case, NORMAL, |input| {
+            let good = preview_integrated(input).unwrap();
+            assert_eq!(good.selected_recovery.as_deref(), Some(PAGE_A));
+            case.scenario
+                .remote
+                .lock()
+                .unwrap()
+                .tasks
+                .get_mut(&task_id)
+                .unwrap()[field] = changed;
+            let report = apply_integrated(input, &approve(&good));
+            assert_eq!(report.block, Some(IntegratedBlock::PlanChanged), "{field}");
+            let next = preview_integrated(input).unwrap();
+            assert!(next.selected_recovery.is_none(), "{field}");
+            assert_eq!(
+                case.scenario.read().intent(&uuid).unwrap().state(),
+                IntentState::NeedsReview
+            );
+            assert!(case.binding(PAGE_A).unwrap().confirmed_at.is_none());
+        });
+        assert!(case.commands().is_empty());
+        assert!(case.server.patch_log().is_empty());
+    }
+
+    let case = case(vec![row(PAGE_A, TITLE, false)]);
+    seed_task(&case, PAGE_A, 21, false);
+    let uuid = id(21);
+    case.scenario.writer().require_review(&uuid).unwrap();
+    case.scenario
+        .connection()
+        .execute(
+            "UPDATE bindings SET task_id = 'OtherTask' WHERE page_id = ?1",
+            [PAGE_A],
+        )
+        .unwrap();
+    with_input(&case, NORMAL, |input| {
+        let preview = preview_integrated(input).unwrap();
+        assert!(preview.selected_recovery.is_none());
+        assert_eq!(
+            preview.recovery[PAGE_A],
+            RecoveryDisposition::Metadata(RecoveryDecision::Hold(RecoveryHold::ReadbackMismatch)),
+        );
+    });
+    assert_eq!(
+        case.scenario.read().intent(&uuid).unwrap().state(),
+        IntentState::NeedsReview
+    );
+    assert!(case.commands().is_empty());
+    assert!(case.server.patch_log().is_empty());
+}
+
+#[test]
+fn needs_review_readback_keeps_other_unresolved_intents_and_requires_a_fresh_plan() {
+    let case = case(vec![row(PAGE_A, TITLE, false), row(SECOND, TITLE, false)]);
+    let task_id = seed_task(&case, PAGE_A, 21, false);
+    let uuid = id(21);
+    case.scenario.writer().require_review(&uuid).unwrap();
+    save_metadata(
+        &case,
+        SECOND,
+        22,
+        create(SECOND, 22),
+        IntentState::NeedsReview,
+    );
+    let protected = pending_except(&case, PAGE_A);
+    with_input(&case, NORMAL, |input| {
+        let preview = preview_integrated(input).unwrap();
+        assert_eq!(preview.selected_recovery.as_deref(), Some(PAGE_A));
+        assert_eq!(
+            preview.recovery[SECOND],
+            RecoveryDisposition::Metadata(RecoveryDecision::Hold(RecoveryHold::ManualReview))
+        );
+        let report = apply_integrated(input, &approve(&preview));
+        assert_eq!(report.block, None);
+        assert!(report.repreview_required);
+        assert_eq!(report.operations[0].uuid.as_deref(), Some(uuid.as_str()));
+        let binding = case.binding(PAGE_A).unwrap();
+        let intent = case.scenario.read().intent(&uuid).unwrap();
+        assert_eq!(intent.state(), IntentState::Confirmed);
+        assert_eq!(binding.task_id, task_id);
+        assert_eq!(binding.managed.content.as_deref(), Some(TITLE));
+        assert_eq!(binding.confirmed_at, intent.confirmed_at());
+        assert_eq!(pending_except(&case, PAGE_A), protected);
+        assert_eq!(
+            apply_integrated(input, &approve(&preview)).block,
+            Some(IntegratedBlock::PlanChanged)
+        );
+    });
     assert!(case.commands().is_empty());
     assert!(case.server.patch_log().is_empty());
 }

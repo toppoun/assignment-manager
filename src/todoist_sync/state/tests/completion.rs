@@ -345,6 +345,36 @@ fn both_directions_survive_reopen_with_distinct_recovery_rules() {
         }
         writer.mark_completion_unknown(SECOND).unwrap();
     }
+    for (uuid, page, task, kind, state, replay_deadline) in [
+        (
+            FIRST,
+            PAGE,
+            TASK,
+            "complete_todoist",
+            "may_have_sent",
+            Some(at(3) + TimeDelta::days(13)),
+        ),
+        (
+            SECOND,
+            OTHER_PAGE,
+            OTHER_TASK,
+            "complete_notion",
+            "unknown",
+            None,
+        ),
+    ] {
+        let info = StateStore::inspect_intent(directory.path(), &scope, uuid, at(4)).unwrap();
+        assert_eq!(info.replay_deadline, replay_deadline);
+        let info = serde_json::to_value(info).unwrap();
+        assert_eq!(info["operation"], kind);
+        assert_eq!(info["state"], state);
+        assert_eq!(info["notion_page_id"], page);
+        assert_eq!(info["todoist_task_id"], task);
+        assert_eq!(info["saved_completion_approval_version"], APPROVAL_VERSION);
+        assert_eq!(info["binding_matches"], true);
+        assert!(info["remote_success_at"].is_null());
+        assert!(!info.to_string().contains("synthetic-status"));
+    }
     let child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "todoist_sync::state::tests::completion::both_directions_survive_reopen_with_distinct_recovery_rules"])
         .env(READBACK_CHILD, directory.path())

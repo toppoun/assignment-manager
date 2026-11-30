@@ -1,4 +1,5 @@
 use std::{
+    fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{Arc, Mutex, mpsc},
@@ -1235,5 +1236,168 @@ fn cli_approval_lock_and_apply_lock_exclude_each_other_and_changed_batch_stops()
     assert_eq!(response["counts"]["not_executed"], 1);
     assert_eq!(response["repreview_required"], true);
     assert_eq!(bridge.remote.lock().unwrap().commands.len(), 1);
+    bridge.finish();
+}
+
+#[test]
+fn cli_needs_review_confirms_the_saved_update_without_writes() {
+    use assignment_manager::{
+        todoist::{CommandOutcome, CommandResult},
+        todoist_sync::{Change, state::IntentState},
+    };
+
+    const UUID: &str = "00000000-0000-4000-8000-000000000097";
+    const TITLE: &str = "受領済みの合成更新";
+    let temp = tempfile::tempdir().unwrap();
+    let config = settings(&temp.path().join("synthetic.json"), &config_json());
+    let bridge = Bridge::start();
+    let clients = |config: &Settings| bridge.clients(config);
+    create_bound(&bridge, &config);
+    let approval_path = config.directory.join(approval::FILE_NAME);
+    let before_grant = fs::read(&approval_path).unwrap();
+    let pending = {
+        let writer = StateStore::open_writer(&config.directory, &config.target).unwrap();
+        let before = writer
+            .read()
+            .binding(PAGE)
+            .unwrap()
+            .unwrap()
+            .managed
+            .content
+            .unwrap();
+        let now = chrono::Utc::now();
+        writer
+            .prepare(
+                PAGE,
+                UUID,
+                IntentOperation::Update {
+                    task_id: "SyntheticTask".into(),
+                    changes: Box::new(UpdateFields {
+                        content: Some(Change {
+                            before,
+                            after: TITLE.into(),
+                        }),
+                        ..Default::default()
+                    }),
+                },
+                now,
+            )
+            .unwrap();
+        writer.mark_possible_send(UUID, now).unwrap();
+        writer
+            .record_remote_success(
+                &CommandResult {
+                    uuid: UUID.into(),
+                    outcome: CommandOutcome::Updated,
+                },
+                now,
+            )
+            .unwrap();
+        writer.require_review(UUID).unwrap();
+        let before_db = fs::read(database(&config)).unwrap();
+        let (_, status) = run(
+            Action::InspectIntent(UUID.into()),
+            &config,
+            no_credentials,
+            no_prompt,
+        )
+        .unwrap();
+        assert_eq!(status["intent"]["state"], "needs_review");
+        assert_eq!(status["intent"]["operation"], "metadata_update");
+        assert_eq!(status["intent"]["binding_matches"], true);
+        assert_eq!(status["receipt_saved"], true);
+        assert_eq!(status["recovery_approval"], "missing");
+        assert_eq!(status["recovery_policy"], RECOVERY_APPROVAL_POLICY_VERSION);
+        assert!(!status.to_string().contains(TITLE));
+        assert_eq!(fs::read(database(&config)).unwrap(), before_db);
+        assert_eq!(fs::read(&approval_path).unwrap(), before_grant);
+        writer
+            .read()
+            .intent(UUID)
+            .unwrap()
+            .command_json()
+            .to_owned()
+    };
+
+    let preview = || {
+        run(Action::DryRun { detail: true }, &config, clients, no_prompt)
+            .unwrap()
+            .1
+    };
+    let get_hash = |preview: &Value| {
+        IntegratedPlanHash::parse(preview["plan_hash"].as_str().unwrap()).unwrap()
+    };
+    bridge.remote.lock().unwrap().extra_title = Some("独立した新規課題".into());
+    let isolated = preview();
+    assert_eq!(isolated["phase"], "new_writes");
+    assert_eq!(
+        isolated["recovery"][PAGE],
+        json!({"Metadata":{"hold":"readback_mismatch"}})
+    );
+    bridge.remote.lock().unwrap().task.as_mut().unwrap()["content"] = json!(TITLE);
+    let ready = preview();
+    assert_eq!(ready["selected_recovery"], PAGE);
+    assert_eq!(ready["recovery_sends"], 0);
+    assert_eq!(ready["recovery"][PAGE], json!({"Metadata":"readback"}));
+    let hash = get_hash(&ready);
+    let before = fs::read(database(&config)).unwrap();
+    let (_, old) = run(
+        Action::Apply(get_hash(&isolated)),
+        &config,
+        clients,
+        no_prompt,
+    )
+    .unwrap();
+    assert_eq!(old["error"], "plan_hash_mismatch");
+    let (_, blocked) = run(Action::Recover(hash.clone()), &config, clients, no_prompt).unwrap();
+    assert_eq!(blocked["error"], "approval_missing");
+    assert_eq!(fs::read(database(&config)).unwrap(), before);
+
+    run(
+        Action::Enable(ApprovalScope::MetadataRecovery),
+        &config,
+        clients,
+        |_| true,
+    )
+    .unwrap();
+    bridge.remote.lock().unwrap().reader_mismatch = true;
+    assert_eq!(
+        run(Action::Recover(hash.clone()), &config, clients, no_prompt)
+            .unwrap()
+            .1["error"],
+        "notion_credential_mismatch"
+    );
+    bridge.remote.lock().unwrap().reader_mismatch = false;
+    bridge.remote.lock().unwrap().project_public = true;
+    assert_eq!(
+        run(Action::Recover(hash.clone()), &config, clients, no_prompt)
+            .unwrap()
+            .1["error"],
+        "ineligible_project"
+    );
+    bridge.remote.lock().unwrap().project_public = false;
+    assert_eq!(fs::read(database(&config)).unwrap(), before);
+    let (code, applied) = run(Action::Recover(hash.clone()), &config, clients, no_prompt).unwrap();
+    assert_eq!(code, 0, "{applied}");
+    assert_eq!(applied["repreview_required"], true);
+    assert_eq!(applied["counts"]["recovered"], 1);
+    let store = StateStore::open_read_only(&config.directory, &config.target).unwrap();
+    let intent = store.intent(UUID).unwrap();
+    assert_eq!(intent.state(), IntentState::Confirmed);
+    assert_eq!(intent.command_json(), pending);
+    let binding = store.binding(PAGE).unwrap().unwrap();
+    assert_eq!(binding.managed.content.as_deref(), Some(TITLE));
+    assert_eq!(binding.confirmed_at, intent.confirmed_at());
+    assert_eq!(
+        run(Action::Recover(hash), &config, clients, no_prompt)
+            .unwrap()
+            .1["error"],
+        "plan_hash_mismatch"
+    );
+    assert_eq!(
+        bridge.remote.lock().unwrap().commands.len(),
+        1,
+        "only the original fixture create may write"
+    );
     bridge.finish();
 }

@@ -4,6 +4,7 @@
 //! database offline while the integration is stopped. See the recovery guide.
 
 mod completion;
+mod inspection;
 mod intent;
 #[cfg(test)]
 mod tests;
@@ -31,6 +32,7 @@ pub use completion::{
     CompletionOperation, CompletionReadback, CompletionRecovery, FirstCompletionSend,
     IntegratedState,
 };
+pub use inspection::{InspectedOperation, IntentInspection};
 pub use intent::{
     FirstSend, FirstSendRejection, IntentOperation, IntentRecord, IntentState, ReplayEligibility,
 };

@@ -144,7 +144,11 @@ fn cli_hot_journal_preflight_and_offline_disablement() {
     interrupt_sql(&config, CHANGE_TARGET);
     let journal = fs::read(journal_path(&config)).unwrap();
     assert_ne!(fs::read(database(&config)).unwrap(), original);
-    for action in [Action::Status, Action::DryRun { detail: false }] {
+    for action in [
+        Action::Status,
+        Action::InspectIntent(READER.into()),
+        Action::DryRun { detail: false },
+    ] {
         assert_eq!(
             run(action, &config, no_credentials, no_prompt)
                 .unwrap_err()
@@ -193,6 +197,17 @@ fn cli_hot_journal_respects_writer_held_by_another_process() {
     let dirty = fs::read(database(&config)).unwrap();
     let journal = fs::read(journal_path(&config)).unwrap();
     let (holder, control) = pause_child(&config, "hold writer lock");
+    assert_eq!(
+        run(
+            Action::InspectIntent(READER.into()),
+            &config,
+            no_credentials,
+            no_prompt
+        )
+        .unwrap_err()
+        .code,
+        "state_journal_recovery_required",
+    );
     for action in [
         Action::Apply(hash()),
         Action::Recover(hash()),

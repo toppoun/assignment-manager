@@ -94,6 +94,25 @@ assignment-manager --config .\todoist.synthetic.json sync todoist --disable-writ
 
 承認は `todoist-write-approval.v2.json` に保存します。各範囲と承認時刻を記録し、対象、認証主体、ポリシー、上限、方向、安全条件、DB の正規パスと作成時刻に結び付けます。有効化、失効、適用は同じ Writer ロックを使います。適用時には最新の承認をロック内で確認します。旧 v1 承認は stale として表示し、権限として使用しません。設定や保存先を変更した場合も必要な範囲を再承認します。
 
+## 保存済み意図を調べる
+
+```powershell
+assignment-manager --config .\todoist.synthetic.json sync todoist --status --intent 00000000-0000-4000-8000-000000000011 --human
+```
+
+`--status --intent UUID` は指定された意図のローカル記録を読みます。UUID は小文字のハイフン付き形式です。操作種別、状態、Notion ページ ID、保存済みの Todoist タスク ID、初回送信可能時刻、成功受領時刻、再送期限、紐付けの一致、未解決かどうかを確認できます。再送期限は Todoist 操作の初回送信可能時刻から13日後です。期限を表示していても、`replay_eligibility` が `state_disallows_replay` なら状態が再送を禁止しています。Notion の完了操作には再送期限がありません。
+
+対応する復旧承認の範囲とローカルでの照合結果を `recovery_scope` と `recovery_approval` に表示します。通常・復旧ポリシーの現行版と、完了意図に保存された承認版も表示します。資格情報を読み込まず、API に接続せず、Writer ロックを取得せずに DB と承認を読み取ります。課題本文や送信ペイロード、API 応答の生データは出力しません。
+
+ローカル記録の照合と、現在のリモート状態を使う復旧判断は別の手順です。最新の保留理由、復旧候補、隔離範囲は `--dry-run --show-plan` で確認します。未解決意図の UUID は `entries[].operation.recover.uuid` にあります。
+
+| 診断 | 意味 |
+|---|---|
+| `intent_uuid_invalid` / `intent_not_found` | UUID の形式が不正、または指定 UUID の記録が見つからない |
+| `state_missing` / `scope_mismatch` | DB がない、または設定と DB の対象が一致しない |
+| `state_invalid` / `state_version_unsupported` / `state_migration_required` | DB が破損、スキーマ未対応、または明示移行が必要 |
+| `state_journal_recovery_required` | SQLite がロールバックを必要とする |
+
 ## プレビュー、適用、復旧
 
 ```powershell
@@ -105,7 +124,7 @@ assignment-manager --config .\todoist.synthetic.json sync todoist --recover --ex
 
 プレビューは読み取り専用です。実行段階、候補数、基準、保留、未解決操作、上限、必要な承認と不足、適用可否を表示します。`--show-plan` は単独でも指定でき、変更前後や復旧意図の詳細を表示します。手動説明や認証を含み得る URL は表示から省きます。ステータス・メタデータだけのプレビューに Completion Writer の資格情報は不要です。Writer が必要な場合は不足やボット不一致を表示し、その段階の書き込みを拒否します。
 
-確認した `todoist-integrated-v4` ハッシュの完全な値を渡します。旧ハッシュは引数エラーになります。適用時は Writer ロック下で最新状態から未解決意図、隔離範囲、通常計画を再計算します。ハッシュが異なる場合は再プレビューが必要です。基準状態だけの更新にも確認済みハッシュを使用します。通常の書き込み承認は隔離中の独立した操作を含む `integrated-sync-v3` に更新しました。旧通常承認は対象範囲ごとに `--enable-writes --scope` で取り直してください。既存の方向別復旧承認は `integrated-sync-v2` の条件で引き続き照合します。
+確認した `todoist-integrated-v5` ハッシュの完全な値を渡します。旧ハッシュは引数エラーになります。適用時は Writer ロック下で最新状態から未解決意図、隔離範囲、通常計画を再計算します。ハッシュが異なる場合は再プレビューが必要です。基準状態だけの更新にも確認済みハッシュを使用します。通常承認は `integrated-sync-v3`、方向別の復旧承認は `integrated-sync-v2` で照合します。今回の読み戻し対象の変更で、現行承認の取り直しは不要です。
 
 復旧、ローカル基準・所有権更新、新規書き込みの順に段階を選びます。復旧候補は現在の観測で確定できる読み戻し、初回送信が可能な `prepared`、条件を満たした再送の順に選び、同順位ではページ ID 順とします。対象単位で確認できない候補は `recovery` に理由を表示します。選んだ `selected_recovery` に必要な承認は `required_approvals` と `missing_approvals` で確認できます。選択済みの復旧が承認不足、上限超過、前提の変化で停止した場合は再プレビューが必要です。一方だけの再オープンは保留になります。
 

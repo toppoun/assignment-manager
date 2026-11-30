@@ -1042,3 +1042,179 @@ fn cli_fixture_exercises_both_sources_and_never_changes_the_state_database() {
         assert!(!output.contains(private));
     }
 }
+
+#[test]
+fn todoist_intent_status_is_local_and_diagnoses_unavailable_state() {
+    use assignment_manager::{
+        todoist::{CommandOutcome, CommandResult, Task},
+        todoist_sync::{
+            CreateFields, SyncTarget,
+            state::{DATABASE_NAME, FirstSendRejection, IntentOperation, StateStore},
+        },
+    };
+    use serde_json::{Value, json};
+
+    const UUID: &str = "00000000-0000-4000-8000-000000000011";
+    const PAGE: &str = "00000000-0000-4000-8000-000000000012";
+    const TEMP: &str = "00000000-0000-4000-8000-000000000013";
+    const OTHER_UUID: &str = "00000000-0000-4000-8000-000000000014";
+    const OTHER_TEMP: &str = "00000000-0000-4000-8000-000000000015";
+    const PRIVATE: &str = "synthetic-private-task-title";
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = test_home(&temp).join("synthetic.json");
+    let directory = test_home(&temp).join("todoist");
+    let target = SyncTarget {
+        notion_data_source_id: TARGET.into(),
+        todoist_account_id: "SyntheticAccount".into(),
+        todoist_project_id: "SyntheticProject".into(),
+    };
+    let config = json!({
+        "notion":{"assignments_data_source_id":TARGET,
+            "courses_data_source_id":"00000000-0000-4000-8000-000000000002",
+            "properties":{"title":"title","deadline":"date","course":"course","submission_url":"url","sync_key":"sync","source":"source"}},
+        "assignment_read_properties":{"status":"status","priority":"priority","notes":"notes",
+            "completed_status_ids":["done"],"incomplete_status_ids":["todo"]},
+        "todoist_account_id":target.todoist_account_id,
+        "todoist_project_id":target.todoist_project_id,
+        "state_directory":"todoist","limits":{"create":2,"update":2}
+    });
+    let write =
+        |config: &Value| fs::write(&config_path, serde_json::to_vec(config).unwrap()).unwrap();
+    write(&config);
+    let status = |uuid: &str| {
+        let output = call(
+            &temp,
+            &[
+                "--config",
+                config_path.to_str().unwrap(),
+                "sync",
+                "todoist",
+                "--status",
+                "--intent",
+                uuid,
+                "--human",
+            ],
+        );
+        assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+        assert!(!stdout(&output).contains(PRIVATE));
+        (
+            output.status.code(),
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        )
+    };
+    let expect_error = |uuid, code, error| {
+        let (exit, out) = status(uuid);
+        assert_eq!(exit, Some(code), "{out}");
+        assert_eq!(out["error"], error);
+    };
+    expect_error("bad", 2, "intent_uuid_invalid");
+    expect_error(UUID, 2, "state_missing");
+    StateStore::initialize(&directory, &target).unwrap();
+    expect_error(UUID, 2, "intent_not_found");
+
+    let writer = StateStore::open_writer(&directory, &target).unwrap();
+    let now = chrono::Utc::now();
+    let link = format!(
+        "[Notionで開く](https://www.notion.so/{})",
+        PAGE.replace('-', "")
+    );
+    let create = |temp: &str| IntentOperation::Create {
+        temp_id: temp.into(),
+        fields: CreateFields {
+            content: PRIVATE.into(),
+            due: None,
+            priority: None,
+            labels: Default::default(),
+            description: link.clone(),
+        },
+    };
+    writer.prepare(PAGE, UUID, create(TEMP), now).unwrap();
+    let db = directory.join(DATABASE_NAME);
+    let before = fs::read(&db).unwrap();
+    let (exit, prepared) = status(UUID);
+    assert_eq!(exit, Some(0), "{prepared}");
+    assert_eq!(prepared["intent"]["operation"], "metadata_create");
+    assert_eq!(prepared["intent"]["state"], "prepared");
+    assert_eq!(prepared["intent"]["todoist_task_id"], Value::Null);
+    assert_eq!(prepared["intent"]["first_possible_send_at"], Value::Null);
+    assert_eq!(prepared["intent"]["replay_deadline"], Value::Null);
+    assert_eq!(prepared["intent"]["notion_page_id"], PAGE);
+    assert_eq!(prepared["receipt_saved"], false);
+    assert_eq!(prepared["recovery_approval"], "missing");
+    assert_eq!(fs::read(&db).unwrap(), before);
+    writer.mark_possible_send(UUID, now).unwrap();
+    assert_eq!(status(UUID).1["intent"]["state"], "may_have_sent");
+    writer.mark_unknown(UUID).unwrap();
+    assert_eq!(
+        status(UUID).1["intent"]["replay_eligibility"],
+        "recheck_required"
+    );
+    writer.require_review(UUID).unwrap();
+    assert_eq!(
+        status(UUID).1["intent"]["replay_eligibility"],
+        "state_disallows_replay"
+    );
+    assert_eq!(status(UUID).1["receipt_saved"], false);
+    writer
+        .record_remote_success(
+            &CommandResult {
+                uuid: UUID.into(),
+                outcome: CommandOutcome::Created {
+                    task_id: "SyntheticTask".into(),
+                },
+            },
+            now,
+        )
+        .unwrap();
+    let acknowledged = status(UUID).1;
+    assert_eq!(acknowledged["intent"]["state"], "remote_succeeded");
+    assert_eq!(acknowledged["intent"]["todoist_task_id"], "SyntheticTask");
+    assert_eq!(acknowledged["receipt_saved"], true);
+    let task: Task = serde_json::from_value(json!({
+        "id":"SyntheticTask","user_id":"SyntheticAccount","project_id":"SyntheticProject",
+        "content":PRIVATE,"description":link,"labels":[],"priority":1,"due":null,
+        "checked":false,"is_deleted":false,"parent_id":null,"section_id":null,
+        "updated_at":null,"completed_at":null,
+    }))
+    .unwrap();
+    writer.confirm_readback(UUID, &task, now).unwrap();
+    assert_eq!(status(UUID).1["intent"]["state"], "confirmed");
+    assert_eq!(status(UUID).1["intent"]["unresolved"], false);
+    let other_page = "00000000-0000-4000-8000-000000000016";
+    let mut operation = create(OTHER_TEMP);
+    if let IntentOperation::Create { fields, .. } = &mut operation {
+        fields.description = format!(
+            "[Notionで開く](https://www.notion.so/{})",
+            other_page.replace('-', "")
+        );
+    }
+    writer
+        .prepare(other_page, OTHER_UUID, operation, now)
+        .unwrap();
+    writer
+        .mark_possible_send(OTHER_UUID, now)
+        .unwrap()
+        .reject(FirstSendRejection::Command(&CommandResult {
+            uuid: OTHER_UUID.into(),
+            outcome: CommandOutcome::Rejected { error_code: 1 },
+        }))
+        .unwrap();
+    let failed = status(OTHER_UUID).1;
+    assert_eq!(failed["intent"]["state"], "failed");
+    assert_eq!(failed["intent"]["unresolved"], false);
+    assert_eq!(failed["receipt_saved"], false);
+    drop(writer);
+    let mut wrong = config.clone();
+    wrong["todoist_project_id"] = json!("DifferentProject");
+    write(&wrong);
+    expect_error(UUID, 2, "scope_mismatch");
+    write(&config);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.pragma_update(None, "user_version", 99).unwrap();
+    expect_error(UUID, 2, "state_version_unsupported");
+    conn.pragma_update(None, "user_version", 1).unwrap();
+    expect_error(UUID, 2, "state_migration_required");
+    drop(conn);
+    fs::write(db, "corrupt fixture").unwrap();
+    expect_error(UUID, 1, "state_invalid");
+}

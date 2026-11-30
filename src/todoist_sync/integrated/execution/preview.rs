@@ -28,7 +28,7 @@ use crate::{
 
 use super::*;
 
-const HASH_VERSION: &str = "todoist-integrated-v4";
+const HASH_VERSION: &str = "todoist-integrated-v5";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegratedPlanHash(String);
@@ -618,6 +618,22 @@ fn recovery_decisions(
                     let saved = metadata[intent.uuid.as_str()];
                     let decision = if saved.state() == IntentState::RemoteSucceeded {
                         metadata_readback(entry, saved, details)
+                    } else if saved.state() == IntentState::NeedsReview {
+                        if saved.remote_success_at().is_none() || saved.remote_task_id().is_none() {
+                            RecoveryDecision::Hold(RecoveryHold::ManualReview)
+                        } else if !matches!(entry.notion, Observation::Confirmed { .. }) {
+                            RecoveryDecision::Hold(RecoveryHold::NotionPageNotObserved)
+                        } else {
+                            let binding = match store.binding(saved.page_id()) {
+                                Ok(binding) => binding,
+                                Err(error) => return Some(Err(IntegratedBlock::State(error))),
+                            };
+                            if saved.check_review_binding(binding.as_ref()).is_err() {
+                                RecoveryDecision::Hold(RecoveryHold::ReadbackMismatch)
+                            } else {
+                                metadata_readback(entry, saved, details)
+                            }
+                        }
                     } else if !metadata_recovery_allowed(entry, saved.operation()) {
                         RecoveryDecision::Hold(RecoveryHold::CurrentPlanDiffers)
                     } else {

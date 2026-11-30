@@ -869,7 +869,7 @@ fn baseline_row(row: &Row<'_>) -> rusqlite::Result<AgreedCompletion> {
     })
 }
 
-fn find_intent(
+pub(super) fn find_intent(
     conn: &Connection,
     target: &SyncTarget,
     uuid: &str,

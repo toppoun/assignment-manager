@@ -17,14 +17,15 @@ use assignment_manager::{
         apply::{self, ApplyInput, RunBlock},
         completion::API_VALIDATION_POLICY,
         integrated::{
-            ApprovalScope, IntegratedAction, RecoveryOperation,
+            ApprovalScope, IntegratedAction, POLICY_VERSION, RECOVERY_APPROVAL_POLICY_VERSION,
+            RecoveryOperation,
             execution::{
                 IntegratedApplyInput, IntegratedApplyReport, IntegratedBlock, IntegratedPhase,
                 IntegratedPlanHash, IntegratedPreview, IntegratedStatus, apply_integrated_reviewed,
                 preview_integrated,
             },
         },
-        state::{IntentOperation, StateError, StateStore},
+        state::{InspectedOperation, IntentOperation, StateError, StateStore},
     },
 };
 use serde_json::{Value, json};
@@ -37,6 +38,7 @@ pub(super) enum Action {
     Initialize,
     Migrate,
     Status,
+    InspectIntent(String),
     DryRun { detail: bool },
     Enable(ApprovalScope),
     Disable(Option<ApprovalScope>),
@@ -59,6 +61,7 @@ impl Action {
             ["--initialize"] => Self::Initialize,
             ["--migrate-state"] => Self::Migrate,
             ["--status"] => Self::Status,
+            ["--status", "--intent", uuid] => Self::InspectIntent((*uuid).into()),
             ["--dry-run"] => Self::DryRun { detail: false },
             ["--dry-run", "--show-plan"] | ["--show-plan"] => Self::DryRun { detail: true },
             ["--enable-writes"] => Self::Enable(ApprovalScope::MetadataWrite),
@@ -432,6 +435,37 @@ fn run(
                     "write_approval":approvals[&ApprovalScope::MetadataWrite],"approvals":approvals,
                     "legacy_approval_ignored":approval::legacy_exists(config)?,"directions":config.directions,
                     "completion_api_validation":API_VALIDATION_POLICY,
+                }),
+            ))
+        }
+        Action::InspectIntent(uuid) => {
+            let intent = StateStore::inspect_intent(
+                &config.directory,
+                &config.target,
+                &uuid,
+                chrono::Utc::now(),
+            )
+            .map_err(|error| match error {
+                StateError::InvalidInput => Failure::blocked("intent_uuid_invalid"),
+                StateError::IntentNotFound => Failure::blocked("intent_not_found"),
+                error => Failure::state(error),
+            })?;
+            let scope = match intent.operation {
+                InspectedOperation::MetadataCreate | InspectedOperation::MetadataUpdate => {
+                    ApprovalScope::MetadataRecovery
+                }
+                InspectedOperation::CompleteTodoist => ApprovalScope::TodoistCompletionRecovery,
+                InspectedOperation::CompleteNotion => ApprovalScope::NotionCompletionRecovery,
+            };
+            let approvals = approval::status(config)?;
+            Ok((
+                0,
+                json!({
+                    "version":2,"status":"intent","schema_version":2,"target":config.target,
+                    "intent":intent,"receipt_saved":intent.remote_success_at.is_some(),
+                    "recovery_scope":scope,"recovery_approval":approvals[&scope],
+                    "direction_enabled":config.directions.allows(scope),
+                    "write_policy":POLICY_VERSION,"recovery_policy":RECOVERY_APPROVAL_POLICY_VERSION,
                 }),
             ))
         }

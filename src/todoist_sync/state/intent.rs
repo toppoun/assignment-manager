@@ -25,7 +25,7 @@ use crate::todoist_sync::process_checkpoint::{
     Checkpoint, CommitBoundary, IntentTable, before_commit, reached,
 };
 
-const REPLAY_WINDOW: TimeDelta = TimeDelta::days(13);
+pub(super) const REPLAY_WINDOW: TimeDelta = TimeDelta::days(13);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -67,7 +67,8 @@ impl IntentState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReplayEligibility {
     NotYetSent,
     RecheckRequired,
@@ -170,6 +171,23 @@ impl IntentRecord {
             return Err(StateError::ReadbackMismatch);
         }
         self.operation.confirmed_fields(task)
+    }
+
+    pub(in crate::todoist_sync) fn check_review_binding(
+        &self,
+        binding: Option<&BindingRecord>,
+    ) -> Result<(), StateError> {
+        let binding = binding
+            .filter(|binding| Some(binding.task_id.as_str()) == self.remote_task_id())
+            .ok_or(StateError::ReadbackMismatch)?;
+        match &self.operation {
+            IntentOperation::Create { .. } if binding.confirmed_at.is_none() => {
+                self.operation.validate(&self.page_id, None)
+            }
+            IntentOperation::Create { .. } => Err(StateError::ReadbackMismatch),
+            IntentOperation::Update { .. } => self.operation.validate(&self.page_id, Some(binding)),
+        }
+        .map_err(|_| StateError::ReadbackMismatch)
     }
 
     fn matches_update(&self, task: &Task, expectation: Expectation) -> bool {
@@ -491,6 +509,9 @@ impl StateWriter {
         let tx = self.store.conn.unchecked_transaction().map_err(sql_error)?;
         let record = find_intent(&tx, self.store.target(), uuid)?;
         let managed = record.readback_fields(task, at)?;
+        if record.state == IntentState::NeedsReview {
+            record.check_review_binding(find_binding(&tx, &record.page_id)?.as_ref())?;
+        }
         save_managed_fields(&tx, &record.page_id, &task.id, &confirmed_at, &managed)?;
         tx.execute(
             "UPDATE intents SET state='confirmed', confirmed_at=?2 WHERE uuid=?1",
@@ -735,7 +756,7 @@ pub(super) const INTENT_SELECT: &str = "SELECT uuid, page_id, kind, temp_id, tar
     operation_json, command_json, state, prepared_at, first_possible_send_at,
     remote_task_id, remote_success_at, confirmed_at, failure_code FROM intents";
 
-fn find_intent(
+pub(super) fn find_intent(
     conn: &Connection,
     target: &SyncTarget,
     uuid: &str,

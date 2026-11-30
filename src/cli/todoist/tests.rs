@@ -63,7 +63,7 @@ fn no_prompt(_: &Settings) -> bool {
 }
 
 fn hash() -> IntegratedPlanHash {
-    IntegratedPlanHash::parse(&format!("todoist-integrated-v4:{}", "00".repeat(32))).unwrap()
+    IntegratedPlanHash::parse(&format!("todoist-integrated-v5:{}", "00".repeat(32))).unwrap()
 }
 
 #[test]
@@ -149,6 +149,13 @@ fn cli_requires_config_and_rejects_legacy_hash_and_old_apply_spelling() {
         .command,
         Command::Todoist(Action::Human(_))
     ));
+    assert!(matches!(
+        Action::parse(&["--status", "--intent", READER, "--human"]),
+        Some(Action::Human(action)) if *action == Action::InspectIntent(READER.into())
+    ));
+    assert!(Action::parse(&["--dry-run", "--intent", READER]).is_none());
+    let old = format!("todoist-integrated-v4:{}", "00".repeat(32));
+    assert!(Action::parse(&["--recover", "--expect-plan-hash", &old]).is_none());
     assert_eq!(Action::parse(&["--migrate-state"]), Some(Action::Migrate));
 }
 
