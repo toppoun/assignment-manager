@@ -10,7 +10,10 @@ const OTHER_NEW_TITLE: &str = "別の新しい題";
 
 /// Applies `change` to the synthetic Todoist state right after the last
 /// scripted exchange has answered, i.e. before the client's next request.
-fn then_change(script: &mut Fixture<'_>, change: impl FnOnce(&mut Remote) + Send + 'static) {
+pub(super) fn then_change(
+    script: &mut Fixture<'_>,
+    change: impl FnOnce(&mut Remote) + Send + 'static,
+) {
     let remote = script.case.remote.clone();
     let answered = script.todoist.exchanges.pop().unwrap();
     script

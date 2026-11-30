@@ -31,6 +31,8 @@ use super::*;
 mod crash_tests;
 #[path = "external_change_tests.rs"]
 mod external_change_tests;
+#[path = "label_ownership_tests.rs"]
+mod label_ownership_tests;
 
 const BOT: &str = "00000000-0000-4000-8000-000000000099";
 const OTHER_BOT: &str = "00000000-0000-4000-8000-000000000098";
@@ -58,6 +60,7 @@ struct Fixture<'a> {
     writer: bool,
     managed: bool,
     patches: usize,
+    course: Option<&'static str>,
 }
 
 impl<'a> Fixture<'a> {
@@ -69,6 +72,7 @@ impl<'a> Fixture<'a> {
             writer: false,
             managed: false,
             patches: 0,
+            course: None,
         }
     }
 
@@ -81,7 +85,7 @@ impl<'a> Fixture<'a> {
             self.notion.push(bot(reader));
         }
         self.notion
-            .extend(snapshot::sync_snapshot(rows.to_vec(), None));
+            .extend(snapshot::sync_snapshot(rows.to_vec(), self.course));
         if !self.managed {
             self.notion.push(bot(reader));
         }
