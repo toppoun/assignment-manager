@@ -10,6 +10,8 @@ use std::{
 use super::journal::{database, interrupt_sql, journal_path};
 use super::*;
 
+mod contention;
+
 const A: &str = "00000000-0000-4000-8000-000000000001";
 const C: &str = "00000000-0000-4000-8000-000000000003";
 const DB: &str = "00000000-0000-4000-8000-000000000002";

@@ -5,7 +5,7 @@
 ## 現在の状態（2026-11-30）
 
 - ブランチ `feature/notion-sync`。製品コードの基準は `d706e8680f8aea812edb3af8f58b201d361b9434`（`feat(todoist): guard backup restoration and safely cancel restores`）。その上に文書コミット `f4d62e9`（`docs: establish agent guidelines and development handoff`）がある。
-- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B で、lib と bin のテスト基盤の修正を実装した（未コミット、レビュー待ち）。`tests/cli.rs` は問題が再現していないので変更していない。
+- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）を実施した（試験の追加だけ、未コミット、レビュー待ち）。
 - 現行の版: 計画ハッシュ `todoist-integrated-v5`、通常承認 `integrated-sync-v3`、復旧承認 `integrated-sync-v2`、Todoist StateStore schema v2。コードの定数（`src/todoist_sync/integrated.rs`、`src/todoist_sync/integrated/execution/preview.rs`、`src/todoist_sync/state.rs`）と一致することを確認済み。LMS 用 DB の schema v3（`src/persistence.rs`）は別物。
 
 ## 実装済み
@@ -33,6 +33,7 @@ Notion スナップショット取得、Todoist API クライアント、メタ�
 | --- | --- | --- |
 | macOS（Apple M2、Rust 1.97.1） | 5B-3C-3 | 通常版866件成功、全機能版920件成功、各4件 ignored（単独実行の件数）。既定並列と4スレッド反復で低頻度の `Busy`（5B-3C-2 は通常版、5B-3C-3 は全機能版で発生）。両構成の Clippy・fmt・`git diff --check` 成功 |
 | Windows | 5B-2R | 通常版820件成功・1件 ignored、全機能版875件成功・1件 ignored |
+| macOS 26（Apple M2、Rust 1.97.1） | 3E-5C-2（2026-11-30） | 既定並列の全回帰で通常版869成功・4件 ignored、全機能版927成功・4件 ignored、失敗0（`tests/cli.rs`・doctest まで実行）。新規の競合試験は単独30回と、bin・`tests/cli.rs` 全体での10回反復がすべて成功。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
 | macOS 26（Apple M2、Rust 1.97.1） | 3E-5C-1B（2026-11-30） | 既定並列の全回帰3回で、通常版は867成功・4件 ignored、全機能版は921成功・4件 ignored。両構成とも毎回 lib・bin・`tests/cli.rs`・doctest まで実行され、失敗0。bin の既定並列40回は両構成とも全回成功。予期しない `Busy` 0件。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
 | Windows 11（x86_64 MSVC、Rust 1.97.1） | 3E-5W（2026-11-30） | 通常版858件成功・1件 ignored、全機能版918件成功・1件 ignored、失敗0件。重点反復は両構成5回とも成功、`Busy` なし。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
 
@@ -40,7 +41,7 @@ Notion スナップショット取得、Todoist API クライアント、メタ�
 
 ## 未解決の問題
 
-- **macOS 並列テストの `State(Busy)`**。原因（5C-1A で特定）は、子プロセス生成から `exec` までの FD 継承による `flock` の `WouldBlock`。5C-1B で lib（プロセス内 `RwLock` ゲート）と bin（テスト範囲の排他）のテスト基盤を修正し、両方で再発しなくなった（レビュー待ち）。`tests/cli.rs` は同じ機構が理論上あり得るが、再現していないので変更していない。詳細は下記「Phase 3E-5C-1B」。
+- **macOS 並列テストの `State(Busy)`**。原因（5C-1A で特定）は、子プロセス生成から `exec` までの FD 継承による `flock` の `WouldBlock`。5C-1B で lib（プロセス内 `RwLock` ゲート）と bin（テスト範囲の排他）のテスト基盤を修正し、両方で再発しなくなった（`3454b33`）。`tests/cli.rs` は同じ機構が理論上あり得るが、再現していないので変更していない。詳細は下記「Phase 3E-5C-1B」。
 
 ## OS ごとの未検証事項
 
@@ -55,10 +56,10 @@ Notion スナップショット取得、Todoist API クライアント、メタ�
 
 1. Phase 3E-5W：Windows 移行後のベースライン検証（承認済み）
 2. Phase 3E-5C-1A：macOS `State(Busy)` の原因調査（承認済み）
-3. **Phase 3E-5C-1B**：テスト基盤の修正（lib・bin とも実装済み、レビュー待ち）
+3. Phase 3E-5C-1B：テスト基盤の修正（承認済み、`3454b33`）
 
 5C-1A・5C-1B は macOS 上の Claude Code で実施する。Windows の結果だけで完了としない。
-4. Phase 3E-5C-2：別プロセス間の CLI 排他
+4. **Phase 3E-5C-2**：別プロセス間の CLI 排他（試験を追加、レビュー待ち）
 5. Phase 3E-5C-3：外部変更・計画失効・競合保護
 6. Phase 3E-5D：実環境での所有権保護
 7. Phase 3E-5E：性能測定・API 要求数の改善
@@ -256,7 +257,7 @@ TMPDIR=<シンボリックリンクを含まない一時ディレクトリ> AM_B
 
 検証：`cargo fmt --all --check`、両構成の Clippy（`--all-targets -- -D warnings`）、`git diff --check` は成功。全件回帰は、通常版867成功・4件 ignored、全機能版921成功・4件 ignored（各2回、失敗0。5B-3C-3 からの +1 は再現試験）。修正（5C-1B）で診断を残すか除くかはレビューで決める。
 
-## Phase 3E-5C-1B：macOS 並列テストの `Busy` 修正（2026-11-30、レビュー待ち）
+## Phase 3E-5C-1B：macOS 並列テストの `Busy` 修正（2026-11-30、承認済み、`3454b33`）
 
 macOS 26（Darwin 25.6.0）、Apple M2（8論理 CPU）、Rust 1.97.1。HEAD `9f2d88d`。変更は未コミット。製品のロック方式・ロック条件・再試行・`busy_timeout` は変えていない。製品ビルド（`cfg(not(test))`）では、各ロック取得経路は従来と同じ `try_lock` を呼ぶ。
 
@@ -377,3 +378,134 @@ bin の確認方法：`pause_test_child` に一時的なテスト限定の記録
 | `README.md` | Checks に macOS の `TMPDIR` 正規化手順を追記 |
 | `AGENTS.md` | 使用言語のルール（5C-1A 後に追加） |
 | `docs/HANDOFF.md` | 5C-1A・5C-1B の記録 |
+
+## Phase 3E-5C-2：別プロセス間の CLI 排他（2026-11-30、レビュー待ち）
+
+macOS 26、Apple M2、Rust 1.97.1。5C-1B を `3454b33` でコミットした後に実施した。変更は試験の追加だけで、製品コード・ロック条件・再試行・`busy_timeout`・Cargo feature は変えていない。未コミット。
+
+### 既存の排他試験で確認済みだった範囲
+
+| 対象 | 既存の試験 | 方式 | 確認内容 |
+| --- | --- | --- | --- |
+| Writer lock の基本 | `todoist_sync::state::tests::process_lock_excludes_writers_but_allows_preview_and_releases_after_exit` | ライブラリ API、別プロセスがロックを保持 | `open_writer`・`initialize` は Busy、読み取りは可、保持プロセスの終了後に再取得できる |
+| apply と別プロセスの保持 | `integrated_apply_fails_before_network_when_a_distinct_process_holds_the_writer` | ライブラリ API、別プロセス | API 接続前に拒否 |
+| 実行中の apply・recover と復元 | `crash_tests::restore_tests::restore_stop_cannot_start_while_apply_or_recover_owns_the_writer` | ライブラリ API、子の apply・recover を `MayHaveSent` で停止 | `begin_restore` は Busy、HTTP 0件 |
+| 強制終了・hot journal・復旧 | `crash_tests::`（強制終了9件、`sqlite_faults` 8件、`recovery_review` 10件ほか） | ライブラリ API、子プロセスの強制終了 | 未解決意図、UUID、ペイロード、紐付け、基準の保全と、同じ UUID での復旧 |
+| hot journal と別プロセスの保持 | `cli::todoist::tests::journal::cli_hot_journal_respects_writer_held_by_another_process` | CLI 関数、別プロセスがロックファイルだけを保持 | apply・recover・disable は終了コード4の `target_busy`、DB・journal は不変 |
+| 承認発行と復元 | `restore::restore_stop_serializes_with_an_approval_issuer` | CLI 関数、同じプロセス内の別スレッド | `begin-restore` は `target_busy` |
+| 承認ロックと apply | `loopback::cli_approval_lock_and_apply_lock_exclude_each_other_and_changed_batch_stops` | CLI 関数、同じプロセス内の別ハンドル | apply は終了コード4、送信0件、解放後に再実行できる |
+| 復元停止 | `tests/cli.rs` の `todoist_restore_stop_is_enforced_by_new_cli_processes` | 実バイナリ | 停止中は書き込み系を拒否 |
+| LMS 側のロック | `tests/cli.rs` の `a_second_process_is_rejected_and_a_killed_process_releases_the_lock` | 実バイナリ | 別プロセスの保持中は `target_busy`、強制終了で解放 |
+
+不足していたのは、**実際の CLI の apply・recover を実行中の別プロセス**に対する競合と、実バイナリでの Todoist の Writer 競合だった。
+
+### 追加した試験
+
+**A. CLI 関数を別プロセスで実行する試験**（`src/cli/todoist/tests/loopback/contention.rs`、bin の単体テスト、全機能版（`synthetic-https-fixture`）のみ）
+
+- 子プロセス（テストバイナリの `contender_child`）が CLI の `run(Action::Apply|Recover)` を、loopback の `Bridge` に向けて実行する。間に試験内の中継（`Relay`）を置き、Todoist の書き込み要求（`POST /api/v1/sync` の `commands`）だけを保留する。子は書き込みの直前で Writer を保持したまま止まる。この時点で意図は `MayHaveSent` まで永続化されている。
+- 親プロセスから CLI 関数で各操作を競合させる。中継が書き込みを保留している間は `Bridge` に届いた書き込みがないので、`Bridge` のコマンド記録で各プロセスの書き込み件数を数えられる。
+- 子の生成は 5C-1B の `test_lock_scope::spawn` を使い、親試験は `os_lock_scope` を保持する。
+
+| 試験 | 先行プロセス | 競合と結果 |
+| --- | --- | --- |
+| `a_second_cli_process_cannot_write_while_apply_owns_the_writer` | apply（`item_add` を保留） | 下記の共通確認の後に保留を解放。先行は終了コード0（confirmed 1、書き込み1件）。旧ハッシュの apply は終了コード2 の `plan_hash_mismatch`。新しいプレビューのハッシュは異なり、作成0件。新ハッシュの apply は終了コード0 でロックを再取得でき、書き込みは計1件のまま |
+| `recover_processes_exclude_each_other_and_a_killed_owner_keeps_its_intent` | recover（受領を失った作成の再送を保留） | 1つ目の先行を保留中に SIGKILL し、保留した要求は破棄した（書き込み0件）。OS がロックを解放し、別プロセスから `open_writer` できる。プレビューは引き続き recovery フェーズで、再送1件。2つ目の先行も保留中に共通確認を行ってから解放し、終了コード0（recovered 1）。再送は最初の送信と UUID・ペイロードまで同一（`commands` が同じ値で2件）。強制終了前後のどちらの旧ハッシュの recover も終了コード2。その後のプレビューは `local_state` で、apply は終了コード0 |
+| `a_second_state_directory_for_the_same_target_is_not_excluded` | apply（保留） | 否定例。下記「排他保証の限界」 |
+
+共通確認（`compete_while_held`。先行が Writer を保持中、親プロセスから実行）:
+
+| 競合操作 | 結果 |
+| --- | --- |
+| apply（`--apply` 相当） | 終了コード4、`status=busy`、`error=target_busy`、`executed=0` |
+| recover | 同上 |
+| enable-writes（`metadata`、`recover-metadata`） | 終了コード4、`busy`／`target_busy`。資格情報・確認プロンプトには到達しない |
+| disable-writes（全体、`--scope metadata`） | 終了コード4、`busy`／`target_busy` |
+| 別ハンドルでの `open_writer` | `Busy`（Writer は同時に1プロセスだけ） |
+| status | 終了コード0（許可）。先行の未解決意図が `pending=1` として見える |
+| dry-run | 終了コード0（許可。既存仕様どおり、Writer を取らない読み取りトランザクション） |
+| 競合前後の比較 | DB、承認ファイル（現行・旧形式）、journal のバイト列が不変。`Bridge` の書き込み件数が不変（競合プロセスの書き込み0件） |
+
+**B. 実バイナリの試験**（`tests/cli.rs` の `todoist_cli_processes_are_refused_while_another_process_owns_the_writer`、両構成）
+
+- Writer は子プロセス（`hold_todoist_writer_child`）が初期化し、そのまま保持する。ハーネス自身はロックファイルを一度も開かないので、親の FD が他の試験の子生成に継承されることはない。
+- 新しい CLI プロセス（`CARGO_BIN_EXE`）の結果:
+
+| 操作 | 終了コード・診断 |
+| --- | --- |
+| `--enable-writes`、`--enable-writes --scope recover-metadata`、`--disable-writes`、`--disable-writes --scope metadata`、`--migrate-state`、`--begin-restore` | 4、`busy`／`target_busy`（資格情報の参照前） |
+| `--status` | 0（`pending=0`） |
+| `--initialize` | 2、`already_initialized`（ロック不要の事前確認） |
+| `--cancel-restore` | 2、`restore_not_started`（停止記録がないので、ロック前に停止） |
+| `--apply`、`--recover` | 2、`notion_reader_identity_required`（下記の制約） |
+| 保持プロセスの SIGKILL 後の `--disable-writes` | 0、`write_approval_disabled`（新しいプロセスがロックを再取得） |
+
+DB は全操作の前後で不変で、停止記録も作られない。
+
+### 送信試行・到達・適用の区別
+
+「送信試行」は、子プロセスが Todoist の書き込み要求を送り、中継が受け取った件数。「到達」は、合成リモート（`Bridge`）が受け取ってコマンド記録（`commands`）に入った件数。「適用」は、`Bridge` がタスクの作成・変更として状態に反映した件数。`Bridge` は、受領を失った `item_add` の再送に対して保存済みの受領を返すだけで、タスクを新たに作らない（到達はするが、適用はしない）。
+
+| 試験・プロセス | 送信試行 | 到達 | 適用 |
+| --- | ---: | ---: | ---: |
+| apply 競合：先行 apply（保留→転送） | 1 | 1 | 1 |
+| apply 競合：親からの競合操作すべて | 0 | 0 | 0 |
+| recover 競合：準備の apply（同じプロセス内、受領を失わせる） | 1（中継なし） | 1 | 1 |
+| recover 競合：1つ目の先行 recover（保留中に SIGKILL、要求は破棄） | 1 | 0 | 0 |
+| recover 競合：2つ目の先行 recover（保留→転送） | 1 | 1 | 0（同じ UUID の再送で、保存済みの受領を返す） |
+| recover 競合：親からの競合操作すべて | 0 | 0 | 0 |
+| 別 StateStore：1つ目の apply（保留中に SIGKILL、要求は破棄） | 1 | 0 | 0 |
+| 別 StateStore：2つ目のディレクトリの apply（中継なし） | 1 | 1 | 1 |
+
+破棄した要求は、実環境なら送信の途中や送信後の切断に当たり、「到達したかどうか分からない」結果になり得る。そのため、先行 recover の意図は結果不明のまま残り、同じ UUID で復旧する前提を保つ。試験では中継が `Bridge` へ転送しないので、到達0件が確定している。
+
+### 実バイナリでの制約
+
+製品バイナリには、Todoist・Notion を loopback に向ける経路がない（テスト専用 feature も追加しない）。apply・recover・dry-run は、Writer の取得より前に `reader_bot` の確認と資格情報（macOS Keychain）の読み込みを行う。そのため合成環境の実バイナリでは、apply・recover の Writer 競合まで到達できない。`tests/cli.rs` の合成設定は `notion_reader_bot_id` を持たないので、`notion_reader_identity_required` で止まり、資格情報には触れない。apply・recover の競合は、A の CLI 関数を別プロセスで実行する試験で検証した。CLI のディスパッチ（`run_cli` → `run`）と実バイナリの違いは、設定の読み込みと `Clients::load` などの資格情報の取得だけである。
+
+### 計画ハッシュと承認の保護
+
+- 先行の書き込みで計画が変わると、その前に取得したハッシュは apply・recover のどちらでも拒否された（`plan_hash_mismatch`、終了コード2）。新しいプレビューで取り直したハッシュだけが通る。
+- 先行の保持中は、承認の発行・解除が `target_busy` で拒否され、承認ファイルは変化しない。
+
+### 排他保証の限界（別 StateStore）
+
+`a_second_state_directory_for_the_same_target_is_not_excluded` で否定例を確認した。
+
+- 同じ Notion データソース・Todoist アカウント・プロジェクトに対して、`state_directory` だけを変えた2つ目の StateStore を初期化・承認した。
+- 1つ目の StateStore の apply が Writer を保持して `item_add` を保留している間、同じディレクトリへの apply は終了コード4で拒否された。一方、2つ目のディレクトリからの apply は終了コード0で、独立した UUID の `item_add` を送信した。実運用なら、同じページに対する作成が2件 Todoist に届き得る。
+- 1つ目には未解決意図（`pending=1`）が残る。2つ目はそれを知らない。
+
+結論：現在の Writer lock は、`todoist-state.lock` を共有する1つの状態ディレクトリの中でしか排他しない。別ディレクトリ・別マシン（同じ対象を含む）の排他は保証しない。分散ロックは導入せず、「同一同期対象に対する稼働 StateStore は一つ」（AGENTS.md・TODOIST-STATE-RECOVERY.md）を運用制約として維持する。
+
+### 回帰検証
+
+すべて `TMPDIR="$(realpath "$TMPDIR")"` で実行した。
+
+| 試験 | 結果 |
+| --- | --- |
+| 新規 `contention` 4件（全機能版 bin、子の入口を含む） | 単独30回すべて成功 |
+| 新規の実バイナリ試験（通常版 `tests/cli.rs`） | 単独30回すべて成功 |
+| bin 全体（全機能版） | 10回とも58成功・1件 ignored |
+| `tests/cli.rs` 全体 | 通常版22件・全機能版27件が各10回すべて成功 |
+| 全回帰（既定並列） | 通常版：lib 796・bin 39・`tests/cli.rs` 22・doctest 12、計869成功・4件 ignored。全機能版：lib 830・bin 58・`tests/cli.rs` 27・doctest 12、計927成功・4件 ignored。失敗0 |
+| 静的チェック | `cargo fmt --all --check`、両構成の Clippy（`--all-targets -- -D warnings`）、`git diff --check` が成功 |
+
+件数の増分：通常版は +2（`tests/cli.rs` の試験と子の入口）、全機能版は +6（`contention` の4件と、`tests/cli.rs` の2件）。
+
+### 残存リスク
+
+- 実バイナリでの apply・recover の競合は未検証（上記の制約）。CLI 関数の試験とは、資格情報の取得経路だけが異なる。
+- 別 StateStore・別マシン間の排他はない（運用制約）。設定の `state_directory` の変更や DB の複製で、2つ目の稼働先が生まれ得る。
+- 競合の試験は loopback 環境で行った。Todoist・Notion の実 API での競合は未検証（Phase 3E-5D 以降）。
+- `tests/cli.rs` は、ハーネスがロックを開く既存の試験（`initialize`・`open_writer` を使うもの）で、5C-1B と同じ FD 継承が理論上は起こり得る。今回追加した試験はハーネスでロックを開かない。
+- Windows・Linux では未実行。
+
+### 変更ファイル（未コミット）
+
+| ファイル | 内容 |
+| --- | --- |
+| `src/cli/todoist/tests/loopback/contention.rs`（新規） | 子プロセスの入口、中継、競合試験3件 |
+| `src/cli/todoist/tests/loopback.rs` | `mod contention;` を追加 |
+| `tests/cli.rs` | Writer 保持用の子の入口と、実バイナリの競合試験 |
+| `docs/HANDOFF.md` | 5C-1B のコミット記録と 5C-2 の記録 |

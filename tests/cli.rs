@@ -1307,3 +1307,128 @@ fn todoist_restore_stop_is_enforced_by_new_cli_processes() {
     assert!(status.get("restore_stop").is_none());
     assert_eq!(status["write_approval"], "missing");
 }
+
+const TODOIST_HOLDER_ENV: &str = "ASSIGNMENT_MANAGER_TODOIST_WRITER_HOLDER";
+
+/// Initializes the state and holds its Writer until killed. The harness never
+/// opens the lock itself, so no harness descriptor can leak into a spawn.
+#[test]
+fn hold_todoist_writer_child() {
+    use assignment_manager::todoist_sync::state::StateStore;
+
+    let Some(directory) = std::env::var_os(TODOIST_HOLDER_ENV) else {
+        return;
+    };
+    let directory = Path::new(&directory);
+    let (target, _) = todoist_test_config();
+    StateStore::initialize(directory, &target).unwrap();
+    let _writer = StateStore::open_writer(directory, &target).unwrap();
+    fs::write(directory.join("holder-ready"), []).unwrap();
+    thread::sleep(Duration::from_secs(15));
+}
+
+#[test]
+fn todoist_cli_processes_are_refused_while_another_process_owns_the_writer() {
+    use assignment_manager::todoist_sync::state::DATABASE_NAME;
+    use serde_json::Value;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = test_home(&temp);
+    let (_, settings) = todoist_test_config();
+    let config = root.join("synthetic.json");
+    fs::write(&config, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let directory = root.join("todoist");
+    let mut holder = TestChild(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "hold_todoist_writer_child", "--nocapture"])
+            .env(TODOIST_HOLDER_ENV, &directory)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    while !directory.join("holder-ready").is_file() {
+        assert!(holder.0.try_wait().unwrap().is_none(), "holder exited");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "holder timed out"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let execute = |args: &[&str]| {
+        let command = ["--config", config.to_str().unwrap(), "sync", "todoist"];
+        let output = call(&temp, &[command.as_slice(), args].concat());
+        // Migration announces its target on stderr before taking the lock.
+        let expected = if args.contains(&"--migrate-state") {
+            "Todoist state migration "
+        } else {
+            ""
+        };
+        assert!(
+            stderr(&output).starts_with(expected)
+                && stderr(&output).lines().count() == usize::from(!expected.is_empty()),
+            "{}",
+            stderr(&output)
+        );
+        (
+            output.status.code(),
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        )
+    };
+    let database = fs::read(directory.join(DATABASE_NAME)).unwrap();
+    let v5 = format!("todoist-integrated-v5:{}", "0".repeat(64));
+    // Writer-side actions in a new CLI process stop at the lock before any
+    // credential lookup or network access.
+    for args in [
+        &["--enable-writes"][..],
+        &["--enable-writes", "--scope", "recover-metadata"],
+        &["--disable-writes"],
+        &["--disable-writes", "--scope", "metadata"],
+        &["--migrate-state"],
+        &["--begin-restore"],
+    ] {
+        let (code, out) = execute(args);
+        assert_eq!(code, Some(4), "{args:?}: {out}");
+        assert_eq!(out["status"], "busy", "{args:?}: {out}");
+        assert_eq!(out["error"], "target_busy", "{args:?}: {out}");
+    }
+    // Read-only actions do not take the Writer.
+    let (code, status) = execute(&["--status"]);
+    assert_eq!(code, Some(0), "{status}");
+    assert_eq!(status["pending"], 0);
+    let (code, out) = execute(&["--initialize"]);
+    assert_eq!(
+        (code, out["error"].as_str()),
+        (Some(2), Some("already_initialized"))
+    );
+    // Without a stop record there is nothing to cancel; no lock is needed.
+    let (code, out) = execute(&["--cancel-restore"]);
+    assert_eq!(
+        (code, out["error"].as_str()),
+        (Some(2), Some("restore_not_started"))
+    );
+    // Without a reader bot in this synthetic config, apply and recover stop
+    // before credentials; the default binary has no loopback route to reach
+    // the Writer here (covered with CLI functions in the binary's unit tests).
+    for args in [
+        &["--apply", "--expect-plan-hash", &v5][..],
+        &["--recover", "--expect-plan-hash", &v5],
+    ] {
+        let (code, out) = execute(args);
+        assert_eq!(code, Some(2), "{args:?}: {out}");
+        assert_eq!(
+            out["error"], "notion_reader_identity_required",
+            "{args:?}: {out}"
+        );
+    }
+    assert_eq!(fs::read(directory.join(DATABASE_NAME)).unwrap(), database);
+    assert!(!directory.join("todoist-restore-stop.v1.json").exists());
+
+    holder.0.kill().unwrap();
+    holder.0.wait().unwrap();
+    // The OS released the killed holder's lock for the next process.
+    let (code, out) = execute(&["--disable-writes"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(out["status"], "write_approval_disabled");
+    assert_eq!(fs::read(directory.join(DATABASE_NAME)).unwrap(), database);
+}
