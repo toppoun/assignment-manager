@@ -5,7 +5,7 @@
 ## 現在の状態（2026-11-30）
 
 - ブランチ `feature/notion-sync`。製品コードの基準は `d706e8680f8aea812edb3af8f58b201d361b9434`（`feat(todoist): guard backup restoration and safely cancel restores`）。その上に文書コミット `f4d62e9`（`docs: establish agent guidelines and development handoff`）がある。
-- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）を実施した（試験の追加だけ、未コミット、レビュー待ち）。
+- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）は承認され、`c9ca4c2` でコミットした。Phase 3E-5C-3（外部変更・計画失効・競合保護の監査と試験の追加）は承認され、コミットした。**Phase 3E-5C は終了**。次は Windows へ移行し、5C 全体の回帰検証を行ってから Phase 3E-5D の実環境検証へ進む。
 - 現行の版: 計画ハッシュ `todoist-integrated-v5`、通常承認 `integrated-sync-v3`、復旧承認 `integrated-sync-v2`、Todoist StateStore schema v2。コードの定数（`src/todoist_sync/integrated.rs`、`src/todoist_sync/integrated/execution/preview.rs`、`src/todoist_sync/state.rs`）と一致することを確認済み。LMS 用 DB の schema v3（`src/persistence.rs`）は別物。
 
 ## 実装済み
@@ -33,6 +33,7 @@ Notion スナップショット取得、Todoist API クライアント、メタ�
 | --- | --- | --- |
 | macOS（Apple M2、Rust 1.97.1） | 5B-3C-3 | 通常版866件成功、全機能版920件成功、各4件 ignored（単独実行の件数）。既定並列と4スレッド反復で低頻度の `Busy`（5B-3C-2 は通常版、5B-3C-3 は全機能版で発生）。両構成の Clippy・fmt・`git diff --check` 成功 |
 | Windows | 5B-2R | 通常版820件成功・1件 ignored、全機能版875件成功・1件 ignored |
+| macOS 26（Apple M2、Rust 1.97.1） | 3E-5C-3（2026-11-30） | 既定並列の全回帰で通常版874成功・4件 ignored、全機能版932成功・4件 ignored、失敗0。新規の外部変更・承認の試験は各20回成功。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
 | macOS 26（Apple M2、Rust 1.97.1） | 3E-5C-2（2026-11-30） | 既定並列の全回帰で通常版869成功・4件 ignored、全機能版927成功・4件 ignored、失敗0（`tests/cli.rs`・doctest まで実行）。新規の競合試験は単独30回と、bin・`tests/cli.rs` 全体での10回反復がすべて成功。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
 | macOS 26（Apple M2、Rust 1.97.1） | 3E-5C-1B（2026-11-30） | 既定並列の全回帰3回で、通常版は867成功・4件 ignored、全機能版は921成功・4件 ignored。両構成とも毎回 lib・bin・`tests/cli.rs`・doctest まで実行され、失敗0。bin の既定並列40回は両構成とも全回成功。予期しない `Busy` 0件。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
 | Windows 11（x86_64 MSVC、Rust 1.97.1） | 3E-5W（2026-11-30） | 通常版858件成功・1件 ignored、全機能版918件成功・1件 ignored、失敗0件。重点反復は両構成5回とも成功、`Busy` なし。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
@@ -47,9 +48,9 @@ Notion スナップショット取得、Todoist API クライアント、メタ�
 
 | OS | 未検証 |
 | --- | --- |
-| Windows | 既定並列の全件回帰の反復（3E-5W では各構成1回のみ）。`MoveFileExW` の書き抜きが電源断後に保たれるか、他プロセスが開いている稼働 DB の置換時の挙動（ウイルス対策・インデクサーによる共有違反を含む）。CLI バイナリ（`tests/cli.rs`）経由の Todoist 操作は重点反復の対象外 |
+| Windows | 5C 関連の変更（5C-1B のテスト基盤、5C-2・5C-3 の試験）の全回帰（5C-W で実施予定）。既定並列の全件回帰の反復（3E-5W では各構成1回のみ）。`MoveFileExW` の書き抜きが電源断後に保たれるか、他プロセスが開いている稼働 DB の置換時の挙動（ウイルス対策・インデクサーによる共有違反を含む）。CLI バイナリ（`tests/cli.rs`）経由の Todoist 操作は重点反復の対象外 |
 | macOS | `tests/cli.rs` の同じ機構による `Busy`（理論上あり得るが、単独実行15回と全回帰9回で再現なし、未対策） |
-| Linux | 全件回帰、復元・取り消し、強制終了、排他 |
+| Linux | 全件回帰、復元・取り消し、強制終了、排他、5C 関連の変更 |
 | 全 OS | 物理的な電源断とストレージ媒体の永続性 |
 
 ## 次の工程
@@ -58,9 +59,10 @@ Notion スナップショット取得、Todoist API クライアント、メタ�
 2. Phase 3E-5C-1A：macOS `State(Busy)` の原因調査（承認済み）
 3. Phase 3E-5C-1B：テスト基盤の修正（承認済み、`3454b33`）
 
-5C-1A・5C-1B は macOS 上の Claude Code で実施する。Windows の結果だけで完了としない。
-4. **Phase 3E-5C-2**：別プロセス間の CLI 排他（試験を追加、レビュー待ち）
-5. Phase 3E-5C-3：外部変更・計画失効・競合保護
+5C-1A〜5C-3 は macOS 上の Claude Code で実施した。5C-W は Windows で行い、macOS の結果だけで Windows を検証済みとしない。
+4. Phase 3E-5C-2：別プロセス間の CLI 排他（承認済み、`c9ca4c2`）
+5. Phase 3E-5C-3：外部変更・計画失効・競合保護（承認済み、コミット済み）。**Phase 3E-5C 終了**
+5a. **Phase 3E-5C-W**：Windows で 5C 全体の回帰検証。通常版・全機能版の全回帰、5C-1B のテスト基盤（lib のゲート、bin の範囲排他）、5C-2 の別プロセス競合試験（`contention`、`tests/cli.rs` の実バイナリ試験）、5C-3 の外部変更・承認試験。macOS の結果だけで完了としない
 6. Phase 3E-5D：実環境での所有権保護
 7. Phase 3E-5E：性能測定・API 要求数の改善
 8. Phase 3E-5F：最終レビュー
@@ -379,7 +381,7 @@ bin の確認方法：`pause_test_child` に一時的なテスト限定の記録
 | `AGENTS.md` | 使用言語のルール（5C-1A 後に追加） |
 | `docs/HANDOFF.md` | 5C-1A・5C-1B の記録 |
 
-## Phase 3E-5C-2：別プロセス間の CLI 排他（2026-11-30、レビュー待ち）
+## Phase 3E-5C-2：別プロセス間の CLI 排他（2026-11-30、承認済み、`c9ca4c2`）
 
 macOS 26、Apple M2、Rust 1.97.1。5C-1B を `3454b33` でコミットした後に実施した。変更は試験の追加だけで、製品コード・ロック条件・再試行・`busy_timeout`・Cargo feature は変えていない。未コミット。
 
@@ -509,3 +511,141 @@ DB は全操作の前後で不変で、停止記録も作られない。
 | `src/cli/todoist/tests/loopback.rs` | `mod contention;` を追加 |
 | `tests/cli.rs` | Writer 保持用の子の入口と、実バイナリの競合試験 |
 | `docs/HANDOFF.md` | 5C-1B のコミット記録と 5C-2 の記録 |
+
+## Phase 3E-5C-3：外部変更・計画失効・競合保護（2026-11-30、承認済み）
+
+macOS 26、Apple M2、Rust 1.97.1。5C-2 を `c9ca4c2` でコミットした後に実施した。既存実装の監査と、不足する合成試験の追加だけで、製品コードは変更していない。未コミット。実 API・資格情報（Keychain）には触れていない。
+
+### 再照合の仕組み（監査結果）
+
+`src/todoist_sync/integrated/execution.rs` の `apply_reviewed_at` と `apply_writes`。
+
+1. Writer を取得し、Notion と Todoist を取得し直す（`Capture::read`）。このプレビューのハッシュがレビュー済みのハッシュと違えば `PlanChanged` で止まる。上限、承認（`authorize`）、Notion Writer の有無も、ここで確認する。
+2. 新規の書き込み（`NewWrites`）では、**各書き込みの直前**にもう一度取得する。
+   - 1件目：計画ハッシュの全体が一致すること。
+   - 2件目以降：`verify_remaining` で次の一致を求め、違えば `PlanChanged` で止まる。
+     - 認証主体・隔離・保護状態・復旧候補（`same_isolation`）が同じ
+     - アクティブなタスク ID の集合が期待どおり
+     - 上限内で、ラベル所有権の取り消しがない
+     - 未処理の行が当初と完全に一致する
+     - 処理済みの行が期待した結果（タスク ID・Notion の観測・完了状態・基準）になっている
+3. 作成を含む場合は、最後の書き込みの後にもう一度取得し、作成した行だけ基準を初期化する（`repreview_required`）。
+4. 復旧では、送信の直前に取得し直し、ハッシュの一致を求める（`run_recovery`）。完了の初回送信は、直前に子孫を読み直す（`initial_send_rechecks_new_manual_children_immediately_before_send`）。
+5. 取得のたびに、読み取りボット（`/v1/users/me`）・Todoist アカウント・プロジェクト・完了 Writer の主体を確認し直す（`Identity`）。計画には `active_tasks` と `project_capacity` が含まれる。
+
+### 既存の試験で確認済みだった範囲
+
+| 区分 | 代表的な既存の試験 | 確認内容 |
+| --- | --- | --- |
+| 計画ハッシュの不一致 | `integrated_plan_hash_changes_for_edits_and_authentication_without_touching_state`、`reviewed_hash_mismatch_precedes_readback_and_any_local_ownership_changes`、`reviewed_matching_hash_applies_and_mismatched_source_sends_nothing`、loopback の `plan_hash_mismatch` | Notion のタイトル変更・認証主体の変更で送信0件、DB 不変 |
+| プレビュー後の変更 | `moving_completing_or_changing_task_structure_blocks_an_approved_update`、`fresh_notion_course_and_status_are_checked_even_with_same_last_edited_time`、`prepared_update_with_changed_expected_value_stays_unsent` | 旧 apply の経路で、移動・完了・構造の変更、授業・状態の変更、準備済み更新の期待値の変更で送信しない |
+| 複数操作の途中 | `integrated_remaining_set_rejects_both_a_changed_row_and_an_unapproved_new_row`、`isolation_counts_the_full_write_batch_and_rechecks_between_operations`、`integrated_unknown_stops_following_operations_and_keeps_saved_uuid`、loopback `cli_approval_lock_and_apply_lock_exclude_each_other_and_changed_batch_stops` | **Notion 側**で後続の行が変わる・新しい行が追加されると、先行は確定、後続は未実行、`partial`（終了コード3）・`repreview_required` |
+| 管理値・所有権 | `only_differing_managed_fields_are_updated_and_a_local_edit_is_held`、`previous_label_ownership_controls_removals_and_manual_labels_are_kept`、`missing_edited_or_duplicated_description_lines_are_held`、`unowned_matching_labels_are_ambiguous_even_for_alternate_casing`、`a_removed_owned_label_is_not_reclaimed_when_reintroduced_manually` | 計画の段階で、利用者の編集・手動ラベル・説明を保護する |
+| 完了・再開・階層 | `completion::observation::tests` 一式、`todoist_apply::tests::initial_send_rechecks_new_manual_children_immediately_before_send`、`newly_detected_manual_child_in_later_page_blocks_send`、`active_hierarchy_detects_transitive_descendants…`、`agreement_changes_and_reopen_conflicts_precede_metadata` | 完了・再開・子孫・祖先の変化で保留し、送信直前に子孫を再確認する |
+| 新しい未解決意図・復旧候補 | `reviewed_pending_state_and_replay_expiration_change_the_hash_without_mutation`、`recovery_selection_rejects_new_priority_lost_readback_and_incomplete_listing`、`integrated_recovery_replay_window_changes_hash…`、`isolation_process_restart_prioritizes_new_intent_and_preserves_original` | 意図・再送期限・復旧候補の変化でハッシュが変わり、未レビューの復旧を実行しない |
+| 方向別承認・上限 | `integrated_review_policy_keeps_a_disabled_direction_held`、`integrated_missing_scope_or_limit_blocks_the_whole_batch`、`capacity_and_change_limits_block_the_entire_plan`、`after_recovery_new_plan_requires_its_own_approval`、`reviewed_recovery_needs_approval_and_cannot_apply_the_background_plan` | 承認の不足・上限の超過で全体を停止。通常承認と復旧承認を区別 |
+| 承認の束縛・主体 | CLI `scoped_approval_is_bound_to_policy_authentication_target_and_database`、loopback `cli_only_requests_writer_when_needed_and_rejects_missing_or_wrong_writer`（読み取りボット・Writer の主体の不一致）、lib `todoist_apply::tests::project_becoming_public_or_shared_after_approval_stops_before_send` | 旧ポリシー・完了の上限・読み取りボット・DB の複製で承認が Stale。主体の不一致、公開・共有への変化で停止 |
+
+不足していたのは、**Todoist 側**の外部変更（プレビュー後と複数操作の途中）、プレビュー後の Notion の期限・完了、容量の変化、承認と書き込み方向・メタデータの上限・同期対象・完了 Writer との束縛だった。
+
+### 追加した試験
+
+**`src/todoist_sync/integrated/execution/external_change_tests.rs`**（lib。既存の `Fixture`・`Remote` を再利用し、スクリプトの任意の応答の直後に Todoist の合成状態を書き換える `then_change` を使う）。前提は、通常の承認済み apply で作成・紐付けた2件（TaskA・TaskB、基準あり）。
+
+| 試験 | 変更 | 結果 |
+| --- | --- | --- |
+| `todoist_edits_between_preview_and_apply_stop_before_any_send` | プレビュー後、適用の再取得の前に TaskA を変える：管理値（タイトル）の手動変更、説明の書き換え、別プロジェクトへの移動、削除、完了、TaskB の子にする | 6種とも `PlanChanged`、`repreview_required`、送信0件、DB のバイト列が不変 |
+| 同上 | 手動ラベルの追加 | 計画は変わらず（管理外のラベル）、承認済みの更新（タイトル）が実行される。送信内容に `labels` は含まれず、手動ラベルは残る |
+| `notion_edits_between_preview_and_apply_stop_before_any_send` | Notion のタイトル再変更、期限の追加、完了 | 3種とも `PlanChanged`、送信0件、DB 不変 |
+| `todoist_edits_after_the_first_update_stop_the_second_and_add_nothing` | 2件の更新を承認し、1件目（TaskA）の確定後・2件目の送信前に TaskB を上と同じ7種で変える | 手動ラベル以外の6種：`PlanChanged`、1件目は Confirmed で管理値を保持、2件目は NotExecuted、`repreview_required`。追加の送信なし（記録は作成2＋更新1のみ）、未解決意図0、TaskB の紐付け・管理値は不変。再プレビューはハッシュが変わり、TaskB を再作成しない。説明以外の5種は TaskB の操作の種類も変わる。説明の書き換えは、管理外の説明なので同じ更新が再提示されるが、観測が変わるので慎重側に停止する。手動ラベル：2件目も実行され、`labels` を送らず手動ラベルが残る |
+| `notion_priority_and_course_edits_between_preview_and_apply_stop_before_any_send`（最終レビュー時に追加） | 対応付けた優先度（`high`→4）の設定、授業の改名 | 2種とも `PlanChanged`、`repreview_required`、送信0件、DB 不変。既存の授業変更の試験は旧 apply の経路だけで、優先度のプレビュー後の変更は試験がなかった |
+| `capacity_reached_between_preview_and_apply_or_mid_batch_stops_creation` | アクティブ198件で作成2件を承認し、プレビュー後、または1件目の作成後に、外部で101件追加して容量（300）を超えさせる | どちらも `PlanChanged`（アクティブ件数は計画の一部で、上限判定の前にハッシュまたは未処理分の照合で止まる）。作成はそれぞれ0件・1件 |
+
+**`src/cli/todoist/tests.rs` の `approvals_do_not_cover_changed_directions_limits_target_or_writer`**（bin）
+
+- 6種の承認を発行した後、設定の次のいずれかだけを変えて評価すると、6種すべてが Stale・認可0になる：書き込み方向（`to_notion`）、作成上限、更新上限、Todoist プロジェクト、Todoist アカウント、完了 Writer のボット ID。
+- 評価だけでは承認ファイルを書き換えない。元の設定では6種とも Current のまま。
+
+### API 書き込み件数
+
+| 試験 | 外部変更の後の書き込み |
+| --- | --- |
+| プレビュー後の変更（手動ラベル以外の11種） | 0件 |
+| プレビュー後の手動ラベル追加 | 承認済みの更新1件（`labels` なし） |
+| 途中の変更（手動ラベル以外の6種） | 1件目の承認済み更新1件だけ。2件目は送信なし |
+| 途中の手動ラベル追加 | 承認済みの更新2件（どちらも `labels` なし） |
+| 容量（プレビュー後／途中） | 0件／1件目の作成1件だけ |
+
+### 外部変更時の停止条件（まとめ）
+
+- プレビューから適用まで：適用の最初の取得で、計画ハッシュが一致しなければ `PlanChanged`（DB・リモートとも無変更）。ハッシュには、各行の操作・観測・基準・意図、`active_tasks`、`project_capacity`、上限、方向、主体が入る。
+- 複数操作の途中：各書き込みの直前に取得し直し、`verify_remaining` の条件が崩れれば、その時点で停止する。確定済みの操作は保持し、後続は `NotExecuted`。新しい行や復旧候補を、当初の計画に追加して実行しない。CLI は `partial`（終了コード3）と `repreview_required` を返す。
+- 管理外の値（手動ラベル）の変化だけでは止まらない。その場合も、承認済みの差分だけを送り、手動の値を送らない。
+
+### 承認・設定・資格情報の競合（調査結果）
+
+| 対象 | 実装 | 評価 |
+| --- | --- | --- |
+| 書き込み方向・操作上限・同期対象・読み取りボット・完了 Writer・旧ポリシーの変更 | 承認の文脈（`approval.rs` の `Context`）が、ポリシーの版、メタデータのポリシー（対象・プロパティ・マッピング・上限）、対象、読み取りボット、完了 Writer、完了上限、方向、DB の正規パスと作成時刻のハッシュを持つ | 変更後の設定では Stale（既存の試験と今回の試験）。設定は各 CLI プロセスの開始時に1回だけ読む。実行中に設定ファイルが変わっても、実行中のプロセスは読み込み時の設定と承認で一貫して判定する |
+| 通常承認と復旧承認 | scope ごとに別々の承認。recover は復旧フェーズと復旧 scope を要求 | 既存の試験で確認済み |
+| 認証主体の変更 | 取得のたびに主体を確認し、計画ハッシュにも含める | 主体が変わると `PlanChanged` または主体の不一致で停止（既存の試験） |
+| 同じ主体の資格情報の交換 | 承認はトークンに結び付かない。登録（`--register-token`、`--register-reader`、`--register-writer`）は、保存前に新しいトークンの主体を設定（アカウント ID・ボット ID・Writer の主体）と照合する | 同じ主体なら承認とハッシュはそのまま有効。設計どおり。別の主体のトークンは登録時に拒否される |
+| 実行中の資格情報の更新 | 登録は Writer lock を取らない。実行中のプロセスは、開始時（Notion・Todoist）と apply の最初のプレビュー後（完了 Writer）に読んだトークンをメモリに保持する | 実行中のプロセスは影響を受けない。完了 Writer だけは別の時点で読むが、取得のたびに主体を確認するので、主体が変われば停止する。古いトークンが Todoist・Notion 側で失効すると `Unauthorized` で停止し、送信中なら結果不明として既存の復旧に入る |
+
+修正が必要な問題は見つからなかった。
+
+### 残る競合窓
+
+- **現在の再照合で防げるもの**：プレビューから適用まで、および複数操作の間に起きた、計画（操作・観測・件数・主体・意図）を変える外部変更のうち、**各書き込みの直前の再取得より前に起きたもの**。手動ラベルなど計画に影響しない変更は止めないが、送らない。
+- **再照合の後の窓**：各書き込みの直前の取得（Notion の取得が先、Todoist の取得が後）の開始から、Todoist・Notion がその書き込みを反映するまで。この間の外部編集は検出できない。完了の初回送信は直前に子孫を読み直すので、子孫についての窓は短い。
+- **条件付き更新**：Todoist の `item_update` と Notion の `PATCH /v1/pages` に、版や ETag を前提とする条件付き更新は、このコードでは使っていない。API 側で利用できるかは今回確認していない（実 API・外部文書への接続は行っていない）。原子的な「確認して書く」は保証できない。
+- **誤更新を完全には防げないケース**（窓の中で同じタスクが編集された場合）:
+  - 管理値（タイトル・期限・優先度）を利用者が変えた直後に、承認済みの更新が上書きする（失われた更新）。
+  - ラベルの更新は、観測した手動ラベルを含むリスト全体を送る。窓の中で追加された手動ラベルは消え得る。
+  - 説明の更新は、管理行を置き換えた説明全体を送る。窓の中の説明の編集は失われ得る。
+  - Notion の完了は状態プロパティだけを PATCH する。窓の中の状態の変更は上書きされ得る。
+- **読み戻しで検出できる範囲**：書き込みの後に入った編集は、読み戻しが管理値と一致しないので確定させず、`needs_review` 等で止まる。書き込みの前に入って上書きされた編集は、読み戻しが期待値と一致するので検出できない。
+- 窓を狭めるには、送信の直前に対象タスクを個別に読み直す方法がある。ただし要求数が増え、窓もなくならない。性能・要求数の評価と合わせて 5E 以降で検討する。
+
+### 回帰検証
+
+すべて `TMPDIR="$(realpath "$TMPDIR")"` で実行した。
+
+| 試験 | 結果 |
+| --- | --- |
+| 新規 `external_change_tests` 4件（lib） | 20回すべて成功 |
+| 新規 `approvals_do_not_cover_changed_directions_limits_target_or_writer`（bin） | 20回すべて成功 |
+| 全回帰（既定並列） | 通常版：lib 800・bin 40・`tests/cli.rs` 22・doctest 12、計874成功・4件 ignored。全機能版：lib 834・bin 59・`tests/cli.rs` 27・doctest 12、計932成功・4件 ignored。失敗0。毎回 doctest まで実行 |
+| 静的チェック | `cargo fmt --all --check`、`git diff --check` 成功。両構成の Clippy は、初回に新規試験の型（`type_complexity`）で失敗したため、型の別名に直して再実行し成功。修正後に bin を両構成で再実行し、40成功・59成功（各1件 ignored） |
+
+件数の増分（5C-2 比）：通常版は +5（lib 4、bin 1）、全機能版は +5（lib 4、bin 1）。
+
+最終レビュー時に `notion_priority_and_course_edits_between_preview_and_apply_stop_before_any_send` を追加し、`external_change` の5件を通常版 lib で実行して成功した。全回帰は再実行していない（指示により）。期待件数は通常版875件・全機能版933件（各4件 ignored）。
+
+### 最終レビューでの確認
+
+| 項目 | 結果 |
+| --- | --- |
+| Notion の優先度・授業の変更による計画失効 | 既存の授業変更の試験は旧 apply の経路だけだった。統合経路の試験を追加し、確認した |
+| 複数操作の途中の手動ラベル追加 | 後続の承認済み更新は実行され、`labels` を送らず、手動ラベルは残る（既存の今回試験） |
+| 停止時の追加実行 | 未レビューの操作・新しい意図は追加されない。DB のバイト列、送信記録、未解決意図0件で確認 |
+| 通常承認と復旧承認の区別 | 製品コードは無変更。既存の試験（`reviewed_recovery_needs_approval_and_cannot_apply_the_background_plan`、`after_recovery_new_plan_requires_its_own_approval`、loopback の `metadata_recovery` 不足の拒否）で維持 |
+| 原子性の記述 | 再取得の後の窓は検出・防止できないと記述。条件付き更新は未確認と明記 |
+
+### 残存リスク（5C 終了時点）
+
+- Todoist・Notion API 側の条件付き更新（版・ETag を前提とする更新）の対応状況は未確認。5E で公式仕様と性能を合わせて評価する。
+- 最後の読み取りの後に発生し、こちらの書き込みで上書きされた外部編集は検出できない（読み戻しが期待値と一致するため）。
+- 同じ主体の資格情報に交換しても、承認は維持される（承認はトークンに結び付かない）。
+- 実行中のクライアントは、すでに読み込んだ資格情報を保持する。運用上、資格情報の交換は同期を停止してから行う。
+- 別 StateStore・別マシン間の排他はない（単一稼働 StateStore の運用制約）。
+- 最新の 5C 関連の変更（5C-1B のテスト基盤、5C-2・5C-3 の試験）は、Windows・Linux で未検証。
+
+### 変更ファイル（未コミット）
+
+| ファイル | 内容 |
+| --- | --- |
+| `src/todoist_sync/integrated/execution/external_change_tests.rs`（新規） | 外部変更の試験5件 |
+| `src/todoist_sync/integrated/execution/tests.rs` | 上のモジュールの登録 |
+| `src/cli/todoist/tests.rs` | 承認の束縛の試験1件 |
+| `docs/HANDOFF.md` | 5C-2 のコミット記録と 5C-3 の記録 |

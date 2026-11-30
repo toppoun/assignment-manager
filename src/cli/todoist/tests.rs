@@ -514,3 +514,61 @@ fn result_codes_distinguish_partial_unknown_and_manual_review() {
         "[redacted]"
     );
 }
+
+/// Phase 3E-5C-3: a configuration edited after approval (for example by a
+/// later process) cannot reuse grants issued under the previous settings.
+#[test]
+fn approvals_do_not_cover_changed_directions_limits_target_or_writer() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("synthetic.json");
+    let json = with_completion(config_json());
+    let original = settings(&path, &json);
+    StateStore::initialize(&original.directory, &original.target).unwrap();
+    let writer = StateStore::open_writer(&original.directory, &original.target).unwrap();
+    for scope in approval::SCOPES {
+        approval::enable(&original, &writer, scope).unwrap();
+    }
+    drop(writer);
+    let granted = std::fs::read(original.directory.join(approval::FILE_NAME)).unwrap();
+    type Edit = (&'static str, fn(&mut Value));
+    let edits: [Edit; 6] = [
+        ("direction", |json| {
+            json["directions"]["to_notion"] = json!(false)
+        }),
+        ("create_limit", |json| json["limits"]["create"] = json!(3)),
+        ("update_limit", |json| json["limits"]["update"] = json!(1)),
+        ("project", |json| {
+            json["todoist_project_id"] = json!("SyntheticOtherProject");
+        }),
+        ("account", |json| {
+            json["todoist_account_id"] = json!("SyntheticOtherAccount");
+        }),
+        ("writer_bot", |json| {
+            json["notion_completion_writer"]["bot_id"] =
+                json!("00000000-0000-4000-8000-000000000012");
+        }),
+    ];
+    for (label, edit) in edits {
+        let mut changed = json.clone();
+        edit(&mut changed);
+        let statuses = approval::status(&settings(&path, &changed)).unwrap();
+        assert!(approval::authorized(&statuses).is_empty(), "{label}");
+        assert!(
+            statuses
+                .values()
+                .all(|status| *status == ApprovalStatus::Stale),
+            "{label}"
+        );
+        // Evaluating a changed configuration neither rewrites nor revokes grants.
+        assert_eq!(
+            std::fs::read(original.directory.join(approval::FILE_NAME)).unwrap(),
+            granted,
+            "{label}"
+        );
+    }
+    assert_eq!(
+        approval::authorized(&approval::status(&original).unwrap()).len(),
+        6
+    );
+}
