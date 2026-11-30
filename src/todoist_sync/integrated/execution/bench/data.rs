@@ -51,6 +51,10 @@ pub(super) struct Spec {
     pub(super) to_notion: bool,
     /// Largest number of dry-run (and apply) rounds in one sample.
     pub(super) max_cycles: usize,
+    /// Also apply when the first dry-run already has nothing to do.
+    pub(super) apply_unchanged: bool,
+    /// Also time the local part of `status` before the first dry-run.
+    pub(super) measure_status: bool,
 }
 
 impl Default for Spec {
@@ -84,6 +88,8 @@ impl Default for Spec {
             to_todoist: true,
             to_notion: true,
             max_cycles: 3,
+            apply_unchanged: false,
+            measure_status: false,
         }
     }
 }
@@ -111,6 +117,7 @@ impl Spec {
             todoist_page_size: self.todoist_page_size,
             latency_ms: self.latency_ms,
             faults: self.faults.clone(),
+            idle_timeout: None,
         }
     }
 }

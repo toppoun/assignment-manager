@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
     sync::mpsc,
     thread,
@@ -37,7 +37,12 @@ impl Request {
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut reader = BufReader::new(stream);
+        Self::read_from(&mut BufReader::new(stream))
+    }
+
+    /// Read exactly one request. A connection that serves several requests must
+    /// keep the same reader, so that no buffered bytes are lost.
+    pub(crate) fn read_from(reader: &mut impl BufRead) -> Self {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         let mut parts = line.split_whitespace();
@@ -64,6 +69,12 @@ impl Request {
             headers,
             body: String::from_utf8(body).unwrap(),
         }
+    }
+
+    pub(crate) fn wants_close(&self) -> bool {
+        self.headers
+            .get("connection")
+            .is_some_and(|value| value.eq_ignore_ascii_case("close"))
     }
 
     pub(crate) fn authenticates(&self, token: &str) -> bool {

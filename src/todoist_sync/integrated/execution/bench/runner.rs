@@ -23,8 +23,12 @@ const CHILD_TIMEOUT: Duration = Duration::from_secs(1_800);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) enum Op {
+    /// What `status` does with the StateStore: open it read-only and count.
+    Status,
     Preview,
-    Apply { hash: String },
+    Apply {
+        hash: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,6 +66,20 @@ pub(super) fn execute(
     op: &Op,
 ) -> Outcome {
     let start_peak_memory_bytes = peak_memory_bytes();
+    if matches!(op, Op::Status) {
+        let started = Instant::now();
+        let summary = StateStore::open_read_only(directory, &target())
+            .unwrap()
+            .summary()
+            .unwrap();
+        return Outcome {
+            elapsed_us: started.elapsed().as_micros() as u64,
+            counts: BTreeMap::from([("bindings".into(), summary.bindings)]),
+            start_peak_memory_bytes,
+            peak_memory_bytes: peak_memory_bytes(),
+            ..Outcome::default()
+        };
+    }
     let timeout = Duration::from_millis(spec.client_timeout_ms);
     let reader: NotionClient = notion_mock::loopback_client(address, READER_TOKEN, timeout);
     let writer_client = notion_mock::loopback_client(address, WRITER_TOKEN, timeout);
@@ -111,6 +129,7 @@ pub(super) fn execute(
     let mut outcome = Outcome::default();
     let started = Instant::now();
     match op {
+        Op::Status => unreachable!("returned above"),
         Op::Preview => match preview_integrated(input) {
             Ok(preview) => {
                 outcome.elapsed_us = started.elapsed().as_micros() as u64;
@@ -240,6 +259,8 @@ pub(super) fn execute_in_child(
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub(super) struct Traffic {
+    /// TCP connections accepted while this step ran. Set by the caller.
+    pub(super) connections: usize,
     pub(super) notion_requests: usize,
     pub(super) todoist_requests: usize,
     pub(super) by_endpoint: BTreeMap<String, usize>,
@@ -257,6 +278,7 @@ pub(super) struct Traffic {
     pub(super) writes_duplicate: usize,
     /// Time the server spent on requests, including injected latency.
     pub(super) server_busy_us: u64,
+    pub(super) server_busy_by_endpoint_us: BTreeMap<String, u64>,
 }
 
 impl Traffic {
@@ -278,6 +300,10 @@ impl Traffic {
             traffic.writes_applied += usize::from(entry.applied);
             traffic.writes_duplicate += usize::from(entry.duplicate);
             traffic.server_busy_us += entry.busy_us;
+            *traffic
+                .server_busy_by_endpoint_us
+                .entry(entry.endpoint.into())
+                .or_default() += entry.busy_us;
         }
         let count = |label: &str| traffic.by_endpoint.get(label).copied().unwrap_or(0);
         traffic.captures = count(server::NOTION_COURSES_SCHEMA);

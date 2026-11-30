@@ -6,7 +6,8 @@
 
 use std::{
     io::Write as _,
-    path::PathBuf,
+    panic::{self, AssertUnwindSafe},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -21,12 +22,16 @@ use super::*;
 
 #[path = "bench/data.rs"]
 mod data;
+#[path = "bench/expect.rs"]
+mod expect;
 #[path = "bench/model_tests.rs"]
 mod model_tests;
 #[path = "bench/runner.rs"]
 mod runner;
 #[path = "bench/server.rs"]
 mod server;
+#[path = "bench/server_tests.rs"]
+mod server_tests;
 
 use data::{Dataset, Spec};
 use runner::{JournalSampler, Op, Traffic};
@@ -87,9 +92,11 @@ fn bench_run() {
         "all_features":cfg!(feature = "synthetic-https-fixture"),
         "warmup":warmup,"samples":samples,
         "notion_request_interval_ms":0,
+        "connections":"keep-alive",
         "started_at":Utc::now(),
     });
     writeln!(output, "{environment}").unwrap();
+    let mut invalid = Vec::new();
     for spec in specs {
         if only.as_ref().is_some_and(|only| !spec.name.contains(only)) {
             continue;
@@ -106,10 +113,46 @@ fn bench_run() {
         )
         .unwrap();
         let mut timings = BTreeMap::<(usize, &str), Vec<[u64; 3]>>::new();
+        let mut rejected = 0;
         for sample in 0..warmup + samples {
             let warm = sample < warmup;
-            for step in run_sample(&spec, &dataset) {
-                if !warm {
+            let run = panic::catch_unwind(AssertUnwindSafe(|| {
+                run_sample(
+                    &spec,
+                    &dataset,
+                    spec.behaviour(),
+                    |server, directory, op| {
+                        runner::execute_in_child(CHILD_TEST, server, directory, &spec, op)
+                    },
+                )
+            }));
+            // A sample with any problem is recorded and left out as a whole.
+            let (steps, problems) = match run {
+                Ok(steps) => {
+                    let problems = expect::check(&spec, &steps);
+                    (steps, problems)
+                }
+                Err(cause) => (Vec::new(), Some(vec![panic_message(&cause)])),
+            };
+            let validation = match &problems {
+                None => "not_applicable",
+                Some(problems) if problems.is_empty() => "ok",
+                Some(_) => "failed",
+            };
+            if validation == "failed" {
+                rejected += usize::from(!warm);
+                invalid.push(format!("{} sample {sample}", spec.name));
+                eprintln!("INVALID {} sample {sample}: {problems:?}", spec.name);
+                writeln!(
+                    output,
+                    "{}",
+                    json!({"record":"anomaly","name":spec.name,"sample":sample,
+                        "warmup":warm,"problems":problems})
+                )
+                .unwrap();
+            }
+            for step in steps {
+                if !warm && validation != "failed" {
                     timings.entry((step.cycle, step.kind)).or_default().push([
                         step.outcome.elapsed_us,
                         step.traffic.server_busy_us,
@@ -122,7 +165,7 @@ fn bench_run() {
                     output,
                     "{}",
                     json!({"record":"step","name":spec.name,"sample":sample,"warmup":warm,
-                        "cycle":step.cycle,"step":step.kind,"outcome":step.outcome,
+                        "validation":validation,"cycle":step.cycle,"step":step.kind,"outcome":step.outcome,
                         "traffic":step.traffic,"database_before":step.before,
                         "database_after":step.after,
                         "commits":step.after.change_counter - step.before.change_counter,
@@ -144,13 +187,27 @@ fn bench_run() {
                 output,
                 "{}",
                 json!({"record":"summary","name":spec.name,"cycle":cycle,"step":kind,
-                    "samples":rows.len(),"elapsed_us":column(0),"server_busy_us":column(1),
+                    "samples":rows.len(),"invalid_samples":rejected,"elapsed_us":column(0),"server_busy_us":column(1),
                     "outside_server_us":column(2)})
             )
             .unwrap();
         }
     }
     eprintln!("benchmark results: {}", path.display());
+    assert!(
+        invalid.is_empty(),
+        "{} invalid samples, first: {:?}",
+        invalid.len(),
+        invalid.first()
+    );
+}
+
+fn panic_message(cause: &Box<dyn std::any::Any + Send>) -> String {
+    cause
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| cause.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .unwrap_or_else(|| "panic".into())
 }
 
 fn rustc_version() -> Option<String> {
@@ -180,41 +237,55 @@ struct Step {
 
 /// Start from a copy of the seeded StateStore and remote state, then dry-run and
 /// apply until the plan has nothing left to do or the cycle limit is reached.
-fn run_sample(spec: &Spec, dataset: &Dataset) -> Vec<Step> {
+fn run_sample(
+    spec: &Spec,
+    dataset: &Dataset,
+    behaviour: server::Behaviour,
+    execute: impl Fn(&Server, &Path, &Op) -> runner::Outcome,
+) -> Vec<Step> {
     let directory = tempfile::tempdir().unwrap();
     fs::copy(
         dataset.directory.path().join(DATABASE_NAME),
         directory.path().join(DATABASE_NAME),
     )
     .unwrap();
-    let server = Server::start(dataset.world.clone(), spec.behaviour());
+    let server = Server::start(dataset.world.clone(), behaviour);
     let step = |cycle, kind, op: &Op| {
         let before = runner::database(directory.path());
         let start = server.log_len();
+        let connected = server.connections();
         let sampler = JournalSampler::start(directory.path());
-        let outcome = runner::execute_in_child(CHILD_TEST, &server, directory.path(), spec, op);
+        let outcome = execute(&server, directory.path(), op);
         let journal = sampler.finish();
+        let mut traffic = Traffic::of(&server.log_since(start));
+        traffic.connections = server.connections() - connected;
         Step {
             cycle,
             kind,
             outcome,
-            traffic: Traffic::of(&server.log_since(start)),
+            traffic,
             before,
             after: runner::database(directory.path()),
             journal,
         }
     };
     let mut steps = Vec::new();
+    if spec.measure_status {
+        steps.push(step(0, "status", &Op::Status));
+    }
     for cycle in 0..spec.max_cycles.max(1) {
         let preview = step(cycle, "dry-run", &Op::Preview);
-        let next = (preview.outcome.phase.as_deref() != Some("unchanged"))
-            .then(|| preview.outcome.hash.clone())
-            .flatten();
+        let unchanged = preview.outcome.phase.as_deref() == Some("unchanged");
+        let apply = !unchanged || (cycle == 0 && spec.apply_unchanged);
+        let next = apply.then(|| preview.outcome.hash.clone()).flatten();
         steps.push(preview);
         let Some(hash) = next else {
             break;
         };
         steps.push(step(cycle, "apply", &Op::Apply { hash }));
+        if unchanged {
+            break;
+        }
     }
     steps
 }

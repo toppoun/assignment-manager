@@ -1,11 +1,13 @@
 //! Route-based synthetic Notion and Todoist server for counting and benchmarks.
 //! Loopback only. Every request is logged; faults and latency are injectable.
+//! Connections are kept alive: closing one per request exhausted the client
+//! ports on Windows with thousands of individual reads.
 
 use std::{
-    io::Write,
-    net::{TcpListener, TcpStream},
+    io::{BufRead, BufReader, Write},
+    net::{Shutdown, TcpListener, TcpStream},
     panic::{self, AssertUnwindSafe},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -27,12 +29,20 @@ pub(super) const TODOIST_TASK: &str = "GET /api/v1/tasks/{id}";
 pub(super) const READER_TOKEN: &str = "synthetic-bench-reader";
 pub(super) const WRITER_TOKEN: &str = "synthetic-bench-writer";
 
+/// Longer than the client's pool idle timeout (90 s), so that the client closes
+/// first. A server-side close could race a reused connection, and the product
+/// does not retry a request lost that way.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Time to receive the rest of a request that has started to arrive.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// One injected failure. Requests are matched by endpoint label.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Fault {
     pub(super) endpoint: String,
-    /// HTTP status. Zero sends no response and holds the connection for `hold_ms`.
+    /// HTTP status. Zero sends no response, holds the connection for `hold_ms`
+    /// and then closes it.
     pub(super) status: u16,
     pub(super) retry_after: Option<u64>,
     pub(super) hold_ms: u64,
@@ -79,6 +89,8 @@ pub(super) struct Behaviour {
     pub(super) todoist_page_size: usize,
     pub(super) latency_ms: u64,
     pub(super) faults: Vec<Fault>,
+    /// Unset keeps an idle connection for `IDLE_TIMEOUT`.
+    pub(super) idle_timeout: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -97,8 +109,14 @@ pub(super) struct Server {
     done: Arc<AtomicBool>,
     /// A handler panicked, for example on a request the server does not support.
     broken: Arc<AtomicBool>,
+    /// TCP connections accepted from clients.
+    accepted: Arc<AtomicUsize>,
+    open: Connections,
     worker: Option<thread::JoinHandle<()>>,
 }
+
+/// A handle to each connection that may still be served, to end it on drop.
+type Connections = Arc<Mutex<Vec<(TcpStream, thread::JoinHandle<()>)>>>;
 
 impl Server {
     pub(super) fn start(world: World, behaviour: Behaviour) -> Self {
@@ -114,6 +132,10 @@ impl Server {
         let done = Arc::new(AtomicBool::new(false));
         let broken = Arc::new(AtomicBool::new(false));
         let (state, stop, failure) = (shared.clone(), done.clone(), broken.clone());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        let open = Connections::default();
+        let connections = open.clone();
         // Blocking accept: a polling loop would add a timer tick (about 15 ms on
         // Windows) to every request of the measured client.
         let worker = thread::spawn(move || {
@@ -122,14 +144,23 @@ impl Server {
                 if stop.load(Ordering::SeqCst) {
                     return;
                 }
-                // A held connection must not delay the next request.
-                let (state, failure) = (state.clone(), failure.clone());
-                thread::spawn(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                // A held connection must not delay the other connections.
+                let (state, failure, stop) = (state.clone(), failure.clone(), stop.clone());
+                let control = stream.try_clone().expect("bench server stream");
+                let worker = thread::spawn(move || {
                     // The client may only see a closed connection, so keep the failure.
-                    if panic::catch_unwind(AssertUnwindSafe(|| handle(&state, stream))).is_err() {
+                    let served =
+                        panic::catch_unwind(AssertUnwindSafe(|| serve(&state, &stream, &stop)));
+                    if served.is_err() {
                         failure.store(true, Ordering::SeqCst);
                     }
+                    // `control` shares the socket, so dropping `stream` is not enough.
+                    let _ = stream.shutdown(Shutdown::Both);
                 });
+                let mut open = connections.lock().unwrap();
+                open.retain(|(_, worker)| !worker.is_finished());
+                open.push((control, worker));
             }
         });
         Self {
@@ -137,8 +168,14 @@ impl Server {
             shared,
             done,
             broken,
+            accepted,
+            open,
             worker: Some(worker),
         }
+    }
+
+    pub(super) fn connections(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
     }
 
     pub(super) fn log_len(&self) -> usize {
@@ -151,6 +188,16 @@ impl Server {
             "bench server handler failed; the recorded traffic is incomplete"
         );
         self.shared.lock().unwrap().log[start..].to_vec()
+    }
+
+    /// The synthetic remote state as it is now.
+    pub(super) fn world(&self) -> World {
+        self.shared.lock().unwrap().world.clone()
+    }
+
+    /// Change the remote state behind the client's back.
+    pub(super) fn edit(&self, change: impl FnOnce(&mut World)) {
+        change(&mut self.shared.lock().unwrap().world);
     }
 
     pub(super) fn set_faults(&self, faults: Vec<Fault>) {
@@ -167,6 +214,12 @@ impl Drop for Server {
         // Wake the blocking accept.
         let _ = TcpStream::connect(self.address);
         let joined = self.worker.take().unwrap().join();
+        // The accept loop has ended, so the list is complete.
+        let open = std::mem::take(&mut *self.open.lock().unwrap());
+        for (stream, worker) in open {
+            let _ = stream.shutdown(Shutdown::Both);
+            let _ = worker.join();
+        }
         if !thread::panicking() {
             joined.unwrap();
         }
@@ -193,12 +246,67 @@ fn label(method: &str, path: &str, commands: bool) -> &'static str {
     }
 }
 
-fn handle(shared: &Mutex<Shared>, mut stream: TcpStream) {
+/// Serve the requests of one connection in order until either side ends it.
+fn serve(shared: &Mutex<Shared>, stream: &TcpStream, done: &AtomicBool) {
     stream.set_nonblocking(false).unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    let request = todoist_mock::Request::read(&mut stream);
+    stream.set_write_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+    stream.set_nodelay(true).unwrap();
+    let idle = shared.lock().unwrap().behaviour.idle_timeout;
+    let mut reader = BufReader::new(stream);
+    loop {
+        let idle = idle.unwrap_or(IDLE_TIMEOUT);
+        stream.set_read_timeout(Some(idle)).unwrap();
+        // Closed or reset by the client (also when its process dies), idle for
+        // too long, or shut down by the server.
+        if (reader.buffer().is_empty() && !wait_for_request(stream, done, idle))
+            || !reader.fill_buf().is_ok_and(|bytes| !bytes.is_empty())
+        {
+            return;
+        }
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        let request = todoist_mock::Request::read_from(&mut reader);
+        if !handle(shared, request, stream, done) {
+            return;
+        }
+    }
+}
+
+/// Wait until the socket has something to read. On Windows, `shutdown` from
+/// another thread does not wake a blocked `recv`, and a socket is unusable after
+/// a receive timeout, so poll in slices. Arriving data ends the wait at once.
+#[cfg(windows)]
+fn wait_for_request(stream: &TcpStream, done: &AtomicBool, idle: Duration) -> bool {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
+
+    let since = Instant::now();
+    let mut poll = WSAPOLLFD {
+        fd: stream.as_raw_socket() as usize,
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: one initialized descriptor of a socket that outlives the call.
+        match unsafe { WSAPoll(&mut poll, 1, 20) } {
+            0 if !done.load(Ordering::SeqCst) && since.elapsed() < idle => {}
+            ready => return ready > 0,
+        }
+    }
+}
+
+/// Elsewhere the blocking read ends on `shutdown` and on its timeout.
+#[cfg(not(windows))]
+fn wait_for_request(_: &TcpStream, _: &AtomicBool, _: Duration) -> bool {
+    true
+}
+
+/// Answer one request. Returns whether the connection stays open.
+fn handle(
+    shared: &Mutex<Shared>,
+    request: todoist_mock::Request,
+    mut stream: &TcpStream,
+    done: &AtomicBool,
+) -> bool {
     let started = Instant::now();
     let path = request.url.path().to_owned();
     let command: Option<Value> = (path == "/api/v1/sync")
@@ -275,22 +383,39 @@ fn handle(shared: &Mutex<Shared>, mut stream: TcpStream) {
     };
     let latency = shared.lock().unwrap().behaviour.latency_ms;
     thread::sleep(Duration::from_millis(latency));
+    let mut keep = status != 0 && !request.wants_close();
     if status == 0 {
-        thread::sleep(Duration::from_millis(hold));
+        // In slices, so that dropping the server does not wait for the hold.
+        let until = Instant::now() + Duration::from_millis(hold);
+        while !done.load(Ordering::SeqCst) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
     } else {
-        let _ = write!(
-            stream,
-            "HTTP/1.1 {status} Bench\r\nConnection: close\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+        let close = if keep { "" } else { "Connection: close\r\n" };
+        // One write: several small ones would stall on delayed acknowledgements.
+        let response = format!(
+            "HTTP/1.1 {status} Bench\r\n{close}Content-Type: application/json\r\n{headers}Content-Length: {}\r\n\r\n{body}",
             body.len()
         );
+        keep &= stream.write_all(response.as_bytes()).is_ok();
     }
     shared.lock().unwrap().log[index].busy_us = started.elapsed().as_micros() as u64;
+    keep
 }
 
-fn list(rows: Vec<Value>, start: usize, size: usize) -> (Vec<Value>, Option<String>) {
+/// One page of `rows` in their order, and the cursor if more follow. Only the
+/// page is copied: copying every row for each request made the server's share of
+/// the measured time grow with the square of the row count.
+fn list<'a>(
+    rows: impl Iterator<Item = &'a Value>,
+    start: usize,
+    size: usize,
+) -> (Vec<Value>, Option<String>) {
     let size = size.max(1);
-    let next = (start + size < rows.len()).then(|| (start + size).to_string());
-    (rows.into_iter().skip(start).take(size).collect(), next)
+    let mut rest = rows.skip(start);
+    let page = rest.by_ref().take(size).cloned().collect();
+    let next = rest.next().is_some().then(|| (start + size).to_string());
+    (page, next)
 }
 
 fn respond(
@@ -330,7 +455,7 @@ fn respond(
             } else {
                 &world.pages
             };
-            let (results, next) = list(rows.values().cloned().collect(), start, notion_size);
+            let (results, next) = list(rows.values(), start, notion_size);
             Some(json!({
                 "object":"list","results":results,
                 "has_more":next.is_some(),"next_cursor":next
@@ -352,16 +477,11 @@ fn respond(
                 .query()
                 .get("cursor")
                 .map_or(0, |cursor| cursor.parse().unwrap());
-            let rows = world
-                .tasks
-                .values()
-                .filter(|task| {
-                    task["checked"] == false
-                        && task["is_deleted"] == false
-                        && task["project_id"] == PROJECT
-                })
-                .cloned()
-                .collect();
+            let rows = world.tasks.values().filter(|task| {
+                task["checked"] == false
+                    && task["is_deleted"] == false
+                    && task["project_id"] == PROJECT
+            });
             let (results, next) = list(rows, start, todoist_size);
             Some(todoist_mock::page(results, next.as_deref()))
         }

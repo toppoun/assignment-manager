@@ -1,0 +1,11 @@
+[
+  {"name": "b1-a50-c0", "courses": 10, "unchanged": 50, "completed": 0, "apply_unchanged": true, "measure_status": true},
+  {"name": "b1-a50-c100", "courses": 10, "unchanged": 50, "completed": 100, "apply_unchanged": true, "measure_status": true},
+  {"name": "b5-notion-pages201", "courses": 10, "unchanged": 10, "unlinked_completed": 191},
+  {"name": "b4-mix20-c100", "courses": 10, "completed": 100, "unchanged": 38, "create": 5, "update": 9, "complete_todoist": 3, "complete_notion": 3},
+  {"name": "b8-c1000-h0", "courses": 10, "unchanged": 10, "completed": 1000, "intent_history": 0, "apply_unchanged": true, "measure_status": true},
+  {"name": "b8-c1000-h0-update1", "courses": 10, "unchanged": 9, "update": 1, "completed": 1000, "intent_history": 0, "measure_status": true},
+  {"name": "b4-mix6-c1000", "courses": 10, "completed": 1000, "unchanged": 47, "create": 2, "update": 2, "complete_todoist": 1, "complete_notion": 1},
+  {"name": "b8-c5000-h0", "courses": 10, "unchanged": 10, "completed": 5000, "intent_history": 0, "apply_unchanged": true, "measure_status": true},
+  {"name": "b8-c5000-h0-update1", "courses": 10, "unchanged": 9, "update": 1, "completed": 5000, "intent_history": 0, "measure_status": true}
+]
