@@ -52,16 +52,17 @@ struct RecoveryChild(Child);
 impl RecoveryChild {
     fn start(address: SocketAddr, dir: &Path, checkpoint: &str) -> Self {
         Self(
-            Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", CHILD_TEST, "--nocapture"])
-                .env(CHILD_DIRECTORY, dir)
-                .env(CHILD_ADDRESS, address.to_string())
-                .env(CHILD_CHECKPOINT, checkpoint)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
+            crate::test_spawn_gate::spawn(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", CHILD_TEST, "--nocapture"])
+                    .env(CHILD_DIRECTORY, dir)
+                    .env(CHILD_ADDRESS, address.to_string())
+                    .env(CHILD_CHECKPOINT, checkpoint)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped()),
+            )
+            .unwrap(),
         )
     }
 

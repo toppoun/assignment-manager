@@ -594,6 +594,7 @@ fn reads_dry_run_receipts_written_before_course_relation_diagnostics() {
 #[cfg(feature = "synthetic-https-fixture")]
 #[test]
 fn complete_cli_dry_run_uses_mock_and_leaves_state_unchanged() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let mut config = config();
     config.notion = assignment_manager::notion::fixture::course_rules_target();
     let root = tempfile::tempdir().unwrap();

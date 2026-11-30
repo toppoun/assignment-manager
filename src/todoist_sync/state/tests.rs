@@ -884,15 +884,16 @@ impl Drop for ChildGuard {
 fn process_lock_excludes_writers_but_allows_preview_and_releases_after_exit() {
     let directory = directory();
     let mut child = ChildGuard(
-        Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "todoist_sync::state::tests::hold_writer_in_child",
-            ])
-            .env(CHILD, directory.path())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
+        crate::test_spawn_gate::spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "todoist_sync::state::tests::hold_writer_in_child",
+                ])
+                .env(CHILD, directory.path())
+                .stdout(Stdio::null()),
+        )
+        .unwrap(),
     );
     let started = Instant::now();
     while !directory.path().join("child-ready").exists() {
@@ -922,4 +923,71 @@ fn process_lock_excludes_writers_but_allows_preview_and_releases_after_exit() {
     child.0.wait().unwrap();
     assert!(directory.path().join(LOCK_NAME).is_file());
     assert!(StateStore::open_writer(directory.path(), &target()).is_ok());
+}
+
+/// Phase 3E-5C-1A/1B: reopen a writer repeatedly while another thread spawns
+/// this test binary. Spawns go through `test_spawn_gate`, so a parallel child
+/// can never hold a stale copy of the lock and every open must succeed.
+/// `AM_BUSY_REPRO=N` sets the number of opens. With
+/// `AM_BUSY_REPRO_UNPROTECTED=1` the spawns bypass the gate to reproduce the
+/// original race; that mode only reports counts, since the race is random.
+#[test]
+fn writer_reopen_survives_concurrent_child_spawns() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let iterations = std::env::var("AM_BUSY_REPRO")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(300);
+    let unprotected = std::env::var_os("AM_BUSY_REPRO_UNPROTECTED").is_some();
+    let directory = directory();
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let spawner = {
+        let (stop, spawns) = (stop.clone(), spawns.clone());
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command
+                    .args(["--exact", "writer_reopen_no_such_test"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let mut child = if unprotected {
+                    command.spawn()
+                } else {
+                    crate::test_spawn_gate::spawn(&mut command)
+                }
+                .unwrap();
+                spawns.fetch_add(1, Ordering::Relaxed);
+                child.wait().unwrap();
+            }
+        })
+    };
+    // Let the first spawn start before the opens begin.
+    while spawns.load(Ordering::Relaxed) == 0 {
+        thread::yield_now();
+    }
+    let mut busy = 0;
+    for _ in 0..iterations {
+        match StateStore::open_writer(directory.path(), &target()) {
+            Ok(writer) => drop(writer),
+            Err(StateError::Busy) => busy += 1,
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    spawner.join().unwrap();
+    let spawns = spawns.load(Ordering::Relaxed);
+    eprintln!(
+        "writer_reopen: unprotected={unprotected} opens={iterations} busy={busy} spawns={spawns}"
+    );
+    if !unprotected {
+        assert_eq!(
+            busy, 0,
+            "a child spawned in this process held the writer lock"
+        );
+    }
 }

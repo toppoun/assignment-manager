@@ -17,6 +17,8 @@ mod notion_courses;
 #[cfg(target_os = "macos")]
 mod recurring;
 #[cfg(test)]
+mod test_lock_scope;
+#[cfg(test)]
 mod tests;
 mod todoist;
 mod trial;

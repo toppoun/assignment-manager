@@ -976,22 +976,28 @@ fn environment_proxy_cannot_bypass_dns_policy() {
     }
     let trap = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = format!("http://{}", trap.local_addr().unwrap());
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "university_network::tests::environment_proxy_cannot_bypass_dns_policy",
-        ])
-        .env(CHILD, "1")
-        .env("HTTP_PROXY", &proxy)
-        .env("HTTPS_PROXY", &proxy)
-        .env("ALL_PROXY", &proxy)
-        .env("http_proxy", &proxy)
-        .env("https_proxy", &proxy)
-        .env("all_proxy", &proxy)
-        .env("NO_PROXY", "")
-        .env("no_proxy", "")
-        .output()
-        .unwrap();
+    let status = crate::test_spawn_gate::spawn(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "university_network::tests::environment_proxy_cannot_bypass_dns_policy",
+            ])
+            .env(CHILD, "1")
+            .env("HTTP_PROXY", &proxy)
+            .env("HTTPS_PROXY", &proxy)
+            .env("ALL_PROXY", &proxy)
+            .env("http_proxy", &proxy)
+            .env("https_proxy", &proxy)
+            .env("all_proxy", &proxy)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()),
+    )
+    .unwrap()
+    .wait_with_output()
+    .unwrap();
     assert!(
         status.status.success(),
         "{}",

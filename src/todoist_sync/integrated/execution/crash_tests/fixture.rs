@@ -352,14 +352,15 @@ impl Server {
         fs::write(&path, serde_json::to_vec(&request).unwrap()).unwrap();
         let (_, child_test_name) = super::CHILD_TEST.split_once("::").unwrap();
         let mut child = Process(
-            Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", child_test_name, "--nocapture"])
-                .env(REQUEST_ENV, path)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .unwrap(),
+            crate::test_spawn_gate::spawn(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", child_test_name, "--nocapture"])
+                    .env(REQUEST_ENV, path)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit()),
+            )
+            .unwrap(),
         );
         let result = match stop {
             Some(Stop::Database(fault)) => {

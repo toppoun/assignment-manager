@@ -579,9 +579,17 @@ fn acquire_lock(directory: &Path) -> Result<File, StateError> {
     if !file.metadata().map_err(|_| StateError::Io)?.is_file() {
         return Err(StateError::InvalidPath);
     }
-    match file.try_lock() {
+    #[cfg(test)]
+    let attempt = crate::test_spawn_gate::lock_attempt(|| file.try_lock());
+    #[cfg(not(test))]
+    let attempt = file.try_lock();
+    match attempt {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(StateError::Busy),
+        Err(TryLockError::WouldBlock) => {
+            #[cfg(test)]
+            crate::test_spawn_gate::record_busy("flock", || format!("path={}", path.display()));
+            Err(StateError::Busy)
+        }
         Err(TryLockError::Error(_)) => Err(StateError::Io),
     }
 }
@@ -619,6 +627,12 @@ fn check_active_task(target: &SyncTarget, task: &Task) -> Result<(), StateError>
 }
 
 fn sql_error(error: rusqlite::Error) -> StateError {
+    #[cfg(test)]
+    if matches!(&error, rusqlite::Error::SqliteFailure(code, _)
+        if matches!(code.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
+    {
+        crate::test_spawn_gate::record_busy("sqlite", || format!("{error:?}"));
+    }
     match error {
         rusqlite::Error::SqliteFailure(code, _)
             if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK =>

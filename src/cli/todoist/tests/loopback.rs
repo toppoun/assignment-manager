@@ -293,6 +293,7 @@ fn data_source(id: &str, database: &str, properties: Value) -> Value {
 
 #[test]
 fn cli_recovery_respects_approval_and_ignores_background_limits_only_for_recovery() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     use assignment_manager::{
         todoist::{CommandOutcome, CommandResult},
         todoist_sync::{CreateFields, state::IntentState},
@@ -488,6 +489,7 @@ fn cli_recovery_respects_approval_and_ignores_background_limits_only_for_recover
 
 #[test]
 fn cli_hot_journal_create_recovery_requires_review_and_reuses_the_uuid() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
     let bridge = Bridge::start();
@@ -600,6 +602,7 @@ fn cli_hot_journal_create_recovery_requires_review_and_reuses_the_uuid() {
 
 #[test]
 fn cli_hot_journal_preserves_notion_receipt_before_loading_clients() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     use assignment_manager::todoist_sync::{
         completion::{Children, CompletionState, NotionCurrent, NotionObservation, Read},
         state::{CompletionApproval, CompletionOperation, CompletionReadback, IntentState},
@@ -712,6 +715,7 @@ fn cli_hot_journal_preserves_notion_receipt_before_loading_clients() {
 
 #[test]
 fn cli_loopback_initialization_approval_preview_apply_and_recovery() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let directory = tempfile::tempdir().unwrap();
     let config = settings(&directory.path().join("synthetic.json"), &config_json());
     let bridge = Bridge::start();
@@ -938,6 +942,7 @@ fn create_bound(bridge: &Bridge, config: &Settings) {
 
 #[test]
 fn cli_isolation_requires_current_write_approval_and_reports_partial_progress() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     use assignment_manager::todoist_sync::CreateFields;
 
     const PENDING: &str = "00000000-0000-4000-8000-000000000091";
@@ -1062,6 +1067,7 @@ fn cli_isolation_requires_current_write_approval_and_reports_partial_progress() 
 
 #[test]
 fn cli_todoist_completion_uses_verified_policy_and_separate_approval() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(
         &temp.path().join("synthetic.json"),
@@ -1109,6 +1115,7 @@ fn cli_todoist_completion_uses_verified_policy_and_separate_approval() {
 
 #[test]
 fn cli_only_requests_writer_when_needed_and_rejects_missing_or_wrong_writer() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(
         &temp.path().join("synthetic.json"),
@@ -1206,6 +1213,7 @@ fn cli_only_requests_writer_when_needed_and_rejects_missing_or_wrong_writer() {
 
 #[test]
 fn cli_approval_lock_and_apply_lock_exclude_each_other_and_changed_batch_stops() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
     let bridge = Bridge::start();
@@ -1241,6 +1249,7 @@ fn cli_approval_lock_and_apply_lock_exclude_each_other_and_changed_batch_stops()
 
 #[test]
 fn cli_needs_review_confirms_the_saved_update_without_writes() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     use assignment_manager::{
         todoist::{CommandOutcome, CommandResult},
         todoist_sync::{Change, state::IntentState},
@@ -1404,6 +1413,7 @@ fn cli_needs_review_confirms_the_saved_update_without_writes() {
 
 #[test]
 fn restore_stop_overrides_current_grants_and_both_old_and_fresh_plan_hashes() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
     let bridge = Bridge::start();
@@ -1492,6 +1502,7 @@ fn restore_stop_overrides_current_grants_and_both_old_and_fresh_plan_hashes() {
 
 #[test]
 fn cancel_restore_requires_a_new_preview_and_approval_without_sending() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
     let bridge = Bridge::start();

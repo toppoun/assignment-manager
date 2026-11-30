@@ -24,3 +24,5 @@ mod windows_moodle_tls;
 mod windows_moodle_vpn;
 
 pub mod secured_sync;
+#[cfg(test)]
+pub(crate) mod test_spawn_gate;

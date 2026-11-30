@@ -375,10 +375,15 @@ fn both_directions_survive_reopen_with_distinct_recovery_rules() {
         assert!(info["remote_success_at"].is_null());
         assert!(!info.to_string().contains("synthetic-status"));
     }
-    let child = Command::new(std::env::current_exe().unwrap())
+    let child = crate::test_spawn_gate::spawn(Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "todoist_sync::state::tests::completion::both_directions_survive_reopen_with_distinct_recovery_rules"])
         .env(READBACK_CHILD, directory.path())
-        .output().unwrap();
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped()))
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
     assert!(
         child.status.success(),
         "{}",

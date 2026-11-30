@@ -78,13 +78,14 @@ pub(super) fn pause_test_child(
     marker: &Path,
 ) -> ChildGuard {
     let mut child = ChildGuard(
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(variable, value)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
+        crate::cli::test_lock_scope::spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(variable, value)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null()),
+        )
+        .unwrap(),
     );
     let start = Instant::now();
     while !marker.is_file() {
@@ -146,6 +147,7 @@ fn journal_spill_child() {
 
 #[test]
 fn cli_hot_journal_preflight_and_offline_disablement() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
     StateStore::initialize(&config.directory, &config.target).unwrap();
@@ -203,6 +205,7 @@ fn cli_hot_journal_preflight_and_offline_disablement() {
 
 #[test]
 fn cli_hot_journal_respects_writer_held_by_another_process() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
     StateStore::initialize(&config.directory, &config.target).unwrap();
@@ -253,6 +256,7 @@ fn cli_hot_journal_respects_writer_held_by_another_process() {
 
 #[test]
 fn cli_journal_fallback_leaves_cold_journal_untouched_and_fails_closed() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
     StateStore::initialize(&config.directory, &config.target).unwrap();

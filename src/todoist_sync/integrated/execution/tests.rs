@@ -1013,18 +1013,19 @@ fn integrated_apply_fails_before_network_when_a_distinct_process_holds_the_write
     script.run((4, 3), |input| {
         let preview = preview_integrated(input).unwrap();
         let _holder = Holder(
-            Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "todoist_sync::apply::tests::integrated_tests::integrated_lock_child",
-                ])
-                .env(
-                    "ASSIGNMENT_MANAGER_INTEGRATED_LOCK_TEST",
-                    case.directory.path(),
-                )
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap(),
+            crate::test_spawn_gate::spawn(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "todoist_sync::apply::tests::integrated_tests::integrated_lock_child",
+                    ])
+                    .env(
+                        "ASSIGNMENT_MANAGER_INTEGRATED_LOCK_TEST",
+                        case.directory.path(),
+                    )
+                    .stdout(Stdio::null()),
+            )
+            .unwrap(),
         );
         let start = Instant::now();
         while !case

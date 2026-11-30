@@ -816,6 +816,8 @@ cargo test --locked --offline
 cargo test --doc --locked --offline
 ```
 
+macOSの既定の`TMPDIR`（`/var/folders/...`）は`/var`がシンボリックリンクのため、一時StateStoreが`InvalidPath`で拒否されます。シンボリックリンクを含まない実パスに正規化して実行します（例: `TMPDIR="$(realpath "$TMPDIR")" cargo test --locked --offline`）。
+
 shared application:
 
 ```sh

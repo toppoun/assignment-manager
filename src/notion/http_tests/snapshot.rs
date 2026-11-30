@@ -286,7 +286,8 @@ fn empty_snapshot_needs_only_reader_and_two_sources() {
     const CHILD: &str = "ASSIGNMENT_MANAGER_READ_SNAPSHOT_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let directory = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = crate::test_spawn_gate::spawn(
+            std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "notion::http_tests::snapshot::empty_snapshot_needs_only_reader_and_two_sources",
@@ -295,8 +296,13 @@ fn empty_snapshot_needs_only_reader_and_two_sources() {
             .current_dir(directory.path())
             .env(CHILD, "1")
             .env("LOCALAPPDATA", directory.path())
-            .output()
-            .unwrap();
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped()),
+    )
+    .unwrap()
+    .wait_with_output()
+    .unwrap();
         assert!(
             output.status.success(),
             "{}\n{}",

@@ -374,10 +374,20 @@ pub(super) fn inspection_lock(
     if !regular_file(&path)? {
         return Ok(None);
     }
-    let lock = File::open(path).map_err(|_| StateError::Io)?;
-    match lock.try_lock_shared() {
+    let lock = File::open(&path).map_err(|_| StateError::Io)?;
+    #[cfg(test)]
+    let attempt = crate::test_spawn_gate::lock_attempt(|| lock.try_lock_shared());
+    #[cfg(not(test))]
+    let attempt = lock.try_lock_shared();
+    match attempt {
         Ok(()) => Ok(Some(lock)),
-        Err(TryLockError::WouldBlock) => Err(StateError::Busy),
+        Err(TryLockError::WouldBlock) => {
+            #[cfg(test)]
+            crate::test_spawn_gate::record_busy("flock_shared", || {
+                format!("path={}", path.display())
+            });
+            Err(StateError::Busy)
+        }
         Err(TryLockError::Error(_)) => Err(StateError::Io),
     }
 }

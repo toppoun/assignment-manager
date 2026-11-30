@@ -206,6 +206,7 @@ fn settings_accept_legacy_schema_with_completion_disabled_and_reject_incomplete_
 
 #[test]
 fn status_and_revocation_are_offline_and_legacy_approval_remains_stale() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let directory = tempfile::tempdir().unwrap();
     let config = settings(&directory.path().join("synthetic.json"), &config_json());
     assert_eq!(
@@ -249,6 +250,7 @@ fn status_and_revocation_are_offline_and_legacy_approval_remains_stale() {
 
 #[test]
 fn scoped_approval_is_bound_to_policy_authentication_target_and_database() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("synthetic.json");
     let json = with_completion(config_json());
@@ -358,6 +360,7 @@ fn scoped_approval_is_bound_to_policy_authentication_target_and_database() {
 
 #[test]
 fn migration_is_explicit_preserves_bindings_and_intents_and_refuses_unknown_schema() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     use assignment_manager::todoist_sync::CreateFields;
     use rusqlite::{Connection, params};
 

@@ -79,14 +79,24 @@ impl TargetLock {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path)
+            .open(&path)
             .map_err(|_| StateError::Io)?;
         if !file.metadata().map_err(|_| StateError::Io)?.is_file() {
             return Err(StateError::InvalidPath);
         }
-        match file.try_lock() {
+        #[cfg(test)]
+        let attempt = crate::test_spawn_gate::lock_attempt(|| file.try_lock());
+        #[cfg(not(test))]
+        let attempt = file.try_lock();
+        match attempt {
             Ok(()) => Ok(Self { _file: file }),
-            Err(TryLockError::WouldBlock) => Err(StateError::Busy),
+            Err(TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                crate::test_spawn_gate::record_busy("flock_notion", || {
+                    format!("path={}", path.display())
+                });
+                Err(StateError::Busy)
+            }
             Err(TryLockError::Error(_)) => Err(StateError::Io),
         }
     }

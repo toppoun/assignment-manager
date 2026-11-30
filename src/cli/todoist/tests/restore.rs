@@ -37,6 +37,7 @@ fn assert_stopped(config: &Settings, reason: &str) {
 
 #[test]
 fn restore_stop_prepares_a_missing_database_and_survives_grant_removal() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let directory = tempfile::tempdir().unwrap();
     let config = settings(&directory.path().join("synthetic.json"), &config_json());
     assert!(!config.directory.exists());
@@ -80,6 +81,7 @@ fn restore_stop_prepares_a_missing_database_and_survives_grant_removal() {
 
 #[test]
 fn restore_stop_rejects_corrupt_mismatched_and_unwritable_records() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let directory = tempfile::tempdir().unwrap();
     let config = settings(&directory.path().join("synthetic.json"), &config_json());
     StateStore::initialize(&config.directory, &config.target).unwrap();
@@ -134,6 +136,7 @@ fn restore_stop_rejects_corrupt_mismatched_and_unwritable_records() {
 
 #[test]
 fn restore_stop_checks_source_scope_and_journals_before_replacement() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let directory = tempfile::tempdir().unwrap();
     let config = settings(&directory.path().join("synthetic.json"), &config_json());
     StateStore::initialize(&config.directory, &config.target).unwrap();
@@ -161,6 +164,7 @@ fn restore_stop_checks_source_scope_and_journals_before_replacement() {
 
 #[test]
 fn restore_stop_allows_offline_hot_journal_rollback_without_clearing_the_record() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let directory = tempfile::tempdir().unwrap();
     let config = settings(&directory.path().join("synthetic.json"), &config_json());
     StateStore::initialize(&config.directory, &config.target).unwrap();
@@ -216,6 +220,7 @@ fn restore_stop_revocation_child() {
 
 #[test]
 fn restore_stop_survives_a_kill_between_revoking_the_two_approval_files() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
     StateStore::initialize(&config.directory, &config.target).unwrap();
@@ -254,6 +259,7 @@ fn restore_stop_survives_a_kill_between_revoking_the_two_approval_files() {
 
 #[test]
 fn restore_stop_serializes_with_an_approval_issuer() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
     StateStore::initialize(&config.directory, &config.target).unwrap();
@@ -292,6 +298,7 @@ fn restore_stop_serializes_with_an_approval_issuer() {
 #[cfg(unix)]
 #[test]
 fn restore_stop_failure_to_save_cannot_touch_the_db_or_approvals() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
@@ -320,6 +327,7 @@ fn restore_stop_failure_to_save_cannot_touch_the_db_or_approvals() {
 
 #[test]
 fn restore_stop_rejects_a_substituted_preserved_database_on_retry() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
     let backup_dir = tempfile::tempdir().unwrap();
@@ -340,6 +348,7 @@ fn restore_stop_rejects_a_substituted_preserved_database_on_retry() {
 
 #[test]
 fn cancel_restore_rejects_a_hot_db_at_stop_creation() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
     StateStore::initialize(&config.directory, &config.target).unwrap();
@@ -374,6 +383,7 @@ fn cancel_restore_rejects_a_hot_db_at_stop_creation() {
 
 #[test]
 fn cancel_restore_rejects_absent_substituted_or_unsound_originals() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
     StateStore::initialize(&config.directory, &config.target).unwrap();
@@ -466,6 +476,7 @@ fn cancel_restore_rejects_absent_substituted_or_unsound_originals() {
 
 #[test]
 fn cancel_restore_preserves_stop_if_approval_revocation_fails() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
     StateStore::initialize(&config.directory, &config.target).unwrap();
@@ -485,6 +496,7 @@ fn cancel_restore_preserves_stop_if_approval_revocation_fails() {
 
 #[test]
 fn cancel_restore_before_replacement_revokes_current_grants_and_scopes_each_original() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
     let temp = tempfile::tempdir().unwrap();
     let config = settings(&temp.path().join("synthetic.json"), &config_json());
     StateStore::initialize(&config.directory, &config.target).unwrap();
