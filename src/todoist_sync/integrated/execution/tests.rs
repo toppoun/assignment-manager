@@ -27,6 +27,10 @@ use crate::{
 
 use super::*;
 
+#[path = "bench.rs"]
+mod bench;
+#[path = "contradiction_tests.rs"]
+mod contradiction_tests;
 #[path = "crash_tests.rs"]
 mod crash_tests;
 #[path = "external_change_tests.rs"]

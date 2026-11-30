@@ -11,6 +11,7 @@ use super::journal::{database, interrupt_sql, journal_path};
 use super::*;
 
 mod contention;
+mod counts;
 
 const A: &str = "00000000-0000-4000-8000-000000000001";
 const C: &str = "00000000-0000-4000-8000-000000000003";
@@ -35,6 +36,8 @@ struct Remote {
     writer_mismatch: bool,
     extra_title: Option<String>,
     edit_after_add: bool,
+    /// Every received request as (method, path).
+    requests: Vec<(String, String)>,
 }
 
 struct Bridge {
@@ -135,6 +138,7 @@ impl Remote {
         }
         let mut bytes = vec![0; length];
         reader.read_exact(&mut bytes).unwrap();
+        self.requests.push((method.into(), url.path().into()));
         let response = if url.path().starts_with("/v1/") {
             let writer = auth == format!("Bearer {WRITER_TOKEN}");
             if writer {

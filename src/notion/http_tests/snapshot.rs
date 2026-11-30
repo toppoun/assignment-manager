@@ -85,6 +85,10 @@ fn course(id: &str, title: &str) -> Value {
     )
 }
 
+pub(crate) fn sync_course(id: &str, title: &str) -> Value {
+    course(id, title)
+}
+
 pub(crate) fn sync_assignment(id: &str, title: &str, completed: bool, due: Option<&str>) -> Value {
     let source_key = key("todoist-sync-synthetic");
     let mut row = assignment(id, (id != MANUAL).then_some(&source_key), title);
