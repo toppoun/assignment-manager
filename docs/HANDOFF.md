@@ -5,7 +5,7 @@
 ## 現在の状態（2026-11-30）
 
 - ブランチ `feature/notion-sync`。製品コードの基準は `d706e8680f8aea812edb3af8f58b201d361b9434`（`feat(todoist): guard backup restoration and safely cancel restores`）。その上に文書コミット `f4d62e9`（`docs: establish agent guidelines and development handoff`）がある。
-- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）は承認され、`c9ca4c2` でコミットした。Phase 3E-5C-3（外部変更・計画失効・競合保護の監査と試験の追加）は承認され、コミットした。**Phase 3E-5C は終了**。Windows へ移行して `8f699c2` で Phase 3E-5C-W（5C 全体の回帰検証）を実施し、失敗 0 だった（承認済み）。**Phase 3E-5C-W は完了**。コミットは `76a7e9b`。Phase 3E-5D（実環境の所有権保護）は 2026-11-30 に Windows で D0〜D6 と D8 を実施し、D7（不可逆操作）は実施していない。管理ラベル所有権の合成テストを追加した。授業ラベルの現行挙動は正式な仕様として採用した。5D は最終差分レビューを終えてコミットした。Phase 3E-5E は未着手。
+- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）は承認され、`c9ca4c2` でコミットした。Phase 3E-5C-3（外部変更・計画失効・競合保護の監査と試験の追加）は承認され、コミットした。**Phase 3E-5C は終了**。Windows へ移行して `8f699c2` で Phase 3E-5C-W（5C 全体の回帰検証）を実施し、失敗 0 だった（承認済み）。**Phase 3E-5C-W は完了**。コミットは `76a7e9b`。Phase 3E-5D（実環境の所有権保護）は 2026-11-30 に Windows で D0〜D6 と D8 を実施し、D7（不可逆操作）は実施していない。管理ラベル所有権の合成テストを追加した。授業ラベルの現行挙動は正式な仕様として採用した。5D は最終差分レビューを終えてコミットした。Phase 3E-5E は 5E-0（現状調査と計画、承認済み）の後、5E-1（[ベンチマーク基盤](#phase-3e-5e-1ベンチマーク基盤2026-11-30承認済み)）も承認され、[最終レビューと仕様確定](#phase-3e-5e-1-最終レビュー仕様確定コミット2026-11-30)を経てコミットした。5E-2 以降は未着手。
 - 現行の版: 計画ハッシュ `todoist-integrated-v5`、通常承認 `integrated-sync-v3`、復旧承認 `integrated-sync-v2`、Todoist StateStore schema v2。コードの定数（`src/todoist_sync/integrated.rs`、`src/todoist_sync/integrated/execution/preview.rs`、`src/todoist_sync/state.rs`）と一致することを確認済み。LMS 用 DB の schema v3（`src/persistence.rs`）は別物。
 
 ## 実装済み
@@ -770,3 +770,124 @@ Windows 11、rustc 1.97.1、`--locked --offline`、ビルド先は `target/w5-de
 | 更新上限による所有権取り消しの停止 | 取り消し時点の計画にある付け直し候補も更新件数に数える。上限を超えると、適用は段階の処理より前に `limits_exceeded` で止まり（`apply_reviewed_at`）、リモートに書き込まない取り消しも行われない | ローカルの取り消しを上限の対象にするか。複数件を同時に外した場合に進める方法があるか |
 
 変更する場合は、承認・計画ハッシュ・上限の扱いが変わるので、理由を示してレビューを受ける。
+
+## Phase 3E-5E-0：性能・API 消費量の現状調査（2026-11-30、承認済み）
+
+`331582e` で調査と計画だけを行った。製品コード・テストコードは変更していない。実 API、資格情報、`local/`、実 StateStore には触れていない。詳細は [TODOIST-PERFORMANCE-PLAN.md](TODOIST-PERFORMANCE-PLAN.md)。想定する運用（Ubuntu の自宅サーバー、暫定 5 分間隔、Todoist Free）は未確定で、定期実行の仕組みは Todoist 同期にまだない。
+
+### 調査結果の要約
+
+以下はコードから導いた内容で、専用の試験はない（要求数の式だけは既存の合成試験と一致）。
+
+- 全体取得（Capture）は Notion が `3 + ceil(N/100) + ceil(C/100)`、Todoist が `2 + ceil(T/200) + K` 要求。K は個別 GET が必要な紐付けで、完了済み・消失・対象外がすべて含まれる。紐付けは削除されないので K は減らない。
+- 適用は書き込み 1 件ごとに Capture をやり直す。`to_notion` 有効の apply は変更がなくても Capture が 1 回多い。
+- 5 分間隔・変更なし・dry-run だけの試算（仮定の件数）で、Todoist の日量は K = 0 で約 900、K = 100 で約 3 万、K = 1,000 で約 29 万。レート制限は未確認なので可否は判断していない。
+- Todoist の個別 GET の失敗（429 を含む）は Capture を中断せず保留にして続ける。安全側だが、流量制限中に要求が増える。
+- `local_state` はすべての取り消しと基準更新を 1 回の apply で処理し、他の書き込みは次の計画になる。毎周期再発生する場合や基準の保存が失敗し続ける場合は停滞する。
+- 上限超過はローカルの基準更新・取り消しを含む全操作を止め、定期実行だけでは解消しない。取り消しだけを上限の対象外にしても、付け直し候補が残るので解消しない。
+- StateStore に削除・圧縮の機構はない。
+- [完了同期設計](TODOIST-COMPLETION-SYNC.md) §3・§4 の「矛盾時の回数制限付き再取得」は、`Capture::read` に見当たらない。**文書とコードの差としてレビューで扱いを決める**。
+
+### 検証
+
+Windows 11、`--locked --offline`、通常版、ビルド先 `target/w5-default`。要求数を検証する既存の合成試験 6 件（`integrated_*_measures*` ほか）が成功した。全回帰、Clippy、fmt はコード変更がないので実行していない。StateStore の容量と `EXPLAIN QUERY PLAN` は、リポジトリ外の Python スクリプトと合成データで確認した参考値である。
+
+### 次の工程
+
+5E-0 は承認され、5E-1 を実施した（下記）。
+
+## Phase 3E-5E-1：ベンチマーク基盤（2026-11-30、承認済み）
+
+`331582e` の上で実施した。**製品コードは変更していない**。追加はテストコードと文書だけで、未コミット（5E-0 の文書を含む）。実 API、資格情報、`local/`、実 StateStore には触れていない。公開の公式 API 文書は参照した。詳細は [TODOIST-PERFORMANCE-PLAN.md](TODOIST-PERFORMANCE-PLAN.md)。
+
+### 追加したもの
+
+- ベンチマーク基盤（`src/todoist_sync/integrated/execution/bench.rs` と `bench/`）。`AM_BENCH` を設定した場合だけ測定する。起動方法と指標は同文書 §6。
+- 要求数の検証: ライブラリ層 15 件（両構成）、CLI 層 3 件（全機能版、`cli/todoist/tests/loopback/counts.rs`）。時間の判定はない。5E-0 の式と一致しないケースはなかった。
+- 矛盾する観測の試験 4 件（`contradiction_tests.rs`）。
+- 既存テストコードの小変更: 授業ページの雛形の公開、`Bridge` の要求記録、モジュール登録。
+
+### 結果の要点
+
+- 設計の「回数制限付きの再取得」は**未実装**（設計漏れではなく実装漏れ）。矛盾は常に保留・停止で、安全性の問題は見つからなかった。文書も実装も変えていない。現行の保留を正式な方針にする案を推奨し、決定はレビュー待ち（§11）。
+- 公式文書: Todoist の Sync は利用者ごとに 15 分で完全同期 100 回・部分同期 1,000 回。REST の制限、条件付き更新は記載なし。個別 GET はアクティブなタスクを返すと記載（完了タスクの 200 は実測への依存）。Notion は接続ごとに 180 要求/分（Business・Enterprise 以外）。
+- 現行実装は Notion の 429 `public_api_request_blocked`（再試行しないと記載）を区別しない。製品コードは変えていない。
+- 測定できないもの: クライアント側の API 待機と純粋なローカル処理の分離、サーバーに届かない送信試行、CLI の Notion 完了の apply。
+
+### 検証
+
+Windows 11、rustc 1.97.1、`--locked --offline`、ビルド先は `target/w5-default`・`target/w5-all`。全回帰は既定並列で各構成 1 回。
+
+| 対象 | 通常版 | 全機能版 | 5D からの増分 |
+| --- | --- | --- | --- |
+| lib | 827成功・1件 ignored | 861成功・1件 ignored | +21／+21 |
+| bin | 40成功 | 67成功 | 0／+3 |
+| `tests/cli.rs` | 14成功 | 20成功 | 0 |
+| doctest | 12成功 | 12成功 | 0 |
+| 合計 | 893成功・1件 ignored・失敗0 | 960成功・1件 ignored・失敗0 | +21／+24 |
+
+lib の増分は件数検証 15、矛盾の試験 4、`bench_run`・`bench_child` の入口 2。ignored は `windows_moodle_tls::tests::windows_saved_moodle_crl_offline` で、実行していない。新しい lib の試験 21 件は通常版で 10 回、CLI の件数試験 3 件は 5 回反復してすべて成功した。`cargo fmt --all --check`、両構成の Clippy（`--all-targets -- -D warnings`）、`git diff --check` は成功。
+
+スモーク測定は release（20 回）と debug（3 回）を Windows PowerShell 5.1 から実行した（同文書 §6.7）。**Linux・macOS では未実行**で、メモリ取得の `cfg(linux)`・`cfg(macos)` 部分はコンパイルも確認していない。
+
+### 次の工程
+
+5E-1 は承認され、下記の最終レビューを行った。
+
+## Phase 3E-5E-1 最終レビュー・仕様確定・コミット（2026-11-30）
+
+### 仕様の確定
+
+矛盾する観測は案 A を正式採用した。同じ Capture 内で読み直さず、書き込まずに保留・停止し、次の同期で観測し直す（HTTP の再試行は別）。[完了同期設計 §3](TODOIST-COMPLETION-SYNC.md#矛盾する観測の扱い)・§4 を直した。製品コードは変えていない。矛盾 1 件が他の Todoist 完了候補も保留にする挙動は 5E-3・3E-5F で評価する。
+
+### レビュー結果
+
+- 追加したコードはすべてテストビルド限定（lib は `todoist_sync::apply` の `#[cfg(test)]` 配下、bin は `cli::todoist` の `#[cfg(test)]` と `synthetic-https-fixture` の配下）。
+- 接続先はループバックだけ（クライアントが loopback 以外を拒否し、proxy を使わない）。ID・トークン・課題名はすべて合成値。
+- 件数の検証に経過時間の判定はない。タイムアウトの 1 件は、クライアント 2 秒に対してサーバーが 3 秒保持する構成で、時間の上限は assert しない。
+- 通常版の増加 21 件は、件数検証 15、矛盾の試験 4、`bench_run`・`bench_child` の入口 2。全機能版の増加 24 件は、これに CLI の件数試験 3 を加えた数。
+- 直した点（テストコードのみ）: 合成サーバーの応答処理が失敗しても気付けない場合があったので、記録を読む時点で失敗にした（一時的な試験で確認し、試験は残していない）。空の `AM_BENCH` を未指定として扱う。コメント 2 箇所を実際の意味に合わせた。
+
+### コミット
+
+| 内容 | メッセージ |
+| --- | --- |
+| テスト: ベンチマーク基盤（`bench.rs`、`bench/`）、件数の検証（`loopback/counts.rs`）、矛盾の試験（`contradiction_tests.rs`）、既存テストコードの小変更 | `test(todoist): add performance benchmark harness and API count verification` |
+| 文書: [TODOIST-PERFORMANCE-PLAN.md](TODOIST-PERFORMANCE-PLAN.md)、完了同期設計の矛盾時の仕様、この引き継ぎ | `docs: record phase 5E performance baseline and contradiction policy` |
+
+push と merge はしていない。
+
+### 検証
+
+Windows、`--locked --offline`。
+
+| 項目 | 結果 |
+| --- | --- |
+| `cargo fmt --all --check` | 成功 |
+| `cargo clippy --all-targets -- -D warnings`（通常版、全機能版） | どちらも警告なし |
+| `cargo test` 通常版 | 893 成功、0 失敗、1 ignored（lib 827、bin 40、cli 14、doctest 12） |
+| `cargo test --all-features` | 960 成功、0 失敗、1 ignored（lib 861、bin 67、cli 20、doctest 12） |
+| `bench_run`（`AM_BENCH=smoke`） | 成功、step の記録 22 件 |
+| `bench_run`（空の `AM_BENCH`） | 測定せずに終了 |
+
+ignored は実環境が必要な `windows_moodle_tls::tests::windows_saved_moodle_crl_offline` で、実行していない。Linux と macOS では実行していない。
+
+### ベンチマーク基盤の使い方
+
+`AM_BENCH`（`smoke` か条件の JSON ファイル）を設定した場合だけ測定する。未指定の `cargo test` は件数の検証だけを実行する。
+
+```powershell
+$env:AM_BENCH = 'smoke'
+$env:AM_BENCH_SAMPLES = '20'
+cargo test --release --locked --offline --lib bench_run -- --nocapture --test-threads=1
+Remove-Item Env:AM_BENCH, Env:AM_BENCH_SAMPLES
+```
+
+結果は `target/am-bench/` に JSON Lines で出る。パラメータ、出力形式、測定上の制約は計画書の §6。
+
+### 5E-2 の開始条件
+
+- 5E-1 の 2 コミットがあり、作業ツリーがクリーンであること。
+- 5E-2 の着手の指示があること。
+- 条件は計画書 §6.8（通常規模は暖機 1・本測定 20、ストレスは暖機 1・本測定 5、通信遅延なし、release）。条件の JSON は §6.3 の項目で作る。完了意図の事前蓄積は未対応なので、5E-2 の条件に含めない。
+- 製品コードの変更、実 API へのアクセスはしない。
