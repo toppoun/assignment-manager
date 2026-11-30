@@ -5,7 +5,7 @@
 ## 現在の状態（2026-11-30）
 
 - ブランチ `feature/notion-sync`。製品コードの基準は `d706e8680f8aea812edb3af8f58b201d361b9434`（`feat(todoist): guard backup restoration and safely cancel restores`）。その上に文書コミット `f4d62e9`（`docs: establish agent guidelines and development handoff`）がある。
-- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）は承認され、`c9ca4c2` でコミットした。Phase 3E-5C-3（外部変更・計画失効・競合保護の監査と試験の追加）は承認され、コミットした。**Phase 3E-5C は終了**。Windows へ移行して `8f699c2` で Phase 3E-5C-W（5C 全体の回帰検証）を実施し、失敗 0 だった（承認済み）。**Phase 3E-5C-W は完了**。コミットは `76a7e9b`。Phase 3E-5D（実環境の所有権保護）は 2026-11-30 に Windows で D0〜D6 と D8 を実施し、D7（不可逆操作）は実施していない。管理ラベル所有権の合成テストを追加した。授業ラベルの現行挙動は正式な仕様として採用した。5D は最終差分レビューを終えてコミットした。Phase 3E-5E は 5E-0（現状調査と計画、承認済み）の後、5E-1（[ベンチマーク基盤](#phase-3e-5e-1ベンチマーク基盤2026-11-30承認済み)）も承認され、[最終レビューと仕様確定](#phase-3e-5e-1-最終レビュー仕様確定コミット2026-11-30)を経てコミットした。5E-2（[規模別性能測定](#phase-3e-5e-2-規模別性能測定2026-11-30承認済みコミット済み)）は r2 を正式な基準値として承認され、最終レビューを経てコミットした。
+- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）は承認され、`c9ca4c2` でコミットした。Phase 3E-5C-3（外部変更・計画失効・競合保護の監査と試験の追加）は承認され、コミットした。**Phase 3E-5C は終了**。Windows へ移行して `8f699c2` で Phase 3E-5C-W（5C 全体の回帰検証）を実施し、失敗 0 だった（承認済み）。**Phase 3E-5C-W は完了**。コミットは `76a7e9b`。Phase 3E-5D（実環境の所有権保護）は 2026-11-30 に Windows で D0〜D6 と D8 を実施し、D7（不可逆操作）は実施していない。管理ラベル所有権の合成テストを追加した。授業ラベルの現行挙動は正式な仕様として採用した。5D は最終差分レビューを終えてコミットした。Phase 3E-5E は 5E-0（現状調査と計画、承認済み）の後、5E-1（[ベンチマーク基盤](#phase-3e-5e-1ベンチマーク基盤2026-11-30承認済み)）も承認され、[最終レビューと仕様確定](#phase-3e-5e-1-最終レビュー仕様確定コミット2026-11-30)を経てコミットした。5E-2（[規模別性能測定](#phase-3e-5e-2-規模別性能測定2026-11-30承認済みコミット済み)）は r2 を正式な基準値として承認され、最終レビューを経てコミットした。5E-3（[障害・運用負荷測定](#phase-3e-5e-3-障害運用負荷測定2026-12-01)）を実施してコミットした。
 - 現行の版: 計画ハッシュ `todoist-integrated-v5`、通常承認 `integrated-sync-v3`、復旧承認 `integrated-sync-v2`、Todoist StateStore schema v2。コードの定数（`src/todoist_sync/integrated.rs`、`src/todoist_sync/integrated/execution/preview.rs`、`src/todoist_sync/state.rs`）と一致することを確認済み。LMS 用 DB の schema v3（`src/persistence.rs`）は別物。
 
 ## 実装済み
@@ -946,3 +946,36 @@ Windows、`--locked --offline`。`cargo fmt --all --check`、`git diff --check`�
 ### 次の工程
 
 - 5E-3（障害・運用負荷測定）。下記。
+
+## Phase 3E-5E-3 障害・運用負荷測定（2026-12-01）
+
+開始は `1738997`（5E-2 の記録）。**製品コードは変更していない**。実 API、資格情報、`local/`、実 StateStore には触れていない。詳細は [benchmarks/5e-3/README.md](benchmarks/5e-3/README.md)、要約は性能計画 §6.13。
+
+### 結果
+
+- **安全性の問題なし** [実測]: 42 シナリオ（完了 100・1,000 件で 421 段階、通常の回帰 24 件）で、dry-run の書き込み・コミット 0、確認済み計画を超える書き込み 0、二重適用 0。復旧で同じ UUID を再送した 1 件は受領記録で返った。
+- **自動同期で進まない状態**: 更新上限の超過（永続停止）、継続する矛盾 1 件（全完了候補が保留）、Capture ごとに変わる失敗（毎周期 `PlanChanged`）、全個別 GET の 429（`RecoveryHeld`）、毎周期のラベル取り消し（他の書き込みを無期限に延期）。
+- 一時的な障害（1 回の 503・429・タイムアウト・切断、Notion の 429・529）は読み取り内の再試行か次の周期で自動的に収束した。dry-run だけで失敗した 1 件は、全書き込みを 1 周期遅らせる。
+- 書き込みの結果不明は他の課題を 3 周期遅らせる（復旧 → 基準 → 残り）。
+- 遅延は「要求数 × 往復時間」で説明でき、往復 100 ms では完了 1,000 件で更新 1 件の周期が約 315 秒になる [仮定を含む]。
+- Notion の `public_api_request_blocked` を区別せず 3 回送ることを確認した。
+
+### 検証
+
+Windows 11、rustc 1.97.1、`--locked --offline`、ビルド先 `target/w5-default`・`target/w5-all`。
+
+| 対象 | 通常版 | 全機能版 |
+| --- | --- | --- |
+| lib | 864成功・1件 ignored | 898成功・1件 ignored |
+| bin | 40成功 | 67成功 |
+| `tests/cli.rs` | 14成功 | 20成功 |
+| doctest | 12成功 | 12成功 |
+| 合計 | 930成功・1件 ignored・失敗0 | 997成功・1件 ignored・失敗0 |
+
+5E-2 から両構成 +25（`fault_tests` 24 件と `bench_faults` の入口）。`cargo fmt --all --check`、両構成の Clippy（`--all-targets -- -D warnings`）、`git diff --check` は成功。ignored は `windows_moodle_tls::tests::windows_saved_moodle_crl_offline`。測定は release で遅延 15 条件（約 17 分）と障害 42 シナリオ × 2 規模（約 14 分）。Linux・macOS は未実行。
+
+生ログは `target/am-bench/5e3-{latency,faults}.jsonl` と、写しを `D:/am-bench-archive/5e-3/` に置いた（Git 対象外）。
+
+### 次の工程
+
+- 5E-4（最適化設計）。下記。

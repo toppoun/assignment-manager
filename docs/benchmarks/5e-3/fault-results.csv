@@ -1,0 +1,85 @@
+scenario,completed,cycles,settled_at,steps,notion_requests,todoist_requests,individual_gets,retries,failed_responses,writes_arrived,writes_applied,writes_duplicate,elapsed_ms,max_dry_run_requests,max_apply_requests,max_step_ms,blocks,final_held,final_unresolved
+get-transient-1,100,2,1,3,92,1111,1049,1,1,6,6,0,329.4,114,976,243.0,,{},0
+get-held-once,100,3,2,5,106,1324,1256,2,3,6,6,0,416.7,115,976,189.5,0:apply:PlanChanged,{},0
+get-persistent-1,100,2,1,3,92,1130,1068,20,30,6,6,0,1729.4,115,992,1393.6,,"{""Completion/TodoistObservation"": 1}",0
+get-persistent-10,100,2,1,3,92,1310,1248,200,300,6,6,0,15328.5,133,1136,12273.8,,"{""Completion/TodoistObservation"": 10}",0
+get-flapping,100,6,5,11,148,1974,1888,16,24,6,6,0,1536.1,115,976,168.6,0:apply:PlanChanged | 1:apply:PlanChanged | 2:apply:PlanChanged | 3:apply:PlanChanged,{},0
+get-apply-recheck,100,3,2,5,106,1324,1256,2,3,6,6,0,392.9,113,976,176.7,0:apply:PlanChanged,{},0
+get-mid-apply,100,4,3,7,120,1533,1459,2,3,6,6,0,416.8,114,742,202.9,0:apply:PlanChanged,{},0
+get-recovers,100,3,2,4,99,1236,1171,20,30,6,6,0,1728.6,115,992,1380.0,,{},0
+get-mixed-404-moved,100,2,1,3,92,1230,1168,20,30,6,6,0,1718.6,125,1072,1383.6,,"{""Completion/TodoistObservation"": 11}",0
+get-candidate,100,2,1,3,79,1008,959,18,27,5,5,0,1541.9,115,857,1206.7,,"{""Completion/TodoistObservation"": 1}",0
+todoist-429-get-ra0-once,100,2,1,3,92,1111,1049,1,1,6,6,0,250.5,114,976,166.7,,{},0
+todoist-429-get-ra6,100,2,1,3,92,1110,1048,0,10,6,6,0,199.2,113,976,169.0,,"{""Completion/TodoistObservation"": 1}",0
+todoist-429-get-none,100,2,1,3,92,1130,1068,20,30,6,6,0,1710.2,115,992,1377.0,,"{""Completion/TodoistObservation"": 1}",0
+todoist-429-several-ra1,100,3,2,5,106,1325,1257,3,4,6,6,0,3229.4,116,976,3018.0,0:apply:PlanChanged,{},0
+todoist-429-all-gets,100,6,5,11,148,2996,2910,1036,1554,6,6,0,78471.7,322,742,31260.8,0:apply:Metadata(OperationNeedsRecovery) | 1:apply:RecoveryHeld,{},0
+todoist-429-list-once,100,2,1,3,92,1111,1048,1,1,6,6,0,250.8,114,976,169.8,,{},0
+todoist-429-list-ra6,100,4,3,5,104,1116,1048,0,2,6,6,0,210.6,113,976,165.3,0:dry-run:Metadata(Todoist(RateLimited)) | 1:dry-run:Metadata(Todoist(RateLimited)),{},0
+notion-429-query-ra0-once,100,2,1,3,93,1110,1048,1,1,6,6,0,194.6,114,976,165.1,,{},0
+notion-429-query-ra1-once,100,2,1,3,93,1110,1048,1,1,6,6,0,1198.7,114,976,1017.5,,{},0
+notion-429-query-none,100,3,2,4,98,1112,1048,2,3,6,6,0,198.8,113,976,164.8,0:dry-run:Metadata(Notion(RateLimited)),{},0
+notion-429-query-ra61,100,4,3,5,100,1114,1048,0,2,6,6,0,204.2,113,976,166.8,0:dry-run:Metadata(Notion(RateLimited)) | 1:dry-run:Metadata(Notion(RateLimited)),{},0
+notion-529-once,100,2,1,3,93,1110,1048,1,1,6,6,0,199.0,114,976,168.0,,{},0
+notion-blocked,100,4,3,5,104,1114,1048,4,6,6,6,0,207.1,113,976,167.3,0:dry-run:Metadata(Notion(RateLimited)) | 1:dry-run:Metadata(Notion(RateLimited)),{},0
+read-timeout-once,100,2,1,3,92,1111,1049,1,1,6,6,0,550.6,114,976,368.5,,{},0
+read-timeout-persistent,100,2,1,3,92,1130,1068,20,30,6,6,0,10922.5,115,992,8749.4,,"{""Completion/TodoistObservation"": 1}",0
+disconnect-list-once,100,2,1,3,92,1111,1048,1,1,6,6,0,266.5,114,976,165.5,,{},0
+write-lost-before-apply,100,5,4,9,134,1743,1662,0,1,7,6,0,290.7,114,742,130.2,0:apply:Metadata(OperationNeedsRecovery),{},0
+write-lost-after-apply,100,5,4,9,134,1743,1662,0,1,7,6,1,287.9,114,742,128.6,0:apply:Metadata(OperationNeedsRecovery),{},0
+notion-patch-lost-after-apply,100,2,1,3,92,1110,1048,0,1,6,6,0,193.8,113,976,164.0,,{},0
+unresolved-3,100,5,4,9,155,2088,1996,0,0,9,9,0,342.2,116,976,166.0,,{},0
+revocation-1,100,3,2,5,113,1431,1359,0,0,7,7,0,252.9,113,1092,188.5,,{},0
+revocations-5,100,3,2,5,141,1867,1779,0,0,11,11,0,347.2,113,1556,272.1,,{},0
+baseline-and-revocation,100,3,2,5,113,1435,1363,0,0,7,7,0,257.2,115,1092,189.3,,{},0
+revocation-every-cycle,100,6,5,11,176,2390,2288,0,0,10,10,0,424.7,113,1436,249.8,,{},0
+create-over-limit-resolved,100,5,4,9,155,2094,2002,0,0,9,9,0,359.5,113,1345,237.1,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+update-over-limit,100,3,,6,42,636,618,0,0,0,0,0,101.2,113,113,20.4,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+complete-over-limit,100,3,,6,42,660,642,0,0,0,0,0,96.1,117,117,18.1,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+revocation-and-update-limit,100,3,,6,42,636,618,0,0,0,0,0,94.2,113,113,16.5,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+semester-start,100,3,,6,42,636,618,0,0,0,0,0,104.1,113,113,17.7,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+contradiction-once,100,3,2,5,119,1451,1370,0,0,7,7,0,249.1,114,649,110.6,,{},0
+contradiction-persistent,100,5,4,7,133,1665,1578,0,0,7,7,0,283.8,114,649,112.9,,{},0
+contradiction-completed,100,2,1,3,49,751,727,0,0,3,3,0,124.8,113,574,96.1,,"{""Completion/TodoistObservation"": 1, ""Completion/UnverifiedStructure"": 3}",0
+get-transient-1,1000,2,1,3,182,10111,10049,1,1,6,6,0,1002.0,1023,8248,766.7,,{},0
+get-held-once,1000,3,2,5,214,12124,12056,2,3,6,6,0,1287.6,1024,8248,763.1,0:apply:PlanChanged,{},0
+get-persistent-1,1000,2,1,3,182,10130,10068,20,30,6,6,0,2515.7,1024,8264,2026.7,,"{""Completion/TodoistObservation"": 1}",0
+get-persistent-10,1000,2,1,3,182,10310,10248,200,300,6,6,0,16129.0,1042,8408,12906.4,,"{""Completion/TodoistObservation"": 10}",0
+get-flapping,1000,6,5,11,310,18174,18088,16,24,6,6,0,2920.9,1024,8248,774.4,0:apply:PlanChanged | 1:apply:PlanChanged | 2:apply:PlanChanged | 3:apply:PlanChanged,{},0
+get-apply-recheck,1000,3,2,5,214,12124,12056,2,3,6,6,0,1466.1,1022,8248,951.1,0:apply:PlanChanged,{},0
+get-mid-apply,1000,4,3,7,246,14133,14059,2,3,6,6,0,1572.4,1023,6196,666.0,0:apply:PlanChanged,{},0
+get-recovers,1000,3,2,4,198,11136,11071,20,30,6,6,0,2791.6,1024,8264,2213.7,,{},0
+get-mixed-404-moved,1000,2,1,3,182,10230,10168,20,30,6,6,0,2482.5,1034,8344,1997.5,,"{""Completion/TodoistObservation"": 11}",0
+get-candidate,1000,2,1,3,160,9108,9059,18,27,5,5,0,2246.7,1024,7220,1763.0,,"{""Completion/TodoistObservation"": 1}",0
+todoist-429-get-ra0-once,1000,2,1,3,182,10111,10049,1,1,6,6,0,1002.6,1023,8248,768.6,,{},0
+todoist-429-get-ra6,1000,2,1,3,182,10110,10048,0,10,6,6,0,940.2,1022,8248,757.1,,"{""Completion/TodoistObservation"": 1}",0
+todoist-429-get-none,1000,2,1,3,182,10130,10068,20,30,6,6,0,2485.9,1024,8264,1995.6,,"{""Completion/TodoistObservation"": 1}",0
+todoist-429-several-ra1,1000,3,2,5,214,12125,12057,3,4,6,6,0,4133.5,1025,8248,3097.7,0:apply:PlanChanged,{},0
+todoist-429-all-gets,1000,,,,,,,,,,,,,,,,skipped: estimated from the model instead,{},
+todoist-429-list-once,1000,2,1,3,182,10111,10048,1,1,6,6,0,1001.3,1023,8248,748.8,,{},0
+todoist-429-list-ra6,1000,4,3,5,212,10116,10048,0,2,6,6,0,1008.6,1022,8248,769.3,0:dry-run:Metadata(Todoist(RateLimited)) | 1:dry-run:Metadata(Todoist(RateLimited)),{},0
+notion-429-query-ra0-once,1000,2,1,3,183,10110,10048,1,1,6,6,0,933.9,1023,8248,749.7,,{},0
+notion-429-query-ra1-once,1000,2,1,3,183,10110,10048,1,1,6,6,0,1952.3,1023,8248,1096.0,,{},0
+notion-429-query-none,1000,3,2,4,188,10112,10048,2,3,6,6,0,947.8,1022,8248,760.0,0:dry-run:Metadata(Notion(RateLimited)),{},0
+notion-429-query-ra61,1000,4,3,5,190,10114,10048,0,2,6,6,0,954.9,1022,8248,762.1,0:dry-run:Metadata(Notion(RateLimited)) | 1:dry-run:Metadata(Notion(RateLimited)),{},0
+notion-529-once,1000,2,1,3,183,10110,10048,1,1,6,6,0,959.3,1023,8248,774.4,,{},0
+notion-blocked,1000,4,3,5,194,10114,10048,4,6,6,6,0,1086.4,1022,8248,883.0,0:dry-run:Metadata(Notion(RateLimited)) | 1:dry-run:Metadata(Notion(RateLimited)),{},0
+read-timeout-once,1000,2,1,3,182,10111,10049,1,1,6,6,0,1323.4,1023,8248,776.2,,{},0
+read-timeout-persistent,1000,2,1,3,182,10130,10068,20,30,6,6,0,11713.0,1024,8264,9396.8,,"{""Completion/TodoistObservation"": 1}",0
+disconnect-list-once,1000,2,1,3,182,10111,10048,1,1,6,6,0,987.1,1023,8248,753.5,,{},0
+write-lost-before-apply,1000,5,4,9,278,16143,16062,0,1,7,6,0,1521.2,1023,6196,577.2,0:apply:Metadata(OperationNeedsRecovery),{},0
+write-lost-after-apply,1000,5,4,9,278,16143,16062,0,1,7,6,1,1634.3,1023,6196,715.6,0:apply:Metadata(OperationNeedsRecovery),{},0
+notion-patch-lost-after-apply,1000,2,1,3,182,10110,10048,0,1,6,6,0,1009.0,1022,8248,829.1,,{},0
+unresolved-3,1000,5,4,9,326,19188,19096,0,0,9,9,0,1773.0,1025,8248,758.8,,{},0
+revocation-1,1000,3,2,5,230,13131,13059,0,0,7,7,0,1214.3,1022,9273,842.5,,{},0
+revocations-5,1000,3,2,5,294,17167,17079,0,0,11,11,0,1627.2,1022,13373,1246.3,,{},0
+baseline-and-revocation,1000,3,2,5,230,13135,13063,0,0,7,7,0,1239.2,1024,9273,866.4,,{},0
+revocation-every-cycle,1000,6,5,11,374,22190,22088,0,0,10,10,0,2060.8,1022,12344,1146.4,,{},0
+create-over-limit-resolved,1000,5,4,9,326,19194,19102,0,0,9,9,0,1794.2,1022,11344,1063.8,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+update-over-limit,1000,3,,6,96,6036,6018,0,0,0,0,0,537.5,1022,1022,92.4,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+complete-over-limit,1000,3,,6,96,6060,6042,0,0,0,0,0,547.9,1026,1026,96.0,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+revocation-and-update-limit,1000,3,,6,96,6036,6018,0,0,0,0,0,555.1,1022,1022,106.9,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+semester-start,1000,3,,6,96,6036,6018,0,0,0,0,0,545.3,1022,1022,93.9,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+contradiction-once,1000,3,2,5,236,13151,13070,0,0,7,7,0,1249.4,1023,5194,488.7,,{},0
+contradiction-persistent,1000,5,4,7,268,15165,15078,0,0,7,7,0,1407.4,1023,5194,495.0,,{},0
+contradiction-completed,1000,2,1,3,112,7051,7027,0,0,3,3,0,641.3,1022,5119,461.4,,"{""Completion/TodoistObservation"": 1, ""Completion/UnverifiedStructure"": 3}",0
