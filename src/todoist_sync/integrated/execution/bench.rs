@@ -24,6 +24,10 @@ use super::*;
 mod data;
 #[path = "bench/expect.rs"]
 mod expect;
+#[path = "bench/fault_tests.rs"]
+mod fault_tests;
+#[path = "bench/faults.rs"]
+mod faults;
 #[path = "bench/model_tests.rs"]
 mod model_tests;
 #[path = "bench/runner.rs"]

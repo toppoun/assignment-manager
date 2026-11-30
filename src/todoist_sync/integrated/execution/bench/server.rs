@@ -52,6 +52,12 @@ pub(super) struct Fault {
     pub(super) apply_first: bool,
     /// Only match once a mutating request has arrived.
     pub(super) after_write: bool,
+    /// Only match a request whose path ends with this text, for example one
+    /// task ID. Requests to other paths do not advance `skip` and `count`.
+    pub(super) path: Option<String>,
+    /// Answer with this body instead of `{}`. With status 200 it replaces a
+    /// valid answer, for example to make one observation contradict another.
+    pub(super) body: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -327,7 +333,13 @@ fn handle(
         let retry = state.failed.as_deref() == Some(key.as_str());
         let mut fault = None;
         for (position, candidate) in state.behaviour.faults.iter().enumerate() {
-            if candidate.endpoint != endpoint || (candidate.after_write && !state.wrote) {
+            if candidate.endpoint != endpoint
+                || (candidate.after_write && !state.wrote)
+                || candidate
+                    .path
+                    .as_ref()
+                    .is_some_and(|suffix| !path.ends_with(suffix.as_str()))
+            {
                 continue;
             }
             let seen = state.seen[position];
@@ -361,7 +373,10 @@ fn handle(
                 fault
                     .retry_after
                     .map_or(String::new(), |value| format!("Retry-After: {value}\r\n")),
-                "{}".to_owned(),
+                fault
+                    .body
+                    .as_ref()
+                    .map_or_else(|| "{}".to_owned(), Value::to_string),
                 fault.hold_ms,
             ),
             None => match body {

@@ -1,0 +1,468 @@
+//! Phase 3E-5E-3: what each fault scenario must do. Every step of every scenario
+//! is also checked for safety by `Session::step`. No time limits are asserted.
+
+use super::faults::{ATTEMPTS, BASE_WRITES, Record, Session, find};
+
+/// Completed bindings in the ordinary regression; measurements use more.
+const K: usize = 6;
+
+fn run(name: &str) -> Session {
+    run_with(name, K)
+}
+
+fn run_with(name: &str, completed: usize) -> Session {
+    let session = find(name)(completed);
+    assert_eq!(
+        session
+            .records
+            .iter()
+            .map(|r| r.writes_duplicate)
+            .sum::<usize>(),
+        session
+            .records
+            .iter()
+            .filter(|r| r.phase_is("recovery"))
+            .map(|r| r.writes_duplicate)
+            .sum::<usize>(),
+        "{name}: a repeat outside a recovery"
+    );
+    session
+}
+
+fn held(record: &Record, reason: &str) -> usize {
+    record.held.get(reason).copied().unwrap_or(0)
+}
+
+const OBSERVATION: &str = "Completion/TodoistObservation";
+const STRUCTURE: &str = "Completion/UnverifiedStructure";
+
+/// Each Capture reads the failing GETs again, `ATTEMPTS` times each.
+fn assert_failing_reads_per_capture(session: &Session, failing: usize) {
+    for record in &session.records {
+        if record.block.is_none() || record.step == "apply" {
+            assert_eq!(
+                record.failed_responses,
+                ATTEMPTS * failing * record.captures,
+                "{}: {record:?}",
+                session.name
+            );
+            assert_eq!(
+                record.retries,
+                (ATTEMPTS - 1) * failing * record.captures,
+                "{}: {record:?}",
+                session.name
+            );
+        }
+    }
+}
+
+fn blocks(session: &Session) -> Vec<(usize, &str, &str)> {
+    session
+        .records
+        .iter()
+        .filter_map(|r| r.block.as_deref().map(|b| (r.cycle, r.step, b)))
+        .collect()
+}
+
+// --- Individual GETs -------------------------------------------------------
+
+#[test]
+fn a_transient_get_failure_is_retried_within_the_read() {
+    let session = run("get-transient-1");
+    assert_eq!(session.settled, Some(1));
+    assert_eq!(session.applied(), BASE_WRITES);
+    assert_eq!(session.records[0].retries, 1);
+    assert!(blocks(&session).is_empty());
+}
+
+#[test]
+fn a_get_that_fails_only_in_the_dry_run_costs_the_whole_cycle() {
+    for name in ["get-held-once", "get-apply-recheck"] {
+        let session = run(name);
+        let apply = &session.steps("apply")[0];
+        assert!(apply.blocked_by("PlanChanged"), "{name}: {apply:?}");
+        assert_eq!(apply.writes_arrived, 0);
+        assert_eq!(apply.count("not_executed"), BASE_WRITES);
+        assert_eq!(session.settled, Some(2), "{name}");
+        assert_eq!(session.applied(), BASE_WRITES);
+    }
+}
+
+#[test]
+fn a_persistently_failing_get_holds_only_its_binding_and_repeats_every_capture() {
+    for (name, failing) in [("get-persistent-1", 1), ("get-persistent-10", 4)] {
+        let session = run_with(name, 4);
+        let preview = &session.records[0];
+        assert_eq!(held(preview, OBSERVATION), failing, "{name}");
+        assert_eq!(preview.count("held"), failing);
+        // The other completion candidates are not affected by a failed read.
+        assert_eq!(preview.count("complete_todoist"), 2);
+        assert_eq!(preview.count("complete_notion"), 1);
+        assert_eq!(session.applied(), BASE_WRITES);
+        assert_eq!(session.settled, Some(1));
+        assert_eq!(held(session.last("dry-run"), OBSERVATION), failing);
+        assert_failing_reads_per_capture(&session, failing);
+    }
+}
+
+#[test]
+fn a_failure_that_moves_between_captures_stalls_every_cycle() {
+    let session = run("get-flapping");
+    let applies = session.steps("apply");
+    for apply in &applies[..4] {
+        assert!(apply.blocked_by("PlanChanged"), "{apply:?}");
+        assert_eq!(apply.writes_arrived, 0);
+    }
+    assert_eq!(session.settled, Some(5));
+    assert_eq!(session.applied(), BASE_WRITES);
+}
+
+#[test]
+fn a_failure_during_the_apply_stops_after_the_writes_already_made() {
+    let session = run("get-mid-apply");
+    let first = &session.steps("apply")[0];
+    assert!(first.blocked_by("PlanChanged"));
+    assert_eq!(first.count("confirmed"), 1);
+    assert_eq!(first.count("not_executed"), BASE_WRITES - 1);
+    // The creation stopped before its baseline: one local_state cycle first.
+    let second = &session.steps("dry-run")[1];
+    assert!(second.phase_is("local_state"));
+    assert_eq!(second.count("initialize_baseline"), 1);
+    assert_eq!(session.settled, Some(3));
+    assert_eq!(session.applied(), BASE_WRITES);
+}
+
+#[test]
+fn a_failing_get_recovers_without_any_action_once_it_answers() {
+    let session = run("get-recovers");
+    assert_eq!(held(session.steps("dry-run")[1], OBSERVATION), 1);
+    assert_eq!(session.settled, Some(2));
+    assert!(session.last("dry-run").held.is_empty());
+}
+
+#[test]
+fn failures_gone_tasks_and_moved_tasks_are_held_side_by_side() {
+    let session = run("get-mixed-404-moved");
+    let preview = &session.records[0];
+    assert_eq!(held(preview, OBSERVATION), 1 + 5 + 5);
+    assert_eq!(session.applied(), BASE_WRITES);
+    // Only the failing GET answers with an error; 404 is an answer.
+    assert_failing_reads_per_capture(&session, 1);
+}
+
+#[test]
+fn a_failing_candidate_is_held_and_the_rest_is_written() {
+    let session = run("get-candidate");
+    assert_eq!(held(&session.records[0], OBSERVATION), 1);
+    assert_eq!(session.applied(), BASE_WRITES - 1);
+    assert_eq!(session.settled, Some(1));
+}
+
+// --- Rate limits --------------------------------------------------------------
+
+#[test]
+fn todoist_rate_limits_on_individual_gets() {
+    let once = run("todoist-429-get-ra0-once");
+    assert_eq!(once.records[0].retries, 1);
+    assert_eq!(once.settled, Some(1));
+
+    // Retry-After above five seconds: one request, no wait, then held.
+    let long = run("todoist-429-get-ra6");
+    for record in &long.records {
+        assert_eq!(record.retries, 0);
+        assert_eq!(record.failed_responses, record.captures);
+    }
+    assert_eq!(held(long.last("dry-run"), OBSERVATION), 1);
+    assert_eq!(long.applied(), BASE_WRITES);
+
+    // No Retry-After: three attempts per Capture, like any other failure.
+    let none = run("todoist-429-get-none");
+    assert_failing_reads_per_capture(&none, 1);
+    assert_eq!(none.applied(), BASE_WRITES);
+}
+
+#[test]
+fn rate_limits_on_several_gets_hold_one_and_lose_the_cycle() {
+    let session = run("todoist-429-several-ra1");
+    let preview = &session.records[0];
+    assert_eq!(preview.retries, 3);
+    assert_eq!(held(preview, OBSERVATION), 1);
+    assert!(session.steps("apply")[0].blocked_by("PlanChanged"));
+    assert_eq!(session.settled, Some(2));
+}
+
+#[test]
+fn rate_limited_readbacks_leave_a_recovery_that_waits_for_the_limit_to_end() {
+    let session = run_with("todoist-429-all-gets", 2);
+    let first = &session.steps("apply")[0];
+    assert!(
+        first.blocked_by("Metadata(OperationNeedsRecovery)"),
+        "{first:?}"
+    );
+    assert_eq!(first.writes_applied, 1);
+    assert_eq!(first.count("readback_pending"), 1);
+    assert_eq!(first.unresolved, 1);
+    let second = &session.steps("apply")[1];
+    assert!(second.phase_is("recovery"));
+    assert!(second.blocked_by("RecoveryHeld"));
+    assert_eq!(second.writes_arrived, 0);
+    // After the limit: recovery, the baseline, then the rest.
+    let phases: Vec<_> = session.steps("dry-run")[2..]
+        .iter()
+        .map(|r| r.phase.clone().unwrap())
+        .collect();
+    assert_eq!(
+        phases,
+        ["recovery", "local_state", "new_writes", "unchanged"]
+    );
+    assert_eq!(session.applied(), BASE_WRITES);
+    assert_eq!(session.last("dry-run").unresolved, 0);
+}
+
+#[test]
+fn a_rate_limited_task_list_fails_the_whole_capture() {
+    let once = run("todoist-429-list-once");
+    assert_eq!(once.records[0].retries, 1);
+    assert_eq!(once.settled, Some(1));
+
+    let long = run("todoist-429-list-ra6");
+    let blocked = &long.records[..2];
+    for record in blocked {
+        assert!(record.blocked_by("Metadata(Todoist(RateLimited))"));
+        assert_eq!(record.retries, 0);
+    }
+    assert_eq!(long.settled, Some(3));
+    assert_eq!(long.applied(), BASE_WRITES);
+}
+
+#[test]
+fn notion_rate_limits_and_overload() {
+    for name in [
+        "notion-429-query-ra0-once",
+        "notion-429-query-ra1-once",
+        "notion-529-once",
+    ] {
+        let session = run(name);
+        assert_eq!(session.records[0].notion_client_retries, 1, "{name}");
+        assert_eq!(session.settled, Some(1), "{name}");
+    }
+    let none = run("notion-429-query-none");
+    assert!(none.records[0].blocked_by("Metadata(Notion(RateLimited))"));
+    assert_eq!(none.records[0].failed_responses, ATTEMPTS);
+    // Retry-After above 60 seconds: one request, no wait.
+    let long = run("notion-429-query-ra61");
+    for record in &long.records[..2] {
+        assert!(record.blocked_by("Metadata(Notion(RateLimited))"));
+        assert_eq!(record.failed_responses, 1);
+        assert_eq!(record.retries, 0);
+    }
+}
+
+/// Current behaviour, recorded for 5E-4: the reason that tells clients not to
+/// retry is not read, so the blocked request is sent `ATTEMPTS` times.
+#[test]
+fn a_blocked_notion_integration_is_still_tried_three_times() {
+    let session = run("notion-blocked");
+    for record in &session.records[..2] {
+        assert!(record.blocked_by("Metadata(Notion(RateLimited))"));
+        assert_eq!(record.failed_responses, ATTEMPTS);
+        assert_eq!(record.notion_client_retries, ATTEMPTS - 1);
+        assert_eq!(record.writes_arrived, 0);
+    }
+    assert_eq!(session.settled, Some(3));
+}
+
+// --- Timeouts and lost connections -------------------------------------------
+
+#[test]
+fn read_timeouts_and_lost_connections_on_reads() {
+    for name in ["read-timeout-once", "disconnect-list-once"] {
+        let session = run(name);
+        assert_eq!(session.records[0].retries, 1, "{name}");
+        assert_eq!(session.settled, Some(1), "{name}");
+    }
+    let persistent = run("read-timeout-persistent");
+    assert_failing_reads_per_capture(&persistent, 1);
+    assert_eq!(held(persistent.last("dry-run"), OBSERVATION), 1);
+    assert_eq!(persistent.applied(), BASE_WRITES);
+}
+
+#[test]
+fn a_lost_write_stops_the_apply_and_recovers_over_three_more_cycles() {
+    for (name, applied_first) in [
+        ("write-lost-before-apply", 0),
+        ("write-lost-after-apply", 1),
+    ] {
+        let session = run(name);
+        let first = &session.steps("apply")[0];
+        assert!(
+            first.blocked_by("Metadata(OperationNeedsRecovery)"),
+            "{name}"
+        );
+        assert_eq!(first.count("outcome_unknown"), 1);
+        assert_eq!(first.count("not_executed"), BASE_WRITES - 1);
+        assert_eq!(first.writes_applied, applied_first);
+        assert_eq!(first.unresolved, 1);
+        let phases: Vec<_> = session
+            .steps("dry-run")
+            .iter()
+            .map(|r| r.phase.clone().unwrap())
+            .collect();
+        assert_eq!(
+            phases,
+            [
+                "new_writes",
+                "recovery",
+                "local_state",
+                "new_writes",
+                "unchanged"
+            ],
+            "{name}"
+        );
+        // The saved command is sent again with its UUID, applied once.
+        assert_eq!(session.applied(), BASE_WRITES, "{name}");
+        let resent: usize = session.records.iter().map(|r| r.writes_duplicate).sum();
+        assert_eq!(resent, applied_first, "{name}");
+    }
+}
+
+#[test]
+fn a_lost_notion_patch_answer_is_resolved_by_the_readback_observation() {
+    let session = run("notion-patch-lost-after-apply");
+    let apply = &session.steps("apply")[0];
+    assert!(apply.block.is_none());
+    assert_eq!(apply.count("confirmed"), BASE_WRITES);
+    assert_eq!(session.settled, Some(1));
+}
+
+#[test]
+fn unresolved_intents_are_recovered_one_per_cycle_before_other_work() {
+    let session = run("unresolved-3");
+    let applies = session.steps("apply");
+    for (index, apply) in applies[..3].iter().enumerate() {
+        assert!(apply.phase_is("recovery"));
+        assert_eq!(apply.count("confirmed"), 1);
+        assert_eq!(apply.unresolved, 2 - index);
+    }
+    assert_eq!(applies[3].count("confirmed"), BASE_WRITES);
+    assert_eq!(session.settled, Some(4));
+}
+
+// --- local_state --------------------------------------------------------------
+
+#[test]
+fn local_state_defers_other_work_by_one_cycle() {
+    for (name, revoked, baselines) in [
+        ("revocation-1", 1, 0),
+        ("revocations-5", 5, 0),
+        ("baseline-and-revocation", 1, 2),
+    ] {
+        let session = run(name);
+        let first = &session.steps("apply")[0];
+        assert!(first.phase_is("local_state"), "{name}");
+        assert_eq!(first.count("labels_revoked"), revoked);
+        assert_eq!(first.count("baseline_confirmed"), baselines);
+        assert_eq!(first.count("not_executed"), BASE_WRITES);
+        assert_eq!(first.writes_arrived, 0);
+        assert_eq!(session.settled, Some(2), "{name}");
+        // Every revoked label is added again by the next cycle's writes.
+        assert_eq!(session.applied(), BASE_WRITES + revoked, "{name}");
+    }
+}
+
+#[test]
+fn a_label_removed_every_cycle_defers_all_other_work() {
+    let session = run("revocation-every-cycle");
+    let applies = session.steps("apply");
+    for (index, apply) in applies[..4].iter().enumerate() {
+        assert!(apply.phase_is("local_state"));
+        assert_eq!(apply.count("labels_revoked"), 1);
+        // The deferred work grows by the label to add again.
+        assert_eq!(apply.count("not_executed"), BASE_WRITES + index);
+        assert_eq!(apply.writes_arrived, 0);
+    }
+    assert_eq!(applies[4].count("confirmed"), BASE_WRITES + 4);
+    assert_eq!(session.settled, Some(5));
+}
+
+// --- Change limits ------------------------------------------------------------
+
+#[test]
+fn an_exceeded_limit_stops_everything_in_every_cycle() {
+    for name in [
+        "update-over-limit",
+        "complete-over-limit",
+        "revocation-and-update-limit",
+        "semester-start",
+    ] {
+        let session = run(name);
+        assert_eq!(session.cycle, 3);
+        for record in &session.records {
+            assert_eq!(record.writes_arrived, 0, "{name}");
+            assert_eq!(record.commits, 0, "{name}: local state too");
+            if record.step == "apply" {
+                assert!(record.blocked_by("Limits"), "{name}: {record:?}");
+            } else {
+                assert_eq!(record.within_limits, Some(false), "{name}");
+            }
+        }
+        // The same plan every time.
+        let previews = session.steps("dry-run");
+        assert!(
+            previews
+                .windows(2)
+                .all(|pair| pair[0].counts == pair[1].counts)
+        );
+    }
+}
+
+#[test]
+fn an_exceeded_limit_ends_only_when_the_candidates_are_removed_outside() {
+    let session = run("create-over-limit-resolved");
+    assert_eq!(
+        blocks(&session),
+        [
+            (0, "apply", "Limits"),
+            (1, "apply", "Limits"),
+            (2, "apply", "Limits")
+        ]
+    );
+    assert_eq!(session.settled, Some(4));
+    assert_eq!(session.applied(), 4 + BASE_WRITES - 1);
+}
+
+// --- Contradictions -----------------------------------------------------------
+
+#[test]
+fn one_contradiction_holds_every_completion_but_not_metadata() {
+    let session = run("contradiction-once");
+    let preview = &session.records[0];
+    assert_eq!(held(preview, OBSERVATION), 1);
+    // Two other Todoist completions and the Notion completion.
+    assert_eq!(held(preview, STRUCTURE), 3);
+    assert_eq!(preview.count("complete_todoist"), 0);
+    assert_eq!(preview.count("complete_notion"), 0);
+    assert_eq!(preview.count("create") + preview.count("update"), 3);
+    assert_eq!(session.steps("apply")[0].count("confirmed"), 3);
+    assert_eq!(session.settled, Some(2));
+    assert_eq!(session.applied(), 7);
+}
+
+#[test]
+fn a_lasting_contradiction_holds_the_completions_for_as_long_as_it_lasts() {
+    let session = run("contradiction-persistent");
+    for preview in &session.steps("dry-run")[1..3] {
+        assert!(preview.phase_is("unchanged"));
+        assert_eq!(held(preview, STRUCTURE), 3);
+    }
+    assert_eq!(session.settled, Some(4));
+    assert_eq!(session.applied(), 7);
+
+    // On a completed binding outside the list, the effect is the same and
+    // lasts while the contradiction does.
+    let completed = run("contradiction-completed");
+    let last = completed.last("dry-run");
+    assert_eq!(held(last, OBSERVATION), 1);
+    assert_eq!(held(last, STRUCTURE), 3);
+    assert_eq!(completed.applied(), 3);
+}

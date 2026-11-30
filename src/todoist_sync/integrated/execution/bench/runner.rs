@@ -52,6 +52,14 @@ pub(super) struct Outcome {
     pub(super) within_limits: Option<bool>,
     /// Planned actions of a preview, or operation statuses of an apply.
     pub(super) counts: BTreeMap<String, usize>,
+    /// Reasons of the held entries of a preview, by variant names only.
+    #[serde(default)]
+    pub(super) held: BTreeMap<String, usize>,
+    /// Apply only: whether a new preview is required, and unresolved intents.
+    #[serde(default)]
+    pub(super) repreview_required: Option<bool>,
+    #[serde(default)]
+    pub(super) pending: BTreeMap<String, usize>,
     pub(super) notion_logical_reads: usize,
     pub(super) notion_retries: usize,
     pub(super) peak_memory_bytes: Option<u64>,
@@ -137,7 +145,7 @@ pub(super) fn execute(
                 outcome.hash = Some(preview.hash.as_str().into());
                 outcome.within_limits = Some(preview.within_limits());
                 for entry in &preview.plan.entries {
-                    let kind = match entry.action {
+                    let kind = match &entry.action {
                         IntegratedAction::CreateTodoist(_) => "create",
                         IntegratedAction::UpdateTodoist(_) => "update",
                         IntegratedAction::CompleteTodoist(_) => "complete_todoist",
@@ -147,7 +155,11 @@ pub(super) fn execute(
                         IntegratedAction::Recover(_) => "recover",
                         IntegratedAction::Unchanged => "unchanged",
                         IntegratedAction::Skipped(_) => "skipped",
-                        IntegratedAction::Held(_) => "held",
+                        IntegratedAction::Held(hold) => {
+                            let reason = hold_label(&serde_json::to_value(hold).unwrap(), 3);
+                            *outcome.held.entry(reason).or_default() += 1;
+                            "held"
+                        }
                     };
                     *outcome.counts.entry(kind.into()).or_default() += 1;
                 }
@@ -172,6 +184,10 @@ pub(super) fn execute(
             for operation in &report.operations {
                 *outcome.counts.entry(name(&operation.status)).or_default() += 1;
             }
+            outcome.repreview_required = Some(report.repreview_required);
+            for (state, count) in &report.pending_by_state {
+                outcome.pending.insert(format!("{state:?}"), *count);
+            }
         }
     }
     if outcome.elapsed_us == 0 {
@@ -185,6 +201,30 @@ pub(super) fn execute(
     outcome.start_peak_memory_bytes = start_peak_memory_bytes;
     outcome.peak_memory_bytes = peak_memory_bytes();
     outcome
+}
+
+/// `Completion/TodoistObservation` for nested enum variants. Field values are
+/// not included, so no identifiers or titles reach the output.
+fn hold_label(value: &Value, depth: usize) -> String {
+    match value {
+        Value::String(variant) => variant.clone(),
+        Value::Object(map) if map.len() == 1 => {
+            let (variant, inner) = map.iter().next().unwrap();
+            let nested = match inner {
+                Value::String(_) | Value::Object(_) if depth > 1 => hold_label(inner, depth - 1),
+                _ => String::new(),
+            };
+            let variant_like = |text: &str| text.starts_with(|c: char| c.is_ascii_uppercase());
+            if variant_like(variant) && variant_like(&nested) {
+                format!("{variant}/{nested}")
+            } else if variant_like(variant) {
+                variant.clone()
+            } else {
+                "other".into()
+            }
+        }
+        _ => "other".into(),
+    }
 }
 
 fn name(value: &impl Serialize) -> String {

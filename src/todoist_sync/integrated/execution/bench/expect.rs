@@ -44,6 +44,8 @@ fn expected(spec: &Spec) -> Option<Vec<Expected>> {
     let (create, update) = (spec.create, spec.update);
     let (done_todoist, done_notion) = (spec.complete_todoist, spec.complete_notion);
     if !spec.faults.is_empty()
+        || spec.limit_complete_todoist.is_some()
+        || spec.limit_complete_notion.is_some()
         || spec.baseline_pending + spec.label_revocations + spec.unresolved > 0
         || !spec.to_todoist
         || (spec.ancestors > 0 && (done_notion != 1 || !spec.to_notion))

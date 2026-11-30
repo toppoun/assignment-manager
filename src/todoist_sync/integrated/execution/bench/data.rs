@@ -47,6 +47,9 @@ pub(super) struct Spec {
     /// Unset limits admit every candidate of this spec.
     pub(super) limit_create: Option<usize>,
     pub(super) limit_update: Option<usize>,
+    /// Unset completion limits admit every completion candidate.
+    pub(super) limit_complete_todoist: Option<usize>,
+    pub(super) limit_complete_notion: Option<usize>,
     pub(super) to_todoist: bool,
     pub(super) to_notion: bool,
     /// Largest number of dry-run (and apply) rounds in one sample.
@@ -85,6 +88,8 @@ impl Default for Spec {
             faults: Vec::new(),
             limit_create: None,
             limit_update: None,
+            limit_complete_todoist: None,
+            limit_complete_notion: None,
             to_todoist: true,
             to_notion: true,
             max_cycles: 3,
@@ -106,8 +111,8 @@ impl Spec {
 
     pub(super) fn completion_limits(&self) -> CompletionLimits {
         CompletionLimits {
-            to_todoist: self.complete_todoist,
-            to_notion: self.complete_notion,
+            to_todoist: self.limit_complete_todoist.unwrap_or(self.complete_todoist),
+            to_notion: self.limit_complete_notion.unwrap_or(self.complete_notion),
         }
     }
 
@@ -151,7 +156,7 @@ pub(super) fn target() -> SyncTarget {
     }
 }
 
-fn synthetic_id(space: usize, number: usize) -> String {
+pub(super) fn synthetic_id(space: usize, number: usize) -> String {
     format!("00000000-0000-4000-8000-{:012}", space * 1_000_000 + number)
 }
 
