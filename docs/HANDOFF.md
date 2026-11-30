@@ -5,7 +5,7 @@
 ## 現在の状態（2026-11-30）
 
 - ブランチ `feature/notion-sync`。製品コードの基準は `d706e8680f8aea812edb3af8f58b201d361b9434`（`feat(todoist): guard backup restoration and safely cancel restores`）。その上に文書コミット `f4d62e9`（`docs: establish agent guidelines and development handoff`）がある。
-- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）は承認され、`c9ca4c2` でコミットした。Phase 3E-5C-3（外部変更・計画失効・競合保護の監査と試験の追加）は承認され、コミットした。**Phase 3E-5C は終了**。Windows へ移行して `8f699c2` で Phase 3E-5C-W（5C 全体の回帰検証）を実施し、失敗 0 だった（承認済み）。**Phase 3E-5C-W は完了**。次は Phase 3E-5D（実環境検証）で、準備（5D-0）から始める。実 API での検証は未着手。
+- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）は承認され、`c9ca4c2` でコミットした。Phase 3E-5C-3（外部変更・計画失効・競合保護の監査と試験の追加）は承認され、コミットした。**Phase 3E-5C は終了**。Windows へ移行して `8f699c2` で Phase 3E-5C-W（5C 全体の回帰検証）を実施し、失敗 0 だった（承認済み）。**Phase 3E-5C-W は完了**。コミットは `76a7e9b`。Phase 3E-5D（実環境の所有権保護）は 2026-11-30 に Windows で D0〜D6 と D8 を実施し、D7（不可逆操作）は実施していない。管理ラベル所有権の合成テストを追加した。授業ラベルの現行挙動は正式な仕様として採用した。5D は最終差分レビューを終えてコミットした。Phase 3E-5E は未着手。
 - 現行の版: 計画ハッシュ `todoist-integrated-v5`、通常承認 `integrated-sync-v3`、復旧承認 `integrated-sync-v2`、Todoist StateStore schema v2。コードの定数（`src/todoist_sync/integrated.rs`、`src/todoist_sync/integrated/execution/preview.rs`、`src/todoist_sync/state.rs`）と一致することを確認済み。LMS 用 DB の schema v3（`src/persistence.rs`）は別物。
 
 ## 実装済み
@@ -36,6 +36,7 @@ Notion スナップショット取得、Todoist API クライアント、メタ�
 | macOS 26（Apple M2、Rust 1.97.1） | 3E-5C-3（2026-11-30） | 既定並列の全回帰で通常版874成功・4件 ignored、全機能版932成功・4件 ignored、失敗0。新規の外部変更・承認の試験は各20回成功。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
 | macOS 26（Apple M2、Rust 1.97.1） | 3E-5C-2（2026-11-30） | 既定並列の全回帰で通常版869成功・4件 ignored、全機能版927成功・4件 ignored、失敗0（`tests/cli.rs`・doctest まで実行）。新規の競合試験は単独30回と、bin・`tests/cli.rs` 全体での10回反復がすべて成功。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
 | macOS 26（Apple M2、Rust 1.97.1） | 3E-5C-1B（2026-11-30） | 既定並列の全回帰3回で、通常版は867成功・4件 ignored、全機能版は921成功・4件 ignored。両構成とも毎回 lib・bin・`tests/cli.rs`・doctest まで実行され、失敗0。bin の既定並列40回は両構成とも全回成功。予期しない `Busy` 0件。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
+| Windows 11（x86_64 MSVC、Rust 1.97.1） | 3E-5D（2026-11-30、試験は `4f5249d`） | 既定並列の全回帰で通常版872成功・1件 ignored、全機能版936成功・1件 ignored、失敗0。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
 | Windows 11（x86_64 MSVC、Rust 1.97.1） | 3E-5C-W（2026-11-30、`8f699c2`） | 既定並列の全回帰で通常版867成功・1件 ignored、全機能版931成功・1件 ignored、失敗0。重点試験は4スレッドで両構成5回ずつ成功。予期しない `Busy` 0件。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
 | Windows 11（x86_64 MSVC、Rust 1.97.1） | 3E-5W（2026-11-30） | 通常版858件成功・1件 ignored、全機能版918件成功・1件 ignored、失敗0件。重点反復は両構成5回とも成功、`Busy` なし。両構成の Clippy・fmt・`git diff --check` 成功。詳細は下記 |
 
@@ -53,6 +54,7 @@ Notion スナップショット取得、Todoist API クライアント、メタ�
 | macOS | `tests/cli.rs` の同じ機構による `Busy`（理論上あり得るが、単独実行15回と全回帰9回で再現なし、未対策） |
 | Linux | 全件回帰、復元・取り消し、強制終了、排他、5C 関連の変更 |
 | 全 OS | 物理的な電源断とストレージ媒体の永続性 |
+| 全 OS（実環境） | 紐付け済みタスクの完全削除、データソース間の移動、所有ラベルの取り消しの適用と付け直し（合成テストのみ） |
 
 ## 次の工程
 
@@ -64,9 +66,9 @@ Notion スナップショット取得、Todoist API クライアント、メタ�
 4. Phase 3E-5C-2：別プロセス間の CLI 排他（承認済み、`c9ca4c2`）
 5. Phase 3E-5C-3：外部変更・計画失効・競合保護（承認済み、コミット済み）。**Phase 3E-5C 終了**
 5a. **Phase 3E-5C-W**：Windows で 5C 全体の回帰検証。通常版・全機能版の全回帰、5C-1B のテスト基盤（lib のゲート、bin の範囲排他）、5C-2 の別プロセス競合試験（`contention`、`tests/cli.rs` の実バイナリ試験）、5C-3 の外部変更・承認試験。macOS の結果だけで完了としない（承認済み、完了）
-6. Phase 3E-5D：実環境での所有権保護
-7. Phase 3E-5E：性能測定・API 要求数の改善
-8. Phase 3E-5F：最終レビュー
+6. Phase 3E-5D：実環境での所有権保護（実施・レビュー済み。D7 は未実施。[記録](TODOIST-OWNERSHIP-VERIFICATION.md)）
+7. Phase 3E-5E：性能測定・API 要求数の改善（[5D からの評価項目](#5e5f-の評価項目5d-から)を含む）
+8. Phase 3E-5F：最終レビュー（同上）
 9. Phase 3E-6：本番接続
 10. Phase 4：取得要求の制御／Phase 5：Linux・VPN 対応／Phase 6：Notion ボタン連携／Phase 7：自宅サーバー運用
 
@@ -718,3 +720,53 @@ ignored は両構成とも `windows_moodle_tls::tests::windows_saved_moodle_crl_
 - spawn gate の試験は成功したが、ゲートを外した対照は実行していない。この結果だけでは、Windows にゲートが必要かどうかは分からない。
 - 全回帰は各構成1回だけで、低頻度の競合がないことは保証しない。
 - 5C の残存リスク（条件付き更新の未確認、再照合後の競合窓、実バイナリの apply・recover の競合、別 StateStore・別マシンの排他なし、実 API 未検証）と、Linux 未検証は変わらない。
+
+## Phase 3E-5D：実環境の所有権保護と管理ラベルの合成テスト（2026-11-30、レビュー済み）
+
+実環境の観測と手順は [TODOIST-OWNERSHIP-VERIFICATION.md](TODOIST-OWNERSHIP-VERIFICATION.md) に記録した。実環境の操作はユーザーが行い、作業エージェントは実 API、`local/`、資格情報にアクセスしていない。
+
+- D0〜D6 と D8 を実施。D7（完全削除、データソース間の移動）は実施していない。
+- アプリの書き込みは Todoist の作成4件と更新1件で、すべて `confirmed`。Notion の書き込み、完了同期、復旧送信は0件。
+- 終了時は紐付け5件、確定済み操作11件、未解決0件、`unchanged` 5件、保留0件、全承認 `missing`、全方向 false。
+- D3-d（所有する授業ラベルの手動削除）は dry-run の観察だけで、適用していない。
+
+### 追加した合成テスト
+
+`src/todoist_sync/integrated/execution/label_ownership_tests.rs` の5件。製品コードは変更していない。試験側の変更は、`Fixture` に授業名の指定を追加、`then_change` を `pub(super)` に変更、モジュールの登録。
+
+| 試験 | 確認内容 |
+| --- | --- |
+| `removed_course_label_preview_changes_nothing_without_the_reviewed_approval` | dry-run・承認なし・違うハッシュで DB 不変。取り消し前に付け直すと所有権を維持 |
+| `revoked_course_label_is_added_again_by_a_separate_approval_and_then_owned` | 取り消し → 再プレビュー → 別の承認で付け直し、手動ラベル保持、読み戻し後の所有権、冪等性、授業解除 |
+| `label_ownership_is_not_recorded_until_the_readback_matches` | 応答消失と読み戻し不一致では所有権を記録しない |
+| `manually_restored_label_after_revocation_is_not_claimed_again` | 手動で付けた同名ラベル（大文字小文字違いを含む）を取り直さない |
+| `course_changed_after_revocation_adds_only_the_new_course_label` | 授業変更後は新しい授業のラベルだけ |
+
+現行実装は候補方針と一致し、レビューで授業ラベルの正式な仕様として採用した（2026-11-30、製品コードの変更なし）。仕様と既知の影響は上記文書の4節に記した。
+
+### 検証
+
+Windows 11、rustc 1.97.1、`--locked --offline`、ビルド先は `target/w5-default`・`target/w5-all`。
+
+| 対象 | 通常版 | 全機能版 |
+| --- | --- | --- |
+| lib | 806成功・1件 ignored | 840成功・1件 ignored |
+| bin | 40成功 | 64成功 |
+| `tests/cli.rs` | 14成功 | 20成功 |
+| doctest | 12成功 | 12成功 |
+| 合計 | 872成功・1件 ignored・失敗0 | 936成功・1件 ignored・失敗0 |
+
+5C-W から両構成とも +5（追加した試験）。関連試験（`--lib -- label owned ownership integrated_tests::`）は両構成とも102件成功。追加した5件は通常版で5回反復してすべて成功。`cargo fmt --all --check`、両構成の Clippy（`--all-targets -- -D warnings`）、`git diff --check` は成功。ignored は `windows_moodle_tls::tests::windows_saved_moodle_crl_offline` で、実行していない。
+
+最終差分レビューで試験の補助コメント1行を直した。全回帰は再実行せず、fmt、両構成の Clippy、関連試験11件（`label_ownership_tests`、`external_change_tests`、既存の取り消し試験）を両構成で実行して成功した。上の表は直す前の全回帰の結果である。試験は `4f5249d` でコミットした。
+
+### 5E・5F の評価項目（5D から）
+
+どちらも**コードの確認だけ**で、専用の試験も実環境の観測もない。授業ラベルの仕様は採用済みで、ここで評価するのは運用への影響と、変更が必要かどうかである。
+
+| 項目 | 現行の動き | 評価すること |
+| --- | --- | --- |
+| `local_state` による他の課題の処理延期 | 取り消し待ちや基準更新が1件でもあると、計画全体が `local_state` になる（`integrated/execution/preview.rs` の段階選択）。適用は取り消しと基準更新だけを行い（`apply_local`）、他の課題の作成・更新・完了は次のプレビュー以降になる | 定期実行で必要になる実行回数と承認、利用者がラベルを繰り返し外す場合に他の課題が遅れ続けないか |
+| 更新上限による所有権取り消しの停止 | 取り消し時点の計画にある付け直し候補も更新件数に数える。上限を超えると、適用は段階の処理より前に `limits_exceeded` で止まり（`apply_reviewed_at`）、リモートに書き込まない取り消しも行われない | ローカルの取り消しを上限の対象にするか。複数件を同時に外した場合に進める方法があるか |
+
+変更する場合は、承認・計画ハッシュ・上限の扱いが変わるので、理由を示してレビューを受ける。
