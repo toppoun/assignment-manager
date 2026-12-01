@@ -20,9 +20,10 @@ use assignment_manager::{
             ApprovalScope, IntegratedAction, POLICY_VERSION, RECOVERY_APPROVAL_POLICY_VERSION,
             RecoveryOperation,
             execution::{
-                IntegratedApplyInput, IntegratedApplyReport, IntegratedBlock, IntegratedPhase,
-                IntegratedPlanHash, IntegratedPreview, IntegratedStatus, apply_integrated_reviewed,
-                preview_integrated,
+                FullObservationReport, FullObservationStop, IntegratedApplyInput,
+                IntegratedApplyReport, IntegratedBlock, IntegratedPhase, IntegratedPlanHash,
+                IntegratedPreview, IntegratedStatus, ObservationClass, apply_integrated_reviewed,
+                observe_full, preview_integrated,
             },
         },
         state::{InspectedOperation, IntentOperation, RestoreStatus, StateError, StateStore},
@@ -41,7 +42,14 @@ pub(super) enum Action {
     CancelRestore,
     Status,
     InspectIntent(String),
-    DryRun { detail: bool },
+    DryRun {
+        detail: bool,
+    },
+    FullObservation {
+        detail: bool,
+    },
+    /// An apply or recovery with a hash of the previous plan version.
+    UnsupportedPlanHash,
     Enable(ApprovalScope),
     Disable(Option<ApprovalScope>),
     Apply(IntegratedPlanHash),
@@ -75,6 +83,13 @@ impl Action {
             ["--enable-writes", "--scope", scope] => Self::Enable(parse_scope(scope)?),
             ["--disable-writes"] => Self::Disable(None),
             ["--disable-writes", "--scope", scope] => Self::Disable(Some(parse_scope(scope)?)),
+            ["--full-observation"] => Self::FullObservation { detail: false },
+            ["--full-observation", "--show-plan"] => Self::FullObservation { detail: true },
+            ["--apply" | "--recover", "--expect-plan-hash", hash]
+                if IntegratedPlanHash::is_superseded(hash) =>
+            {
+                Self::UnsupportedPlanHash
+            }
             ["--apply", "--expect-plan-hash", hash] => {
                 Self::Apply(IntegratedPlanHash::parse(hash)?)
             }
@@ -219,6 +234,7 @@ impl Failure {
                 Self::blocked("notion_completion_writer_missing")
             }
             IntegratedBlock::RecoveryHeld => Self::review("recovery_held"),
+            IntegratedBlock::InvalidSettings => Self::blocked("configuration_invalid"),
             IntegratedBlock::OperationUnconfirmed => Self::failed("operation_unconfirmed"),
             IntegratedBlock::Completion(error) => match error {
                 CompletionApplyError::State(error) => Self::state(*error),
@@ -407,6 +423,7 @@ fn run(
         Action::Status
             | Action::InspectIntent(_)
             | Action::DryRun { .. }
+            | Action::FullObservation { .. }
             | Action::BeginRestore(_)
             | Action::CancelRestore
             | Action::Disable(_)
@@ -580,6 +597,15 @@ fn run_action(
             };
             Ok((0, preview_output(&preview, config, detail, writer_error)?))
         }
+        Action::FullObservation { detail } => {
+            read()?;
+            reader_bot(config)?;
+            let clients = clients(config)?;
+            let report = observe_full(clients.input(config, None)?, config.full_observation)
+                .map_err(|block| Failure::integrated(&block))?;
+            Ok(full_observation_output(&report, config, detail))
+        }
+        Action::UnsupportedPlanHash => Err(Failure::blocked("plan_hash_version_unsupported")),
         Action::Enable(scope) => {
             let writer = writer()?;
             if !config.directions.allows(scope) {
@@ -746,6 +772,7 @@ fn preview_output(
         ("skipped", 0),
         ("held", 0),
         ("held_fields", 0),
+        ("dormant", 0),
     ]);
     let mut pending = BTreeMap::new();
     let mut baselines = BTreeMap::new();
@@ -768,6 +795,7 @@ fn preview_output(
                 held.push(json!({"page_id":entry.page_id,"reason":reason}));
                 "held"
             }
+            IntegratedAction::Dormant => "dormant",
         };
         *counts.entry(kind).or_insert(0) += 1;
         *counts.entry("held_fields").or_insert(0) += entry.held_fields.len();
@@ -783,7 +811,13 @@ fn preview_output(
         };
         *baselines.entry(baseline).or_insert(0) += 1;
     }
+    let dormancy = &preview.plan.dormancy;
     let mut output = json!({
+        "dormancy":{
+            "enabled":dormancy.enabled,"meaning":"休止（今回未観測）",
+            "disabled_reasons":dormancy.blockers,
+            "completion_candidate_pages":dormancy.candidate_pages,
+        },
         "version":2,"status":"preview","target":preview.plan.target,"phase":preview.phase,
         "plan_hash":preview.hash.as_str(),"plan_counts":counts,"limits":preview.plan.limits,"directions":config.directions,
         "active_tasks":preview.plan.active_tasks,"project_capacity":preview.plan.project_capacity,
@@ -834,6 +868,70 @@ fn preview_output(
         }).collect::<Vec<_>>());
     }
     Ok(output)
+}
+
+/// A full observation reports identifiers and classes only, and never a plan
+/// hash: its result cannot be approved or applied.
+fn full_observation_output(
+    report: &FullObservationReport,
+    config: &Settings,
+    detail: bool,
+) -> Response {
+    let by_class = report.by_class();
+    let count = |class| by_class.get(&class).copied().unwrap_or(0);
+    let bindings = report.bindings.len();
+    let (read_failed, not_read) = (
+        count(ObservationClass::ReadFailed),
+        count(ObservationClass::NotRead),
+    );
+    let anomalies = report.anomalies();
+    let complete = report.complete();
+    let (status, exit) = if !complete {
+        ("incomplete", 2)
+    } else if anomalies != 0 {
+        ("needs_review", 6)
+    } else {
+        ("consistent", 0)
+    };
+    let error = report.stop.map(|stop| match stop {
+        FullObservationStop::BudgetInsufficient => "observation_budget_insufficient",
+        FullObservationStop::BudgetExhausted => "observation_budget_exhausted",
+        FullObservationStop::DeadlineExceeded => "observation_deadline_exceeded",
+        FullObservationStop::RateLimited => "todoist_rate_limited",
+    });
+    let rows = |all: bool| {
+        report
+            .bindings
+            .iter()
+            .filter(|row| {
+                all || !matches!(
+                    row.class,
+                    ObservationClass::Consistent | ObservationClass::PendingSync
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let settings = config.full_observation;
+    let mut output = json!({
+        "version":2,"status":status,"observation":"full","plan_hash":null,"complete":complete,
+        "error":error,
+        "retry_after_seconds":report.retry_after.map(|delay| delay.as_secs()),
+        "budget":{
+            "todoist":{"limit":settings.max_todoist_requests,"attempts":report.todoist_attempts,
+                "planned":report.todoist_planned},
+            "notion":{"limit":settings.max_notion_requests,"attempts":report.notion_attempts},
+        },
+        "counts":{
+            "bindings":bindings,"dormancy_candidates":report.dormancy_candidates,
+            "observed":bindings - read_failed - not_read,"anomalies":anomalies,
+            "read_failed":read_failed,"not_read":not_read,"by_class":by_class,
+        },
+        "findings":rows(false),
+    });
+    if detail {
+        output["entries"] = json!(rows(true));
+    }
+    (exit, output)
 }
 
 fn visible_text(value: &str) -> &str {
@@ -933,6 +1031,7 @@ fn apply_output(report: &IntegratedApplyReport, gate_error: Option<&Failure>) ->
                 "confirmed":confirmed,"baseline_confirmed":report.operations.iter().filter(|op| op.baseline_confirmed).count(),
                 "remote_succeeded":remote_succeeded,"rejected":count(Rejected),"unknown":unknown,
                 "recovered":if report.phase == Some(IntegratedPhase::Recovery) { confirmed } else { 0 },
+                "dormant":count(Dormant),
                 "held":count(Held),"not_executed":count(NotExecuted),"readback_pending":count(ReadbackPending),
                 "pending":report.pending_by_state.values().sum::<usize>(),
                 "needs_review":count(Held) + count(ReadbackPending) + count(StateWriteFailed),

@@ -64,7 +64,7 @@ fn no_prompt(_: &Settings) -> bool {
 }
 
 fn hash() -> IntegratedPlanHash {
-    IntegratedPlanHash::parse(&format!("todoist-integrated-v5:{}", "00".repeat(32))).unwrap()
+    IntegratedPlanHash::parse(&format!("todoist-integrated-v6:{}", "00".repeat(32))).unwrap()
 }
 
 #[test]
@@ -157,6 +157,32 @@ fn cli_requires_config_and_rejects_legacy_hash_and_old_apply_spelling() {
     assert!(Action::parse(&["--dry-run", "--intent", READER]).is_none());
     let old = format!("todoist-integrated-v4:{}", "00".repeat(32));
     assert!(Action::parse(&["--recover", "--expect-plan-hash", &old]).is_none());
+    // The previous version is recognized only to be refused by name.
+    let superseded = format!("todoist-integrated-v5:{}", "00".repeat(32));
+    assert!(IntegratedPlanHash::parse(&superseded).is_none());
+    for operation in ["--apply", "--recover"] {
+        assert_eq!(
+            Action::parse(&[operation, "--expect-plan-hash", &superseded]),
+            Some(Action::UnsupportedPlanHash)
+        );
+    }
+    assert!(
+        Action::parse(&["--apply", "--expect-plan-hash", "todoist-integrated-v5:00"]).is_none()
+    );
+    assert_eq!(
+        Action::parse(&["--full-observation"]),
+        Some(Action::FullObservation { detail: false })
+    );
+    assert_eq!(
+        Action::parse(&["--full-observation", "--show-plan"]),
+        Some(Action::FullObservation { detail: true })
+    );
+    for combined in [
+        ["--full-observation", "--dry-run"],
+        ["--dry-run", "--full-observation"],
+    ] {
+        assert!(Action::parse(&combined).is_none());
+    }
     assert_eq!(Action::parse(&["--migrate-state"]), Some(Action::Migrate));
 }
 
@@ -570,5 +596,166 @@ fn approvals_do_not_cover_changed_directions_limits_target_or_writer() {
     assert_eq!(
         approval::authorized(&approval::status(&original).unwrap()).len(),
         6
+    );
+}
+
+/// The grants an `integrated-sync-v3` build would have saved for this setup.
+fn as_previous_policy(config: &Settings, scopes: &[ApprovalScope]) {
+    let metadata = apply::policy_fingerprint(
+        &config.target,
+        &config.notion,
+        &config.properties,
+        &config.mapping,
+        config.limits,
+    )
+    .unwrap();
+    let payload = serde_json::to_vec(&(
+        "todoist-cli-approval-v2",
+        "integrated-sync-v3",
+        assignment_manager::todoist_sync::completion::API_VALIDATION_POLICY,
+        metadata,
+        &config.target,
+        &config.reader_bot_id,
+        &config.completion_writer,
+        config.completion_limits,
+        config.directions,
+    ))
+    .unwrap();
+    let digest: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &payload)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let path = config.directory.join(approval::FILE_NAME);
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for scope in scopes {
+        let key = serde_json::to_value(scope).unwrap();
+        saved["grants"][key.as_str().unwrap()]["context"]["policy"] = json!(digest);
+    }
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+}
+
+const WRITE_SCOPES: [ApprovalScope; 3] = [
+    ApprovalScope::MetadataWrite,
+    ApprovalScope::CompleteTodoist,
+    ApprovalScope::CompleteNotion,
+];
+
+/// Scope by scope removal clears previous grants, which is what makes both the
+/// update and the rollback procedure safe. A grant left behind shows as stale,
+/// never as missing.
+#[test]
+fn previous_write_grants_are_stale_and_removed_scope_by_scope() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
+    let directory = tempfile::tempdir().unwrap();
+    let config = settings(
+        &directory.path().join("synthetic.json"),
+        &with_completion(config_json()),
+    );
+    StateStore::initialize(&config.directory, &config.target).unwrap();
+    let writer = StateStore::open_writer(&config.directory, &config.target).unwrap();
+    for scope in approval::SCOPES {
+        approval::enable(&config, &writer, scope).unwrap();
+    }
+    drop(writer);
+    as_previous_policy(&config, &WRITE_SCOPES);
+    let status = |scope| approval::status(&config).unwrap()[&scope];
+    for scope in approval::SCOPES {
+        let expected = if scope.is_recovery() {
+            approval::ApprovalStatus::Current
+        } else {
+            approval::ApprovalStatus::Stale
+        };
+        assert_eq!(status(scope), expected, "{scope:?}");
+    }
+    assert!(
+        approval::authorized(&approval::status(&config).unwrap())
+            .iter()
+            .all(|scope| scope.is_recovery())
+    );
+
+    // Enabling one scope renews only that one.
+    let writer = StateStore::open_writer(&config.directory, &config.target).unwrap();
+    approval::enable(&config, &writer, ApprovalScope::MetadataWrite).unwrap();
+    drop(writer);
+    assert_eq!(
+        status(ApprovalScope::MetadataWrite),
+        approval::ApprovalStatus::Current
+    );
+    assert_eq!(
+        status(ApprovalScope::CompleteTodoist),
+        approval::ApprovalStatus::Stale
+    );
+
+    for (removed, scope) in WRITE_SCOPES.into_iter().enumerate() {
+        run(
+            Action::Disable(Some(scope)),
+            &config,
+            no_credentials,
+            no_prompt,
+        )
+        .unwrap();
+        assert_eq!(status(scope), approval::ApprovalStatus::Missing);
+        // The others stay visible until removed themselves.
+        for later in &WRITE_SCOPES[removed + 1..] {
+            assert_ne!(status(*later), approval::ApprovalStatus::Missing);
+        }
+    }
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(config.directory.join(approval::FILE_NAME)).unwrap())
+            .unwrap();
+    assert_eq!(saved["grants"].as_object().unwrap().len(), 3);
+    for scope in approval::SCOPES
+        .into_iter()
+        .filter(|scope| scope.is_recovery())
+    {
+        assert_eq!(status(scope), approval::ApprovalStatus::Current);
+    }
+}
+
+#[test]
+fn full_observation_settings_have_bounds_and_stay_out_of_the_approval() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("synthetic.json");
+    let defaults = settings(&path, &config_json()).full_observation;
+    assert_eq!(
+        (
+            defaults.todoist_interval_ms,
+            defaults.max_todoist_requests,
+            defaults.max_notion_requests,
+            defaults.deadline_seconds
+        ),
+        (200, 10_000, 1_000, 3_600)
+    );
+    let parse = |value: Value| {
+        let mut json = config_json();
+        json["full_observation"] = value;
+        Settings::parse(&path, &serde_json::to_vec(&json).unwrap())
+    };
+    for (name, lowest, highest) in [
+        ("todoist_interval_ms", 50_u64, 10_000_u64),
+        ("max_todoist_requests", 1, 50_000),
+        ("max_notion_requests", 1, 5_000),
+        ("deadline_seconds", 60, 14_400),
+    ] {
+        for value in [lowest, highest] {
+            assert!(parse(json!({name:value})).is_ok(), "{name} {value}");
+        }
+        for value in [lowest - 1, highest + 1] {
+            assert!(parse(json!({name:value})).is_err(), "{name} {value}");
+        }
+    }
+    assert!(parse(json!({"unknown":1})).is_err());
+
+    let original = settings(&path, &config_json());
+    StateStore::initialize(&original.directory, &original.target).unwrap();
+    let writer = StateStore::open_writer(&original.directory, &original.target).unwrap();
+    approval::enable(&original, &writer, ApprovalScope::MetadataWrite).unwrap();
+    drop(writer);
+    let changed = parse(json!({"todoist_interval_ms":1_000})).unwrap();
+    assert_eq!(
+        approval::status(&changed).unwrap()[&ApprovalScope::MetadataWrite],
+        approval::ApprovalStatus::Current
     );
 }

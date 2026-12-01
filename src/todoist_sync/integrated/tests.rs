@@ -698,3 +698,6 @@ fn selected_operations_count_against_independent_limits_without_trimming() {
     let changed_option = plan(&fixture, &local, &[read(&complete), read(&active)]);
     assert_ne!(changed.entries[2], changed_option.entries[2]);
 }
+
+#[path = "dormancy_tests.rs"]
+mod dormancy_tests;

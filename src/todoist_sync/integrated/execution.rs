@@ -1,6 +1,7 @@
 //! Reviewed internal apply. The coordinator owns the writer lock across phases
 //! of observation, local intent transitions, remote sends, and readback.
 
+mod full_observation;
 mod isolation;
 mod preview;
 
@@ -26,6 +27,12 @@ use crate::todoist_sync::{
     state::{CompletionOperation, IntentState, StateError, StateStore, StateWriter},
 };
 
+#[cfg(test)]
+pub(in crate::todoist_sync) use full_observation::observe_bounded;
+pub use full_observation::{
+    BindingObservation, FullObservationReport, FullObservationSettings, FullObservationStop,
+    ObservationClass, observe_full,
+};
 pub use isolation::{Isolation, IsolationHold, IsolationStop};
 use preview::{Capture, RecoveryPriority};
 pub use preview::{IntegratedPlanHash, RecoveryDisposition, Revocation};
@@ -227,6 +234,8 @@ pub enum IntegratedBlock {
     OperationUnconfirmed,
     ApprovalDenied,
     NotionWriterMissing,
+    /// Full observation settings outside their ranges.
+    InvalidSettings,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
@@ -242,6 +251,8 @@ pub enum IntegratedStatus {
     OutcomeUnknown,
     ReadbackPending,
     StateWriteFailed,
+    /// The binding was not observed, which is neither unchanged nor confirmed.
+    Dormant,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
@@ -277,7 +288,7 @@ pub(in crate::todoist_sync) fn preview_at(
 ) -> Result<IntegratedPreview, IntegratedBlock> {
     let store = StateStore::open_read_only(input.metadata.state_directory, input.metadata.target)
         .map_err(IntegratedBlock::State)?;
-    Ok(Capture::read(input, &store, now)?.preview)
+    Ok(Capture::read(input, &store, now, false)?.preview)
 }
 
 pub fn apply_integrated(
@@ -320,7 +331,9 @@ fn apply_reviewed_at(
     let result = (|| {
         let writer = StateStore::open_writer(input.metadata.state_directory, input.metadata.target)
             .map_err(IntegratedBlock::State)?;
-        let first = Capture::read(input, writer.read(), now)?;
+        let first = Capture::read(input, writer.read(), now, false)?;
+        let mut latch = DormancyLatch::default();
+        latch.observe(&first);
         let preview = &first.preview;
         report.phase = Some(preview.phase);
         report.isolation = preview.isolation.clone();
@@ -349,6 +362,7 @@ fn apply_reviewed_at(
                     IntegratedAction::Unchanged | IntegratedAction::Skipped(_) => {
                         IntegratedStatus::Unchanged
                     }
+                    IntegratedAction::Dormant => IntegratedStatus::Dormant,
                     _ => IntegratedStatus::NotExecuted,
                 };
                 let uuid = if let IntegratedAction::Recover(intent) = &entry.action {
@@ -403,13 +417,15 @@ fn apply_reviewed_at(
                     .zip(&mut report.operations)
                     .find(|(entry, _)| &entry.page_id == page_id)
                     .expect("selected recovery is a plan entry");
-                run_recovery(input, &writer, entry, &first, operation, now)
+                run_recovery(input, &writer, entry, &first, operation, &mut latch, now)
             }
             IntegratedPhase::LocalState => {
                 report.repreview_required = true;
-                apply_local(input, &writer, &first, &mut report, now)
+                apply_local(input, &writer, &first, &mut report, &mut latch, now)
             }
-            IntegratedPhase::NewWrites => apply_writes(input, &writer, &first, &mut report, now),
+            IntegratedPhase::NewWrites => {
+                apply_writes(input, &writer, &first, &mut report, &mut latch, now)
+            }
             IntegratedPhase::Unchanged => Ok(()),
         };
         let summary = writer.read().summary().map_err(IntegratedBlock::State);
@@ -428,11 +444,48 @@ fn apply_reviewed_at(
     report
 }
 
+#[cfg(test)]
+thread_local! {
+    // Removes the latch, so that a test can show what it prevents.
+    pub(in crate::todoist_sync) static UNLATCHED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Once one capture of an apply observes every binding, all later captures of
+/// that apply do too. Otherwise the run's own completion would make a binding
+/// dormant and stop the run as if something outside had changed.
+#[derive(Default)]
+struct DormancyLatch {
+    pinned: bool,
+}
+
+impl DormancyLatch {
+    fn observe(&mut self, capture: &Capture) {
+        self.pinned |= !capture.preview.plan.dormancy.enabled;
+        #[cfg(test)]
+        if UNLATCHED.get() {
+            self.pinned = false;
+        }
+    }
+
+    fn capture(
+        &mut self,
+        input: IntegratedApplyInput<'_>,
+        writer: &StateWriter,
+        now: &impl Fn() -> DateTime<Utc>,
+    ) -> Result<Capture, IntegratedBlock> {
+        let capture = Capture::read(input, writer.read(), now, self.pinned)?;
+        self.observe(&capture);
+        Ok(capture)
+    }
+}
+
 fn apply_local(
     input: IntegratedApplyInput<'_>,
     writer: &StateWriter,
     capture: &Capture,
     report: &mut IntegratedApplyReport,
+    latch: &mut DormancyLatch,
     now: &impl Fn() -> DateTime<Utc>,
 ) -> Result<(), IntegratedBlock> {
     let mut revocations = capture.preview.label_revocations.iter().peekable();
@@ -454,7 +507,7 @@ fn apply_local(
             .preview
             .isolation
             .as_ref()
-            .map(|_| Capture::read(input, writer.read(), now))
+            .map(|_| latch.capture(input, writer, now))
             .transpose()?;
         if let Some(fresh) = &fresh {
             let pending = |page: &str| !processed.contains(page);
@@ -526,6 +579,7 @@ fn run_recovery(
     entry: &IntegratedEntry,
     capture: &Capture,
     report: &mut IntegratedOperationReport,
+    latch: &mut DormancyLatch,
     now: &impl Fn() -> DateTime<Utc>,
 ) -> Result<(), IntegratedBlock> {
     let IntegratedAction::Recover(intent) = &entry.action else {
@@ -540,7 +594,7 @@ fn run_recovery(
         RecoveryDisposition::Metadata(decision) => {
             // Re-observe immediately before recovery dispatch and recheck the
             // decision, capacity and scope using the same capture as preview.
-            let refreshed = Capture::read(input, writer.read(), now)?;
+            let refreshed = latch.capture(input, writer, now)?;
             if refreshed.preview.hash != preview.hash {
                 return Err(IntegratedBlock::PlanChanged);
             }
@@ -594,6 +648,7 @@ fn apply_writes(
     writer: &StateWriter,
     first: &Capture,
     report: &mut IntegratedApplyReport,
+    latch: &mut DormancyLatch,
     now: &impl Fn() -> DateTime<Utc>,
 ) -> Result<(), IntegratedBlock> {
     let mut processed: BTreeMap<&str, CompletedWrite<'_>> = BTreeMap::new();
@@ -608,7 +663,7 @@ fn apply_writes(
         if entry.action.write_scope().is_none() {
             continue;
         }
-        let fresh = Capture::read(input, writer.read(), now)?;
+        let fresh = latch.capture(input, writer, now)?;
         if processed.is_empty() {
             if first.preview.hash != fresh.preview.hash {
                 return Err(IntegratedBlock::PlanChanged);
@@ -647,7 +702,7 @@ fn apply_writes(
         // Initialize only the bindings this run actually created, after the
         // last external write. A new agreement requires another preview.
         report.repreview_required = true;
-        let fresh = Capture::read(input, writer.read(), now)?;
+        let fresh = latch.capture(input, writer, now)?;
         verify_remaining(first, &fresh, &processed, &expected_active)?;
         for (entry, operation) in fresh
             .preview

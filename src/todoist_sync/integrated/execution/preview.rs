@@ -7,7 +7,7 @@ use crate::{
     notion::NotionCompletionTarget,
     todoist::{TaskDetail, TodoistError},
     todoist_sync::{
-        TodoistSnapshot,
+        SyncTarget, TodoistSnapshot,
         apply::{ChangeKind, Observation as MetadataObservation, RecoveryDecision, RecoveryHold},
         completion::{
             API_VALIDATION_POLICY, Children, NotionCurrent, NotionObservation, Read,
@@ -15,8 +15,8 @@ use crate::{
             hierarchy::{ActiveHierarchy, verify_section},
         },
         integrated::{
-            Agreement, IntegratedLimits, IntegratedPlanInput, TodoistDetailObservation,
-            plan_integrated,
+            Agreement, Dormancy, DormancyInput, IntegratedLimits, IntegratedPlanInput,
+            ObservationMode, TodoistDetailObservation, evaluate_dormancy, plan_observed,
         },
         plan::exceeded_limits,
         recovery,
@@ -28,20 +28,31 @@ use crate::{
 
 use super::*;
 
-const HASH_VERSION: &str = "todoist-integrated-v5";
+const HASH_VERSION: &str = "todoist-integrated-v6";
+/// Only recognized so that it can be refused by name; it is never accepted.
+const SUPERSEDED_HASH_VERSION: &str = "todoist-integrated-v5";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegratedPlanHash(String);
 
 impl IntegratedPlanHash {
     pub fn parse(value: &str) -> Option<Self> {
-        let (version, hex) = value.split_once(':')?;
-        (version == HASH_VERSION
-            && hex.len() == 64
-            && hex
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-        .then(|| Self(value.into()))
+        Self::has_shape(value, HASH_VERSION).then(|| Self(value.into()))
+    }
+
+    /// A hash of the previous plan version, which cannot be approved anymore.
+    pub fn is_superseded(value: &str) -> bool {
+        Self::has_shape(value, SUPERSEDED_HASH_VERSION)
+    }
+
+    fn has_shape(value: &str, expected: &str) -> bool {
+        value.split_once(':').is_some_and(|(version, hex)| {
+            version == expected
+                && hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
     }
 
     pub fn as_str(&self) -> &str {
@@ -149,6 +160,8 @@ impl Capture {
         input: IntegratedApplyInput<'_>,
         store: &StateStore,
         now: &impl Fn() -> DateTime<Utc>,
+        // An earlier capture of this apply observed every binding.
+        pinned: bool,
     ) -> Result<Self, IntegratedBlock> {
         let local = store
             .integrated_plan_state()
@@ -170,7 +183,20 @@ impl Capture {
         let identity = read_identity(input, &shared, reader)?;
         let active_ids = shared.tasks.iter().map(|task| task.id.clone()).collect();
         let hierarchy = ActiveHierarchy::new(store.target(), &shared.tasks);
-        let preliminary = make_plan(input, &local, &shared, &[])?;
+        let preliminary = make_plan(input, &local, &shared, &[], &BTreeSet::new())?;
+        let (dormancy, eligible) = dormancy(
+            input,
+            &local,
+            &shared,
+            &preliminary,
+            ObservationMode::Normal,
+            pinned,
+        );
+        let dormant = if dormancy.enabled {
+            eligible
+        } else {
+            BTreeSet::new()
+        };
         let mut details = BTreeMap::new();
         // A completed ancestor can also be an owned task with its own plan row.
         // Reuse its individual result, including failures, across this capture.
@@ -187,17 +213,16 @@ impl Capture {
                 .clone()
         };
         for entry in &preliminary.entries {
-            if !entry
-                .todoist
-                .as_ref()
-                .is_some_and(|task| !task.detail_reasons.is_empty())
-            {
+            if !needs_detail(entry) {
                 continue;
             }
             let task_id = entry
                 .task_id
                 .as_deref()
                 .expect("detail reads require an owned task");
+            if dormant.contains(task_id) {
+                continue;
+            }
             let (observed_at, response) = read_detail(task_id);
             if matches!(response, Err(TodoistError::Unauthorized)) {
                 return Err(IntegratedBlock::Metadata(RunBlock::Todoist(
@@ -209,29 +234,10 @@ impl Capture {
                     CompletionApplyError::ClockReversed,
                 ));
             }
-            let task = response
-                .as_ref()
-                .ok()
-                .and_then(|detail| detail.task.as_ref())
-                .filter(|task| {
-                    let recovering_completion = matches!(&entry.action, IntegratedAction::Recover(intent)
-                        if matches!(intent.operation, RecoveryOperation::Completion { .. }));
-                    let completion_candidate = entry.baseline.as_ref().is_some_and(|baseline| {
-                        baseline.state == CompletionState::Incomplete
-                            && matches!(&entry.notion, Observation::Confirmed { state, .. }
-                                if (*state == CompletionState::Complete) != task.checked)
-                    });
-                    recovering_completion || completion_candidate
+            let (children, section_verified) =
+                detail_evidence(input, store.target(), &hierarchy, entry, &response, |id| {
+                    read_detail(id).1
                 });
-            let children = task
-                .filter(|task| {
-                    task.checked && !task.due.as_ref().is_some_and(|due| due.is_recurring)
-                })
-                .map_or(Children::Unknown, |task| {
-                    hierarchy.verify_completed(task, |id| read_detail(id).1)
-                });
-            let section_verified = task
-                .is_some_and(|task| verify_section(input.metadata.todoist, store.target(), task));
             details.insert(
                 task_id.to_owned(),
                 DetailRead {
@@ -251,11 +257,12 @@ impl Capture {
                 section_verified: detail.section_verified,
             })
             .collect();
-        let mut plan = if details.is_empty() {
+        let mut plan = if details.is_empty() && dormant.is_empty() {
             preliminary
         } else {
-            make_plan(input, &local, &shared, &detail_observations)?
+            make_plan(input, &local, &shared, &detail_observations, &dormant)?
         };
+        plan.dormancy = dormancy;
         if let Some(policy) = input.review_policy {
             limit_directions(&mut plan, policy.directions);
         }
@@ -391,6 +398,7 @@ impl Capture {
                 &isolation,
                 protected_state.as_ref().map(IntegratedPlanHash::as_str),
             ),
+            (ObservationMode::Normal, plan.dormancy.enabled),
         ))?;
         Ok(Self {
             identity,
@@ -454,6 +462,79 @@ impl Capture {
     }
 }
 
+/// Whether the plan made without individual reads asks for one.
+pub(super) fn needs_detail(entry: &IntegratedEntry) -> bool {
+    entry
+        .todoist
+        .as_ref()
+        .is_some_and(|task| !task.detail_reasons.is_empty())
+}
+
+/// Ancestry and section evidence of one individually read task.
+pub(super) fn detail_evidence(
+    input: IntegratedApplyInput<'_>,
+    target: &SyncTarget,
+    hierarchy: &ActiveHierarchy<'_>,
+    entry: &IntegratedEntry,
+    response: &Result<TaskDetail, TodoistError>,
+    mut read_ancestor: impl FnMut(&str) -> Result<TaskDetail, TodoistError>,
+) -> (Children, bool) {
+    let task = response
+        .as_ref()
+        .ok()
+        .and_then(|detail| detail.task.as_ref())
+        .filter(|task| {
+            let recovering_completion = matches!(&entry.action, IntegratedAction::Recover(intent)
+                if matches!(intent.operation, RecoveryOperation::Completion { .. }));
+            let completion_candidate = entry.baseline.as_ref().is_some_and(|baseline| {
+                baseline.state == CompletionState::Incomplete
+                    && matches!(&entry.notion, Observation::Confirmed { state, .. }
+                        if (*state == CompletionState::Complete) != task.checked)
+            });
+            recovering_completion || completion_candidate
+        });
+    let children = task
+        .filter(|task| task.checked && !task.due.as_ref().is_some_and(|due| due.is_recurring))
+        .map_or(Children::Unknown, |task| {
+            hierarchy.verify_completed(task, &mut read_ancestor)
+        });
+    let section_verified =
+        task.is_some_and(|task| verify_section(input.metadata.todoist, target, task));
+    (children, section_verified)
+}
+
+/// Whether this capture may leave completed bindings unobserved, and which.
+pub(super) fn dormancy(
+    input: IntegratedApplyInput<'_>,
+    local: &IntegratedState,
+    shared: &MetadataObservation,
+    preliminary: &IntegratedPlan,
+    mode: ObservationMode,
+    pinned: bool,
+) -> (Dormancy, BTreeSet<String>) {
+    // Without a review policy every direction counts, which only reads more.
+    let directions = input.review_policy.map(|policy| policy.directions);
+    evaluate_dormancy(DormancyInput {
+        mode,
+        pinned,
+        preliminary,
+        state: &local.state,
+        baseline_tasks: local
+            .baselines
+            .iter()
+            .map(|row| {
+                let record = row.as_plan_record();
+                (record.page_id, record.task_id)
+            })
+            .collect(),
+        active: &shared.tasks,
+        // The integrated path has no confirmed moves.
+        moved: BTreeSet::new(),
+        to_todoist: directions.is_none_or(|directions| directions.to_todoist),
+        to_notion: directions.is_none_or(|directions| directions.to_notion),
+    })
+}
+
 fn read_identity(
     input: IntegratedApplyInput<'_>,
     shared: &MetadataObservation,
@@ -503,36 +584,40 @@ fn read_identity(
     })
 }
 
-fn make_plan(
+pub(super) fn make_plan(
     input: IntegratedApplyInput<'_>,
     local: &IntegratedState,
     shared: &MetadataObservation,
     details: &[TodoistDetailObservation<'_>],
+    dormant: &BTreeSet<String>,
 ) -> Result<IntegratedPlan, IntegratedBlock> {
-    plan_integrated(IntegratedPlanInput {
-        target: &local.state.target,
-        notion: Some(&shared.notion),
-        todoist: Some(TodoistSnapshot {
-            account: &shared.account,
-            project: &shared.project,
-            active_tasks: &shared.tasks,
-            confirmed_moves: &[],
-        }),
-        todoist_details: details,
-        history: None,
-        local,
-        settings: input.metadata.settings,
-        notion_properties: input.metadata.notion_properties,
-        notion_completion_target: input.completion_target(),
-        limits: IntegratedLimits {
-            metadata: input.metadata.limits,
-            completion: input.completion_limits,
+    plan_observed(
+        IntegratedPlanInput {
+            target: &local.state.target,
+            notion: Some(&shared.notion),
+            todoist: Some(TodoistSnapshot {
+                account: &shared.account,
+                project: &shared.project,
+                active_tasks: &shared.tasks,
+                confirmed_moves: &[],
+            }),
+            todoist_details: details,
+            history: None,
+            local,
+            settings: input.metadata.settings,
+            notion_properties: input.metadata.notion_properties,
+            notion_completion_target: input.completion_target(),
+            limits: IntegratedLimits {
+                metadata: input.metadata.limits,
+                completion: input.completion_limits,
+            },
         },
-    })
+        dormant,
+    )
     .map_err(IntegratedBlock::Plan)
 }
 
-fn limit_directions(plan: &mut IntegratedPlan, directions: WriteDirections) {
+pub(super) fn limit_directions(plan: &mut IntegratedPlan, directions: WriteDirections) {
     for entry in &mut plan.entries {
         if !directions.metadata {
             entry.observed_managed_labels = None;

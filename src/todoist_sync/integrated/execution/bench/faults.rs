@@ -98,6 +98,8 @@ pub(super) struct Record {
     pub(super) phase: Option<String>,
     pub(super) block: Option<String>,
     pub(super) within_limits: Option<bool>,
+    /// Dry-run only: whether completed bindings could be left unobserved.
+    pub(super) dormancy: Option<bool>,
     /// Planned actions of a dry-run, operation statuses of an apply.
     pub(super) counts: BTreeMap<String, usize>,
     pub(super) held: BTreeMap<String, usize>,
@@ -209,6 +211,7 @@ impl Session {
             phase: outcome.phase,
             block: outcome.block,
             within_limits: outcome.within_limits,
+            dormancy: outcome.dormancy,
             counts: outcome.counts,
             held: outcome.held,
             repreview_required: outcome.repreview_required,
@@ -361,16 +364,44 @@ impl Session {
 /// Twenty agreeing tasks, `completed` completed bindings and six remote writes
 /// of every kind: the normal work that a fault may delay.
 pub(super) fn base(completed: usize) -> Spec {
+    let variant = VARIANT.get();
+    let completions = usize::from(variant != Variant::Quiet);
     Spec {
         courses: 2,
         unchanged: 20,
         completed,
         create: 1,
         update: 2,
-        complete_todoist: 2,
-        complete_notion: 1,
+        complete_todoist: 2 * completions,
+        complete_notion: completions,
+        permanent_candidates: usize::from(variant == Variant::Observed),
         ..Spec::default()
     }
+}
+
+/// Which captures of a scenario leave completed bindings unread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Variant {
+    /// The 5E-3 condition: observed until its completions are confirmed.
+    #[default]
+    Base,
+    /// A candidate that is always held keeps every capture observing, so the
+    /// fault handling of 5E-3 stays exercised in every cycle.
+    Observed,
+    /// No completion candidate, so every capture is dormant.
+    Quiet,
+}
+
+thread_local! {
+    static VARIANT: std::cell::Cell<Variant> = std::cell::Cell::default();
+}
+
+/// Run `scenario` with the base condition of `variant`.
+pub(super) fn run_variant(scenario: Scenario, variant: Variant, completed: usize) -> Session {
+    VARIANT.set(variant);
+    let session = scenario(completed);
+    VARIANT.set(Variant::Base);
+    session
 }
 
 /// Remote writes of `base`.

@@ -17,6 +17,8 @@ use reqwest::{
 use serde::{Deserialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
+use crate::request_gate::{GateSlot, GateStop, RequestGate};
+
 use super::model::{
     Account, CompletedTask, CompletedTaskHistory, Project, Task, TaskDetail, valid_id,
 };
@@ -78,6 +80,8 @@ pub enum TodoistError {
     InvalidResponse,
     UnexpectedResource,
     IncompleteList,
+    /// A bounded read-only operation refused to send the request.
+    BudgetExhausted,
 }
 
 impl fmt::Display for TodoistError {
@@ -93,6 +97,7 @@ pub struct TodoistClient {
     origin: Url,
     request_timeout: Duration,
     requests: AtomicUsize,
+    gate: GateSlot,
 }
 
 #[derive(Debug)]
@@ -162,7 +167,12 @@ impl TodoistClient {
             origin,
             request_timeout,
             requests: AtomicUsize::new(0),
+            gate: GateSlot::default(),
         })
+    }
+
+    pub(crate) fn gate(&self) -> &GateSlot {
+        &self.gate
     }
 
     pub fn account(&self) -> Result<Account, TodoistError> {
@@ -219,6 +229,17 @@ impl TodoistClient {
     /// first verify the account and project and select an owned task ID.
     /// A response for another project is returned without the task payload.
     pub fn task_detail(&self, project_id: &str, task_id: &str) -> Result<TaskDetail, TodoistError> {
+        self.task_detail_with_state(project_id, task_id)
+            .map(|(detail, _)| detail)
+    }
+
+    /// `task_detail`, plus whether the returned task is open. For a task of
+    /// another project this flag is all that is kept of it.
+    pub(crate) fn task_detail_with_state(
+        &self,
+        project_id: &str,
+        task_id: &str,
+    ) -> Result<(TaskDetail, bool), TodoistError> {
         check_id(project_id)?;
         check_id(task_id)?;
         let (status, body) = self.retry_read(
@@ -236,12 +257,14 @@ impl TodoistClient {
         }
         validate_task_fields(&task)?;
         let account_id = task.user_id.clone();
-        Ok(TaskDetail {
+        let open = !task.checked && !task.is_deleted && task.completed_at.is_none();
+        let detail = TaskDetail {
             account_id,
             project_id: project_id.into(),
             task_id: task_id.into(),
             task: (task.project_id == project_id).then_some(task),
-        })
+        };
+        Ok((detail, open))
     }
 
     pub(crate) fn active_section(
@@ -286,6 +309,13 @@ impl TodoistClient {
         let mut seen_ids = HashSet::new();
         let page_size = PAGE_SIZE.to_string();
         for _ in 0..max_pages {
+            // A gated operation is bounded by its own deadline, and its spacing
+            // must not use up the budget shared by the pages.
+            let deadline = if self.gate.get().is_some() {
+                Instant::now() + READ_BUDGET
+            } else {
+                deadline
+            };
             let page: ActivePage = self.read(deadline, || {
                 let mut query = vec![("project_id", project_id), ("limit", page_size.as_str())];
                 if let Some(cursor) = &cursor {
@@ -412,7 +442,18 @@ impl TodoistClient {
         make_request: impl Fn() -> RequestBuilder,
         send: impl Fn(RequestBuilder) -> Result<T, Failure>,
     ) -> Result<T, TodoistError> {
+        let gate = self.gate.get();
+        let mut deadline = deadline;
+        // The last answered failure: a refused retry must not hide that the
+        // request was already sent.
+        let mut sent = None;
         for attempt in 0..READ_ATTEMPTS {
+            if let Some(gate) = &gate {
+                match gate.pace() {
+                    Ok(waited) => deadline += waited,
+                    Err(_) => return Err(sent.unwrap_or(TodoistError::BudgetExhausted)),
+                }
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(TodoistError::Timeout);
@@ -421,15 +462,28 @@ impl TodoistClient {
             match send(request) {
                 Ok(response) => return Ok(response),
                 Err(failure) => {
+                    if failure.error == TodoistError::BudgetExhausted {
+                        return Err(sent.unwrap_or(failure.error));
+                    }
+                    sent = Some(failure.error);
+                    let give_up = || {
+                        if let Some(gate) = &gate
+                            && failure.error == TodoistError::RateLimited
+                        {
+                            gate.stop_with(GateStop::RateLimited);
+                        }
+                        Err(failure.error)
+                    };
                     if attempt + 1 == READ_ATTEMPTS || !retryable(failure.error) {
-                        return Err(failure.error);
+                        return give_up();
                     }
                     let backoff = Duration::from_millis(50 * 2u64.pow(attempt));
                     let delay = backoff.max(failure.retry_after.unwrap_or_default());
                     if delay > MAX_RETRY_DELAY
                         || delay >= deadline.saturating_duration_since(Instant::now())
+                        || gate.as_ref().is_some_and(|gate| delay >= gate.remaining())
                     {
-                        return Err(failure.error);
+                        return give_up();
                     }
                     thread::sleep(delay);
                 }
@@ -447,12 +501,18 @@ impl TodoistClient {
     }
 
     pub(super) fn send_body(&self, builder: RequestBuilder) -> Result<(u16, Vec<u8>), Failure> {
-        let request = builder.build().map_err(|_| TodoistError::InvalidInput)?;
+        let mut request = builder.build().map_err(|_| TodoistError::InvalidInput)?;
         if request.body().is_some_and(|body| {
             body.as_bytes()
                 .is_none_or(|bytes| bytes.len() > MAX_REQUEST_BYTES)
         }) {
             return Err(TodoistError::InvalidInput.into());
+        }
+        let gate: Option<std::sync::Arc<RequestGate>> = self.gate.get();
+        if let Some(gate) = &gate {
+            let remaining = gate.admit().map_err(|_| TodoistError::BudgetExhausted)?;
+            let timeout = request.timeout().copied().unwrap_or(self.request_timeout);
+            *request.timeout_mut() = Some(timeout.min(remaining));
         }
         self.requests.fetch_add(1, Ordering::Relaxed);
         let response = self.http.execute(request).map_err(|error| {
@@ -476,6 +536,9 @@ impl TodoistClient {
             } else {
                 None
             };
+            if let Some(gate) = &gate {
+                gate.note_retry_after(header_delay.max(body_delay));
+            }
             return Err(Failure {
                 error: status_error(status),
                 retry_after: header_delay.max(body_delay),

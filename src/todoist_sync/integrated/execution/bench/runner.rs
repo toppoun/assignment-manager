@@ -50,6 +50,9 @@ pub(super) struct Outcome {
     pub(super) hash: Option<String>,
     pub(super) block: Option<String>,
     pub(super) within_limits: Option<bool>,
+    /// Preview only: whether completed bindings could be left unobserved.
+    #[serde(default)]
+    pub(super) dormancy: Option<bool>,
     /// Planned actions of a preview, or operation statuses of an apply.
     pub(super) counts: BTreeMap<String, usize>,
     /// Reasons of the held entries of a preview, by variant names only.
@@ -88,6 +91,27 @@ pub(super) fn execute(
             ..Outcome::default()
         };
     }
+    with_input(address, directory, spec, |input, clients| {
+        let mut outcome = perform(input, op);
+        for client in clients {
+            let (reads, retries) = client.read_counts();
+            outcome.notion_logical_reads += reads;
+            outcome.notion_retries += retries;
+        }
+        outcome.start_peak_memory_bytes = start_peak_memory_bytes;
+        outcome.peak_memory_bytes = peak_memory_bytes();
+        outcome
+    })
+}
+
+/// The product input of one command against the synthetic server, and the two
+/// Notion clients for their counts.
+pub(super) fn with_input<T>(
+    address: std::net::SocketAddr,
+    directory: &Path,
+    spec: &Spec,
+    run: impl FnOnce(IntegratedApplyInput<'_>, [&NotionClient; 2]) -> T,
+) -> T {
     let timeout = Duration::from_millis(spec.client_timeout_ms);
     let reader: NotionClient = notion_mock::loopback_client(address, READER_TOKEN, timeout);
     let writer_client = notion_mock::loopback_client(address, WRITER_TOKEN, timeout);
@@ -134,6 +158,10 @@ pub(super) fn execute(
             },
         }),
     };
+    run(input, [&reader, &writer_client])
+}
+
+fn perform(input: IntegratedApplyInput<'_>, op: &Op) -> Outcome {
     let mut outcome = Outcome::default();
     let started = Instant::now();
     match op {
@@ -144,6 +172,7 @@ pub(super) fn execute(
                 outcome.phase = Some(name(&preview.phase));
                 outcome.hash = Some(preview.hash.as_str().into());
                 outcome.within_limits = Some(preview.within_limits());
+                outcome.dormancy = Some(preview.plan.dormancy.enabled);
                 for entry in &preview.plan.entries {
                     let kind = match &entry.action {
                         IntegratedAction::CreateTodoist(_) => "create",
@@ -160,6 +189,7 @@ pub(super) fn execute(
                             *outcome.held.entry(reason).or_default() += 1;
                             "held"
                         }
+                        IntegratedAction::Dormant => "dormant",
                     };
                     *outcome.counts.entry(kind.into()).or_default() += 1;
                 }
@@ -193,13 +223,6 @@ pub(super) fn execute(
     if outcome.elapsed_us == 0 {
         outcome.elapsed_us = started.elapsed().as_micros() as u64;
     }
-    for client in [&reader, &writer_client] {
-        let (reads, retries) = client.read_counts();
-        outcome.notion_logical_reads += reads;
-        outcome.notion_retries += retries;
-    }
-    outcome.start_peak_memory_bytes = start_peak_memory_bytes;
-    outcome.peak_memory_bytes = peak_memory_bytes();
     outcome
 }
 

@@ -30,7 +30,12 @@ use super::{
 
 pub mod execution;
 
-pub const POLICY_VERSION: &str = "integrated-sync-v3";
+mod dormancy;
+
+pub use dormancy::{Dormancy, DormancyBlocker, ObservationMode};
+pub(in crate::todoist_sync) use dormancy::{DormancyInput, evaluate_dormancy};
+
+pub const POLICY_VERSION: &str = "integrated-sync-v4";
 pub const RECOVERY_APPROVAL_POLICY_VERSION: &str = "integrated-sync-v2";
 
 pub struct IntegratedPlanInput<'a> {
@@ -77,6 +82,9 @@ pub struct IntegratedPlan {
     pub history_failure: Option<ReadFailure>,
     pub exceeded_metadata_limits: Vec<ExceededLimit>,
     pub exceeded_completion_limits: Vec<ExceededCompletionLimit>,
+    /// How this plan decided between observing and dormancy. Reasons are for
+    /// output; the plan hash covers only the mode and whether it was enabled.
+    pub dormancy: Dormancy,
 }
 
 impl IntegratedPlan {
@@ -148,6 +156,9 @@ pub enum IntegratedAction {
     Unchanged,
     Skipped(SkipReason),
     Held(IntegratedHold),
+    /// Not observed by this capture. Nothing may be written, agreed, owned or
+    /// recovered because of it, and it does not report the remote as healthy.
+    Dormant,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
@@ -241,7 +252,8 @@ impl IntegratedAction {
             | Self::UpdateBaseline(_)
             | Self::Unchanged
             | Self::Skipped(_)
-            | Self::Held(_) => return None,
+            | Self::Held(_)
+            | Self::Dormant => return None,
         })
     }
 }
@@ -269,6 +281,14 @@ impl std::error::Error for IntegratedPlanError {}
 /// action preconditions and local state before any later apply or recovery.
 pub fn plan_integrated(
     input: IntegratedPlanInput<'_>,
+) -> Result<IntegratedPlan, IntegratedPlanError> {
+    plan_observed(input, &BTreeSet::new())
+}
+
+/// `dormant` names the owned tasks that this capture deliberately did not read.
+pub(in crate::todoist_sync) fn plan_observed(
+    input: IntegratedPlanInput<'_>,
+    dormant: &BTreeSet<String>,
 ) -> Result<IntegratedPlan, IntegratedPlanError> {
     use IntegratedPlanError::*;
 
@@ -358,6 +378,7 @@ pub fn plan_integrated(
         &pages,
         &baselines,
         input.todoist_details,
+        dormant,
     )?;
     let (tasks, coverage): (Vec<_>, Vec<_>) = bound_reads.into_iter().unzip();
     let completion = plan_completion(CompletionPlanInput {
@@ -451,6 +472,7 @@ pub fn plan_integrated(
             to_notion,
             input.limits.completion,
         ),
+        dormancy: Dormancy::default(),
     })
 }
 
@@ -484,6 +506,7 @@ fn bound_todoist_reads<'a>(
     pages: &BTreeMap<&str, &NotionCurrent<'_>>,
     baselines: &BTreeMap<&str, &super::state::AgreedCompletion>,
     details: &[TodoistDetailObservation<'a>],
+    dormant: &BTreeSet<String>,
 ) -> Result<Vec<(TodoistObservation<'a>, DetailCoverage)>, IntegratedPlanError> {
     let hierarchy = ActiveHierarchy::new(target, todoist.active_tasks);
     let moves: BTreeSet<_> = todoist
@@ -516,6 +539,18 @@ fn bound_todoist_reads<'a>(
             let task_id = binding.task_id.as_str();
             let page_id = binding.page_id.as_str();
             let row = hierarchy.active_task(task_id);
+            if dormant.contains(task_id) {
+                return (
+                    TodoistObservation {
+                        task_id,
+                        current: TodoistCurrent::Dormant,
+                    },
+                    DetailCoverage {
+                        supplied: false,
+                        reasons: Vec::new(),
+                    },
+                );
+            }
             let notion = pages.get(page_id).copied();
             let baseline = baselines.get(page_id).map(|row| row.evidence().pair.notion);
             let mut reasons = Vec::new();
@@ -677,6 +712,7 @@ fn select_action(
             }),
             Some(CompletionAction::Held(reason)) => Held(IntegratedHold::Completion(reason)),
             Some(CompletionAction::RecoverFirst) => unreachable!("pending intent checked above"),
+            Some(CompletionAction::Dormant) => Dormant,
             _ if allows_metadata => {
                 entry.held_fields = metadata.held_fields;
                 entry.observed_managed_labels = metadata.observed_managed_labels;

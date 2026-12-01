@@ -7,7 +7,7 @@ use assignment_manager::{
     todoist_sync::{
         ChangeLimits, MappingSettings, SyncTarget,
         completion::CompletionLimits,
-        integrated::execution::{ReviewPolicy, WriteDirections},
+        integrated::execution::{FullObservationSettings, ReviewPolicy, WriteDirections},
     },
 };
 use serde::Deserialize;
@@ -35,6 +35,9 @@ struct FileSettings {
     mapping: MappingSettings,
     #[serde(default)]
     management: Management,
+    /// Not part of the approval context: the full observation never writes.
+    #[serde(default)]
+    full_observation: FullObservationSettings,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +91,7 @@ pub(super) struct Settings {
     pub completion_writer: Option<NotionCompletionTarget>,
     pub completion_limits: CompletionLimits,
     pub directions: WriteDirections,
+    pub full_observation: FullObservationSettings,
 }
 
 impl Settings {
@@ -99,6 +103,7 @@ impl Settings {
         let mut raw: FileSettings =
             serde_json::from_slice(bytes).map_err(|_| ConfigError::Invalid)?;
         if raw.notion.course_rules.is_some()
+            || !raw.full_observation.is_valid()
             || raw.state_directory.as_os_str().is_empty()
             || !valid_id(&raw.todoist_account_id)
             || !valid_id(&raw.todoist_project_id)
@@ -218,6 +223,7 @@ impl Settings {
             completion_writer,
             completion_limits: raw.completion_limits,
             directions: raw.directions,
+            full_observation: raw.full_observation,
         })
     }
 

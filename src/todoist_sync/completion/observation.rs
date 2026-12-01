@@ -134,6 +134,9 @@ pub enum TodoistCurrent<'a> {
     Conflict,
     OutOfScope(OutOfScope),
     Failed(ReadFailure),
+    /// Not read by this capture. This is no evidence of any remote state and
+    /// never stands for a verified completion.
+    Dormant,
 }
 
 /// A current completed task corroborated by an individual GET and the active
@@ -285,6 +288,8 @@ pub enum Observation {
     Unknown(Unknown),
     OutOfScope(OutOfScope),
     ReadFailed(ReadFailure),
+    /// Todoist was not observed for this binding. It confirms nothing.
+    Dormant,
 }
 
 /// A projected history row. Repeated rows, including rows at the same instant,
@@ -361,6 +366,8 @@ pub(super) fn observe_todoist(
         Some(TodoistCurrent::Failed(error)) => Observation::ReadFailed(*error),
         Some(TodoistCurrent::NotFound) => unknown(Unknown::NotFound),
         Some(TodoistCurrent::Unclassified) => unknown(Unknown::Unclassified),
+        // History cannot stand in for the observation that was not made.
+        Some(TodoistCurrent::Dormant) => Observation::Dormant,
         None => unknown(Unknown::Missing),
     }
 }

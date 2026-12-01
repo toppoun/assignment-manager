@@ -188,6 +188,16 @@ fn sample(spec: &Spec, faults: Vec<Fault>) -> (Vec<Step>, Vec<String>) {
     (steps, problems)
 }
 
+/// A Notion completion that stays held behind too many ancestors: nothing to
+/// write, and every completed binding is still read.
+fn observed() -> Spec {
+    Spec {
+        complete_notion: 1,
+        ancestors: 51,
+        ..Spec::default()
+    }
+}
+
 #[test]
 fn the_product_clients_reuse_their_connections() {
     let spec = Spec {
@@ -196,7 +206,7 @@ fn the_product_clients_reuse_their_connections() {
         missing: 3,
         apply_unchanged: true,
         measure_status: true,
-        ..Spec::default()
+        ..observed()
     };
     let (steps, problems) = sample(&spec, Vec::new());
     assert_eq!(problems, Vec::<String>::new());
@@ -204,7 +214,8 @@ fn the_product_clients_reuse_their_connections() {
         let requests = step.traffic.notion_requests + step.traffic.todoist_requests;
         // 404 answers included, so a missing task does not cost a connection.
         assert!(requests > 25);
-        assert_eq!(step.traffic.connections, 2, "{}", step.kind);
+        // Reader, Completion Writer and Todoist.
+        assert_eq!(step.traffic.connections, 3, "{}", step.kind);
     }
     assert_eq!(steps[0].traffic.connections, 0);
 }
@@ -266,10 +277,11 @@ fn undisturbed_runs_match_the_model_including_intended_stops() {
 
 #[test]
 fn a_lost_or_failed_request_makes_the_sample_invalid() {
+    // Dormant bindings would never reach the injected fault.
     let spec = Spec {
         unchanged: 2,
         completed: 5,
-        ..Spec::default()
+        ..observed()
     };
     // A 404 is no failed response and no retry: only the plan counts show it.
     // A closed connection stands for a request that gets no answer; the product

@@ -39,6 +39,9 @@ pub(super) struct Spec {
     pub(super) intent_history: usize,
     /// Unresolved (unknown) metadata update intents.
     pub(super) unresolved: usize,
+    /// Notion completions of recurring tasks: candidates that are always held,
+    /// so dormancy stays disabled.
+    pub(super) permanent_candidates: usize,
     pub(super) notion_page_size: usize,
     pub(super) todoist_page_size: usize,
     pub(super) latency_ms: u64,
@@ -81,6 +84,7 @@ impl Default for Spec {
             label_revocations: 0,
             intent_history: 0,
             unresolved: 0,
+            permanent_candidates: 0,
             notion_page_size: 100,
             todoist_page_size: 200,
             latency_ms: 0,
@@ -146,6 +150,7 @@ enum Kind {
     BaselinePending,
     LabelRevoked,
     Unresolved,
+    PermanentCandidate,
 }
 
 pub(super) fn target() -> SyncTarget {
@@ -202,6 +207,7 @@ pub(super) fn build(spec: &Spec) -> Dataset {
         (Kind::BaselinePending, spec.baseline_pending),
         (Kind::LabelRevoked, spec.label_revocations),
         (Kind::Unresolved, spec.unresolved),
+        (Kind::PermanentCandidate, spec.permanent_candidates),
     ];
     let mut number = 0;
     for (kind, count) in groups {
@@ -215,7 +221,11 @@ pub(super) fn build(spec: &Spec) -> Dataset {
             let title = course.map_or(plain.clone(), |(_, name)| format!("【{name}】{plain}"));
             let notion_done = matches!(
                 kind,
-                Kind::Completed | Kind::Missing | Kind::Moved | Kind::CompleteTodoist
+                Kind::Completed
+                    | Kind::Missing
+                    | Kind::Moved
+                    | Kind::CompleteTodoist
+                    | Kind::PermanentCandidate
             );
             let notion_title = match kind {
                 Kind::Update | Kind::Unresolved => format!("{title}改"),
@@ -303,6 +313,9 @@ pub(super) fn build(spec: &Spec) -> Dataset {
                     writer.mark_unknown(&uuid).unwrap();
                 }
                 Kind::LabelRevoked => task["labels"] = json!([]),
+                Kind::PermanentCandidate => {
+                    task["due"] = json!({"date":"2026-12-01","is_recurring":true});
+                }
                 Kind::Moved => task["project_id"] = json!("OtherProject"),
                 Kind::CompleteNotion => {
                     task["checked"] = json!(true);

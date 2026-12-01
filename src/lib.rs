@@ -7,6 +7,7 @@ pub mod notion;
 pub mod observation;
 pub mod persistence;
 pub mod query;
+mod request_gate;
 pub mod sync;
 pub mod todoist;
 pub mod todoist_sync;

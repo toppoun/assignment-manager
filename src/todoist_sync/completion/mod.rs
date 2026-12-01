@@ -7,7 +7,7 @@ mod plan;
 pub(super) mod todoist_apply;
 
 pub(super) use observation::observe_notion;
-pub(super) use plan::{exceeded_completion_limits, structure_hold};
+pub(super) use plan::{exceeded_completion_limits, may_complete, structure_hold};
 
 pub(super) const APPROVAL_VERSION: u32 = 2;
 

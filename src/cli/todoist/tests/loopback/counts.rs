@@ -112,10 +112,12 @@ fn cli_completion_counts_and_notion_writer_previews() {
     // Three captures (one added by the CLI), three observations and one send.
     assert_eq!(counts, (3 * 4 + 3 * 2, 3 * 4 + 3 * 4 + 1));
 
-    // A completed binding keeps its individual read.
+    // Completed on both sides, the binding is dormant: no individual read.
     let (counts, _, preview) = dry_run(&bridge, &config);
     assert_eq!(preview["phase"], "unchanged");
-    assert_eq!(counts, (4, 4));
+    assert_eq!(preview["plan_counts"]["dormant"], 1);
+    assert_eq!(preview["dormancy"]["enabled"], true);
+    assert_eq!(counts, (4, 3));
 
     // Both sides reopen: a local baseline update.
     {

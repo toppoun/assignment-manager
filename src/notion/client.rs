@@ -18,6 +18,8 @@ use reqwest::{
 use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
+use crate::request_gate::{GateSlot, GateStop};
+
 use super::{
     apply::WriteAccess,
     completion_writer::CompletionPatch,
@@ -53,6 +55,8 @@ pub enum NotionError {
     UnsupportedProperty,
     InvalidWrite,
     MethodDisabled,
+    /// A bounded read-only operation refused to send the request.
+    BudgetExhausted,
 }
 
 impl fmt::Display for NotionError {
@@ -75,6 +79,8 @@ pub struct NotionClient {
     pacing: Mutex<Pacing>,
     read_operations: AtomicUsize,
     read_retries: AtomicUsize,
+    timeout: Duration,
+    gate: GateSlot,
     #[cfg(all(test, target_os = "macos"))]
     pub(super) verification_writes: AtomicUsize,
     #[cfg(all(test, target_os = "macos"))]
@@ -153,6 +159,8 @@ impl NotionClient {
             }),
             read_operations: AtomicUsize::new(0),
             read_retries: AtomicUsize::new(0),
+            timeout,
+            gate: GateSlot::default(),
             #[cfg(all(test, target_os = "macos"))]
             verification_writes: AtomicUsize::new(0),
             #[cfg(all(test, target_os = "macos"))]
@@ -160,6 +168,19 @@ impl NotionClient {
             #[cfg(any(test, feature = "synthetic-https-fixture"))]
             mock_writes: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loopback_for_gate_test(address: std::net::SocketAddr) -> Self {
+        Self::loopback_for_gate_test_with(address, Duration::from_secs(2))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loopback_for_gate_test_with(
+        address: std::net::SocketAddr,
+        timeout: Duration,
+    ) -> Self {
+        Self::for_mock(address, "synthetic-token", timeout).expect("a loopback client")
     }
 
     #[cfg(any(test, feature = "synthetic-https-fixture"))]
@@ -196,6 +217,10 @@ impl NotionClient {
         Ok(reader)
     }
 
+    pub(crate) fn gate(&self) -> &GateSlot {
+        &self.gate
+    }
+
     pub(super) fn request(
         &self,
         method: Method,
@@ -216,6 +241,8 @@ impl NotionClient {
         request: impl Fn() -> RequestBuilder,
     ) -> Result<T, NotionError> {
         self.read_operations.fetch_add(1, Ordering::Relaxed);
+        let gate = self.gate.get();
+        let mut sent = None;
         for attempt in 0..ATTEMPTS {
             if attempt != 0 {
                 self.read_retries.fetch_add(1, Ordering::Relaxed);
@@ -223,6 +250,10 @@ impl NotionClient {
             match self.send_read(request()) {
                 Ok(result) => return Ok(result),
                 Err(failure) => {
+                    if failure.error == NotionError::BudgetExhausted {
+                        return Err(sent.unwrap_or(failure.error));
+                    }
+                    sent = Some(failure.error);
                     if attempt + 1 == ATTEMPTS || !retryable(failure.error) {
                         return Err(failure.error);
                     }
@@ -230,6 +261,9 @@ impl NotionClient {
                     else {
                         return Err(failure.error);
                     };
+                    if gate.as_ref().is_some_and(|gate| delay >= gate.remaining()) {
+                        return Err(failure.error);
+                    }
                     thread::sleep(delay);
                 }
             }
@@ -504,7 +538,7 @@ impl NotionClient {
 
     fn execute_with_status<T: DeserializeOwned>(
         &self,
-        request: Request,
+        mut request: Request,
         expected_success: Option<StatusCode>,
     ) -> Result<T, Failed> {
         // Serialize dispatch through the response headers so a rate limit can
@@ -523,7 +557,19 @@ impl NotionClient {
             pacing.next = pacing.next.max(until);
             pacing.cooldown = None;
         }
-        thread::sleep(pacing.next.saturating_duration_since(now));
+        let gate = self.gate.get();
+        let wait = pacing.next.saturating_duration_since(now);
+        if let Some(gate) = &gate
+            && wait >= gate.remaining()
+        {
+            gate.stop_with(GateStop::Deadline);
+            return Err(NotionError::BudgetExhausted.into());
+        }
+        thread::sleep(wait);
+        if let Some(gate) = &gate {
+            let remaining = gate.admit().map_err(|_| NotionError::BudgetExhausted)?;
+            *request.timeout_mut() = Some(self.timeout.min(remaining));
+        }
         pacing.next = Instant::now() + self.interval;
         let response = self.http.execute(request).map_err(|error| {
             if error.is_timeout() {
@@ -550,6 +596,9 @@ impl NotionClient {
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<u64>().ok())
                 .map(Duration::from_secs);
+            if let Some(gate) = &gate {
+                gate.note_retry_after(retry_after);
+            }
             if matches!(error, NotionError::RateLimited | NotionError::Overloaded) {
                 let delay = retry_after.unwrap_or(self.retry_base);
                 pacing.cooldown = Some((error, Instant::now().checked_add(delay)));

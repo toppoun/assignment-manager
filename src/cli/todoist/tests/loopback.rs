@@ -12,6 +12,7 @@ use super::*;
 
 mod contention;
 mod counts;
+mod migration;
 
 const A: &str = "00000000-0000-4000-8000-000000000001";
 const C: &str = "00000000-0000-4000-8000-000000000003";

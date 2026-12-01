@@ -132,21 +132,96 @@ fn capture_counts_follow_pages_and_individual_reads() {
         todoist_page_size: 3,
         ..spec()
     });
+    // The six closed bindings are dormant: no individual read.
     let capture = Capture {
         courses_read: 5,
         page: (3, 3),
-        ..Capture::new(18, 11, 6)
+        ..Capture::new(18, 11, 0)
     };
-    assert_eq!(capture.requests(), (11, 12));
+    assert_eq!(capture.requests(), (11, 6));
     let (preview, traffic) = run.preview("unchanged");
     assert_eq!(requests(&traffic), capture.requests());
-    assert_eq!((traffic.captures, traffic.individual_gets), (1, 6));
-    assert_eq!(preview.counts["held"], 2);
+    assert_eq!((traffic.captures, traffic.individual_gets), (1, 0));
+    assert_eq!(preview.counts["dormant"], 6);
     // An unchanged apply is one more capture.
     let (applied, traffic) = run.apply(&preview);
     assert_eq!(applied.block, None);
     assert_eq!(requests(&traffic), capture.requests());
     assert_eq!(traffic.writes_arrived, 0);
+
+    // A candidate that stays held restores the 5E-2 reads of every binding.
+    let observed = Run::new(Spec {
+        permanent_candidates: 1,
+        ..run.spec.clone()
+    });
+    let capture = Capture {
+        courses_read: 5,
+        page: (3, 3),
+        ..Capture::new(19, 12, 7)
+    };
+    let (preview, traffic) = observed.preview("unchanged");
+    assert_eq!(requests(&traffic), capture.requests());
+    assert_eq!((traffic.individual_gets, preview.counts["held"]), (7, 3));
+}
+
+/// Todoist requests of one dry-run with `K` completed bindings: `3` when
+/// dormant, `3 + K + 1` when anything keeps the capture observing.
+/// `AM_DORMANCY_COUNTS=1000,5000` measures larger numbers.
+#[test]
+fn only_a_dormant_capture_is_independent_of_the_completed_bindings() {
+    let sizes = std::env::var("AM_DORMANCY_COUNTS").map_or_else(
+        |_| vec![0, 100],
+        |list| {
+            list.split(',')
+                .map(|count| count.parse().expect("a completed-binding count"))
+                .collect()
+        },
+    );
+    for completed in sizes {
+        let base = Spec {
+            unchanged: 1,
+            completed,
+            ..spec()
+        };
+        for (name, spec, expected) in [
+            ("dormant", base.clone(), 3),
+            (
+                "completion candidate",
+                Spec {
+                    complete_todoist: 1,
+                    ..base.clone()
+                },
+                4 + completed,
+            ),
+            (
+                "unresolved intent",
+                Spec {
+                    unresolved: 1,
+                    ..base.clone()
+                },
+                4 + completed,
+            ),
+            (
+                "permanently held candidate",
+                Spec {
+                    permanent_candidates: 1,
+                    ..base.clone()
+                },
+                4 + completed,
+            ),
+        ] {
+            let run = Run::new(spec);
+            let (outcome, traffic) = run.step(Op::Preview);
+            assert_eq!(outcome.block, None);
+            // Pages of the active list stay at one for these conditions.
+            assert_eq!(traffic.todoist_requests, expected, "{name} {completed}");
+            assert_eq!(outcome.dormancy, Some(name == "dormant"), "{name}");
+            eprintln!(
+                "dormancy counts: completed={completed} case={name} todoist={} notion={}",
+                traffic.todoist_requests, traffic.notion_requests
+            );
+        }
+    }
 }
 
 #[test]
@@ -450,9 +525,11 @@ fn notion_completion_recovery_reads_without_a_second_patch() {
 
 #[test]
 fn rate_limits_and_timeouts_are_counted_as_arrivals_and_retries() {
+    // The permanent candidate keeps the completed bindings observed.
     let rate_limited = |retry_after| {
         Run::new(Spec {
             completed: 3,
+            permanent_candidates: 1,
             faults: vec![Fault {
                 endpoint: server::TODOIST_TASK.into(),
                 status: 429,
@@ -463,18 +540,20 @@ fn rate_limits_and_timeouts_are_counted_as_arrivals_and_retries() {
             ..spec()
         })
     };
-    let capture = Capture::new(3, 0, 3);
+    let capture = Capture::new(4, 1, 4);
     let (_, traffic) = rate_limited(0).preview("unchanged");
     assert_eq!(traffic.todoist_requests, capture.todoist() + 1);
     assert_eq!((traffic.retries, traffic.failed_responses), (1, 1));
     // Over the five second budget there is no retry, and later reads continue.
     let (preview, traffic) = rate_limited(6).preview("unchanged");
     assert_eq!(traffic.todoist_requests, capture.todoist());
-    assert_eq!((traffic.retries, preview.counts["held"]), (0, 1));
+    // The rate limited binding and the permanent candidate.
+    assert_eq!((traffic.retries, preview.counts["held"]), (0, 2));
 
     // A held connection exceeds the client timeout and is retried once.
     let run = Run::new(Spec {
         completed: 1,
+        permanent_candidates: 1,
         client_timeout_ms: 2_000,
         faults: vec![Fault {
             endpoint: server::TODOIST_TASK.into(),
@@ -485,9 +564,9 @@ fn rate_limits_and_timeouts_are_counted_as_arrivals_and_retries() {
         ..spec()
     });
     let (preview, traffic) = run.preview("unchanged");
-    assert_eq!(traffic.individual_gets, 2);
+    assert_eq!(traffic.individual_gets, 3);
     assert_eq!(traffic.retries, 1);
-    assert_eq!(preview.counts.get("held"), None);
+    assert_eq!(preview.counts["held"], 1);
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! Phase 3E-5E-3: what each fault scenario must do. Every step of every scenario
 //! is also checked for safety by `Session::step`. No time limits are asserted.
 
-use super::faults::{ATTEMPTS, BASE_WRITES, Record, Session, find};
+use super::faults::{ALWAYS, ATTEMPTS, BASE_WRITES, Record, Session, Variant, find, run_variant};
+use super::{Spec, server};
 
 /// Completed bindings in the ordinary regression; measurements use more.
 const K: usize = 6;
@@ -10,8 +11,52 @@ fn run(name: &str) -> Session {
     run_with(name, K)
 }
 
+/// Scenarios whose fault sits on the individual GET of a binding that dormancy
+/// leaves unread (group A of the design, 12.2).
+const DORMANT_TARGETS: [&str; 16] = [
+    "get-transient-1",
+    "get-held-once",
+    "get-persistent-1",
+    "get-persistent-10",
+    "get-flapping",
+    "get-apply-recheck",
+    "get-mid-apply",
+    "get-recovers",
+    "get-mixed-404-moved",
+    "todoist-429-get-ra0-once",
+    "todoist-429-get-ra6",
+    "todoist-429-get-none",
+    "todoist-429-several-ra1",
+    "read-timeout-once",
+    "read-timeout-persistent",
+    "contradiction-completed",
+];
+
+/// Injected failures that reached the client, or a replaced answer that changed
+/// what it observed.
+fn reached(session: &Session) -> usize {
+    session
+        .records
+        .iter()
+        .map(|record| record.failed_responses + record.retries + held(record, OBSERVATION))
+        .sum()
+}
+
 fn run_with(name: &str, completed: usize) -> Session {
-    let session = find(name)(completed);
+    // Dormancy would stop reading these targets, so their handling is checked
+    // where every capture observes.
+    let variant = if DORMANT_TARGETS.contains(&name) {
+        Variant::Observed
+    } else {
+        Variant::Base
+    };
+    let session = run_variant(find(name), variant, completed);
+    if variant == Variant::Observed {
+        assert!(reached(&session) > 0, "{name}: the fault was not reached");
+        for record in session.steps("dry-run") {
+            assert_ne!(record.dormancy, Some(true), "{name}: {record:?}");
+        }
+    }
     assert_eq!(
         session
             .records
@@ -35,6 +80,8 @@ fn held(record: &Record, reason: &str) -> usize {
 
 const OBSERVATION: &str = "Completion/TodoistObservation";
 const STRUCTURE: &str = "Completion/UnverifiedStructure";
+/// The always held candidate of the observing variant.
+const PERMANENT: &str = "Completion/RecurringTask";
 
 /// Each Capture reads the failing GETs again, `ATTEMPTS` times each.
 fn assert_failing_reads_per_capture(session: &Session, failing: usize) {
@@ -94,7 +141,8 @@ fn a_persistently_failing_get_holds_only_its_binding_and_repeats_every_capture()
         let session = run_with(name, 4);
         let preview = &session.records[0];
         assert_eq!(held(preview, OBSERVATION), failing, "{name}");
-        assert_eq!(preview.count("held"), failing);
+        assert_eq!(held(preview, PERMANENT), 1);
+        assert_eq!(preview.count("held"), failing + 1);
         // The other completion candidates are not affected by a failed read.
         assert_eq!(preview.count("complete_todoist"), 2);
         assert_eq!(preview.count("complete_notion"), 1);
@@ -137,7 +185,9 @@ fn a_failing_get_recovers_without_any_action_once_it_answers() {
     let session = run("get-recovers");
     assert_eq!(held(session.steps("dry-run")[1], OBSERVATION), 1);
     assert_eq!(session.settled, Some(2));
-    assert!(session.last("dry-run").held.is_empty());
+    // Only the permanent candidate remains held.
+    let last = session.last("dry-run");
+    assert_eq!((held(last, PERMANENT), last.count("held")), (1, 1));
 }
 
 #[test]
@@ -465,4 +515,94 @@ fn a_lasting_contradiction_holds_the_completions_for_as_long_as_it_lasts() {
     assert_eq!(held(last, OBSERVATION), 1);
     assert_eq!(held(last, STRUCTURE), 3);
     assert_eq!(completed.applied(), 3);
+}
+
+// --- Dormancy and fault targets ----------------------------------------------
+
+/// Without a completion candidate the same faults are never read. This is not a
+/// test of their handling.
+#[test]
+fn dormant_captures_never_reach_a_fault_on_a_completed_binding() {
+    // `several` faults any individual GET, so it is covered separately below.
+    for name in DORMANT_TARGETS
+        .into_iter()
+        .filter(|name| *name != "todoist-429-several-ra1")
+    {
+        let session = run_variant(find(name), Variant::Quiet, K);
+        let sum = |field: fn(&Record) -> usize| session.records.iter().map(field).sum::<usize>();
+        assert_eq!(sum(|r| r.failed_responses), 0, "{name}");
+        assert_eq!(sum(|r| r.retries), 0, "{name}");
+        assert!(blocks(&session).is_empty(), "{name}");
+        assert!(session.cycle >= 2, "{name}: cycles advance");
+        // Only the three metadata writes remain without completions.
+        assert_eq!(session.applied(), BASE_WRITES - 3, "{name}");
+        for record in session.steps("dry-run") {
+            assert_eq!(record.dormancy, Some(true), "{name}");
+            assert!(record.count("dormant") >= K, "{name}: {record:?}");
+            assert_eq!(record.count("held"), 0, "{name}: {record:?}");
+        }
+    }
+}
+
+/// This fault is not tied to a completed binding: a dormant dry-run reads
+/// nothing, and the rate limit then lands on the readback of a write.
+#[test]
+fn a_rate_limit_on_any_get_still_reaches_the_readbacks_of_a_dormant_run() {
+    let session = run_variant(find("todoist-429-several-ra1"), Variant::Quiet, K);
+    let preview = &session.records[0];
+    assert_eq!(
+        (preview.dormancy, preview.failed_responses),
+        (Some(true), 0)
+    );
+    assert_eq!(preview.individual_gets, 0);
+    // Three attempts of one readback leave an intent, which disables dormancy;
+    // the last injected failure is then read by an observing capture.
+    let first = &session.steps("apply")[0];
+    assert_eq!((first.failed_responses, first.unresolved), (3, 1));
+    let second = session.steps("dry-run")[1];
+    assert_eq!((second.dormancy, second.failed_responses), (Some(false), 1));
+    assert_eq!(session.applied(), BASE_WRITES - 3);
+    assert_eq!(session.last("dry-run").unresolved, 0);
+}
+
+/// The 5E-3 condition itself: the fault is read while the completions are open.
+#[test]
+fn the_original_condition_reads_the_fault_only_while_candidates_remain() {
+    for name in DORMANT_TARGETS {
+        let session = run_variant(find(name), Variant::Base, K);
+        assert!(reached(&session) > 0, "{name}: the fault was not reached");
+        assert_eq!(session.records[0].dormancy, Some(false), "{name}");
+        for record in &session.records {
+            if record.dormancy == Some(true) {
+                assert_eq!(record.failed_responses, 0, "{name}: {record:?}");
+            }
+        }
+    }
+}
+
+/// An unresolved intent is the other reason that keeps a capture observing.
+#[test]
+fn an_unresolved_intent_keeps_a_failing_completed_read_exercised() {
+    let spec = Spec {
+        completed: 4,
+        unresolved: 1,
+        faults: vec![server::Fault {
+            endpoint: server::TODOIST_TASK.into(),
+            path: Some("/tasks/Bench000001".into()),
+            status: 503,
+            count: ALWAYS,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut session = Session::new("unresolved-with-failing-get", spec);
+    let (preview, apply) = session.cycle();
+    assert_eq!(preview.dormancy, Some(false));
+    assert_eq!(preview.failed_responses, ATTEMPTS);
+    assert_eq!(held(&preview, OBSERVATION), 1);
+    assert_eq!(apply.unwrap().count("confirmed"), 1);
+    // Recovered: the next capture is dormant and no longer reads it.
+    let (preview, _) = session.cycle();
+    assert_eq!(preview.dormancy, Some(true));
+    assert_eq!(preview.failed_responses, 0);
 }

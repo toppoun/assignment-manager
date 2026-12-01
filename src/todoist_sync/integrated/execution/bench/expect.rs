@@ -22,6 +22,8 @@ struct Expected {
     writes: usize,
     commits: usize,
     phase: Option<&'static str>,
+    /// Previews only: the harness's own judgement, compared with the product's.
+    dormancy: Option<bool>,
     block: Option<&'static str>,
     within_limits: Option<bool>,
     counts: BTreeMap<String, usize>,
@@ -47,6 +49,7 @@ fn expected(spec: &Spec) -> Option<Vec<Expected>> {
         || spec.limit_complete_todoist.is_some()
         || spec.limit_complete_notion.is_some()
         || spec.baseline_pending + spec.label_revocations + spec.unresolved > 0
+        || spec.permanent_candidates > 0
         || !spec.to_todoist
         || (spec.ancestors > 0 && (done_notion != 1 || !spec.to_notion))
     {
@@ -62,14 +65,23 @@ fn expected(spec: &Spec) -> Option<Vec<Expected>> {
     };
     let writer = usize::from(spec.to_notion && done_notion > 0);
     let active = spec.unchanged + spec.unmanaged_tasks + update + done_todoist;
-    let details = spec.completed + held_gone + done_todoist + done_notion;
+    // Judged from the condition, not from the product: a completion candidate of
+    // an enabled direction keeps every binding observed. Unresolved intents are
+    // not modelled here.
+    let candidate = (done_todoist > 0 && spec.to_todoist) || (done_notion > 0 && spec.to_notion);
+    let dormancy = !candidate;
+    // `K_d`: bindings already closed on both sides, left unread when dormant.
+    let closed = spec.completed + held_gone;
+    let dormant = if dormancy { closed } else { 0 };
+    let details = closed + done_todoist + done_notion - dormant;
     let ancestors = spec.ancestors.min(ANCESTOR_LIMIT) * done_notion;
     let executed_notion = if spec.to_notion && spec.ancestors <= ANCESTOR_LIMIT {
         done_notion
     } else {
         0
     };
-    let held = held_gone + done_notion - executed_notion;
+    let held_when_observed = if dormancy { 0 } else { held_gone };
+    let held = held_when_observed + done_notion - executed_notion;
     let writes = create + update + done_todoist + executed_notion;
     let limits = spec.limits();
     let within = create <= limits.create
@@ -87,7 +99,7 @@ fn expected(spec: &Spec) -> Option<Vec<Expected>> {
     }
     let notion = 3 + pages(assignments, spec.notion_page_size) + courses + writer;
     let todoist = 2 + list + details + ancestors;
-    let kept = spec.unchanged + spec.completed;
+    let kept = spec.unchanged + if dormancy { 0 } else { spec.completed };
     // Pages that were never linked: skipped in a plan, unchanged in a report.
     let skipped = spec.unlinked_completed;
     let phase = if writes > 0 {
@@ -106,6 +118,7 @@ fn expected(spec: &Spec) -> Option<Vec<Expected>> {
         within_limits: Some(within),
         counts,
         bindings_after,
+        dormancy: Some(dormancy),
         ..Expected::default()
     };
     let planned = counts(&[
@@ -116,6 +129,7 @@ fn expected(spec: &Spec) -> Option<Vec<Expected>> {
         ("unchanged", kept),
         ("skipped", skipped),
         ("held", held),
+        ("dormant", dormant),
     ]);
     let mut steps = Vec::new();
     if spec.measure_status {
@@ -142,7 +156,11 @@ fn expected(spec: &Spec) -> Option<Vec<Expected>> {
         if spec.apply_unchanged {
             steps.push(apply(
                 0,
-                counts(&[("unchanged", kept + skipped), ("held", held)]),
+                counts(&[
+                    ("unchanged", kept + skipped),
+                    ("held", held),
+                    ("dormant", dormant),
+                ]),
             ));
         }
     } else if !within {
@@ -161,6 +179,7 @@ fn expected(spec: &Spec) -> Option<Vec<Expected>> {
                     ("not_executed", writes),
                     ("unchanged", kept + skipped),
                     ("held", held),
+                    ("dormant", dormant),
                 ]),
             );
             blocked.block = Some("Limits");
@@ -183,6 +202,7 @@ fn expected(spec: &Spec) -> Option<Vec<Expected>> {
                 ("confirmed", writes),
                 ("unchanged", kept + skipped),
                 ("held", held),
+                ("dormant", dormant),
             ]),
         );
         sent.captures = captures;
@@ -201,22 +221,43 @@ fn expected(spec: &Spec) -> Option<Vec<Expected>> {
             + done_todoist;
         sent.bindings_after = bound + create;
         steps.push(sent);
-        let after = 2
-            + pages(active_after, spec.todoist_page_size)
-            + details
+        // The next command judges again: what the run completed is now closed.
+        // Only a Notion completion that stayed held keeps every binding observed.
+        let remaining = done_notion - executed_notion;
+        let dormancy_after = !(remaining > 0 && spec.to_notion);
+        let closed_after = closed + done_todoist + executed_notion;
+        let dormant_after = if dormancy_after { closed_after } else { 0 };
+        let after = 2 + pages(active_after, spec.todoist_page_size) + closed_after + remaining
+            - dormant_after
             + if executed_notion > 0 { 0 } else { ancestors };
-        steps.push(preview(
+        let mut next = preview(
             1,
             after,
             "unchanged",
             true,
             counts(&[
-                ("unchanged", kept + writes),
+                (
+                    "unchanged",
+                    spec.unchanged
+                        + create
+                        + update
+                        + if dormancy_after {
+                            0
+                        } else {
+                            spec.completed + done_todoist + executed_notion
+                        },
+                ),
                 ("skipped", skipped),
-                ("held", held),
+                (
+                    "held",
+                    remaining + if dormancy_after { 0 } else { held_gone },
+                ),
+                ("dormant", dormant_after),
             ]),
             bound + create,
-        ));
+        );
+        next.dormancy = Some(dormancy_after);
+        steps.push(next);
     }
     Some(steps)
 }
@@ -285,6 +326,11 @@ pub(super) fn check(spec: &Spec, steps: &[Step]) -> Option<Vec<String>> {
                 format!("{:?}", outcome.phase.as_deref()),
             );
         }
+        differ(
+            "dormancy",
+            format!("{:?}", want.dormancy),
+            format!("{:?}", outcome.dormancy),
+        );
         differ(
             "block",
             format!("{:?}", want.block),

@@ -98,6 +98,8 @@ pub enum CompletionAction {
     Unchanged,
     Held(Hold),
     RecoverFirst,
+    /// No current Todoist observation, so neither an operation nor a hold.
+    Dormant,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -135,6 +137,7 @@ pub struct CompletionCounts {
     pub unchanged: usize,
     pub held: usize,
     pub recovery_first: usize,
+    pub dormant: usize,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
@@ -321,6 +324,8 @@ pub fn plan_completion(
         };
         let action = if input.state.pending_page_ids.contains(page_id) {
             CompletionAction::RecoverFirst
+        } else if matches!(current_task, Some(TodoistCurrent::Dormant)) {
+            CompletionAction::Dormant
         } else {
             let action = compare(baseline, &notion, &todoist);
             let destination = match action {
@@ -351,6 +356,7 @@ pub fn plan_completion(
             CompletionAction::Unchanged => counts.unchanged += 1,
             CompletionAction::Held(_) => counts.held += 1,
             CompletionAction::RecoverFirst => counts.recovery_first += 1,
+            CompletionAction::Dormant => counts.dormant += 1,
         }
         entries.push(CompletionEntry {
             page_id: page_id.into(),
@@ -443,6 +449,45 @@ fn compare(baseline: Baseline, notion: &Observation, todoist: &Observation) -> C
         }
     }
 }
+
+/// Whether `compare` could still return a completion for this binding, judged
+/// only from what is known before any individual GET. This is deliberately a
+/// superset: a false positive only costs reads, a false negative would let
+/// dormancy narrow the observation that protects a completion send. Keep it next
+/// to `compare`; the exhaustive test in this module ties the two together.
+pub(in crate::todoist_sync) fn may_complete(
+    baseline: Baseline,
+    notion: &Observation,
+    listed: Option<&Task>,
+    to_todoist: bool,
+    to_notion: bool,
+) -> bool {
+    use CompletionState::{Complete, Incomplete};
+    if baseline != Baseline::Agreed(Incomplete) {
+        return false;
+    }
+    match notion {
+        // CompleteTodoist needs a confirmed completion in Notion.
+        Observation::Confirmed {
+            state: Complete, ..
+        } => to_todoist,
+        // CompleteNotion needs a verified completion in Todoist, which only an
+        // individual GET of an absent or marked row can establish.
+        Observation::Confirmed {
+            state: Incomplete, ..
+        } => {
+            to_notion
+                && listed.is_none_or(|task| {
+                    task.checked || task.is_deleted || task.completed_at.is_some()
+                })
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[path = "may_complete_tests.rs"]
+mod may_complete_tests;
 
 pub(in crate::todoist_sync) fn structure_hold(
     task: &Task,
