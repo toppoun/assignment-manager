@@ -10,8 +10,9 @@ use std::{
 };
 
 use assignment_manager::{
+    RateLimit, RateLimitRecord,
     notion::{NotionClient, NotionCompletionWriter, NotionError},
-    todoist::TodoistClient,
+    todoist::{TodoistClient, TodoistError},
     todoist_sync::{
         UpdateFields,
         apply::{self, ApplyInput, RunBlock},
@@ -192,10 +193,18 @@ impl Failure {
     }
 
     fn notion(error: NotionError) -> Self {
-        if error == NotionError::CredentialMismatch {
-            Self::blocked("notion_credential_mismatch")
-        } else {
-            Self::failed("notion_read_failed")
+        match error {
+            NotionError::CredentialMismatch => Self::blocked("notion_credential_mismatch"),
+            NotionError::RateLimited => Self::blocked("notion_rate_limited"),
+            NotionError::RequestBlocked => Self::blocked("notion_request_blocked"),
+            _ => Self::failed("notion_read_failed"),
+        }
+    }
+
+    fn todoist(error: TodoistError) -> Self {
+        match error {
+            TodoistError::RateLimited => Self::blocked("todoist_rate_limited"),
+            _ => Self::failed("todoist_read_failed"),
         }
     }
 
@@ -209,7 +218,7 @@ impl Failure {
             RunBlock::PlanChanged => Self::blocked("plan_changed"),
             RunBlock::Limits(_) => Self::blocked("limits_exceeded"),
             RunBlock::Notion(error) => Self::notion(*error),
-            RunBlock::Todoist(_) => Self::failed("todoist_read_failed"),
+            RunBlock::Todoist(error) => Self::todoist(*error),
             RunBlock::Plan(_) => Self::failed("plan_unavailable"),
             RunBlock::PlanEncoding => Self::failed("plan_encoding_failed"),
             RunBlock::Entropy => Self::failed("uuid_generation_failed"),
@@ -239,6 +248,9 @@ impl Failure {
             IntegratedBlock::Completion(error) => match error {
                 CompletionApplyError::State(error) => Self::state(*error),
                 CompletionApplyError::Notion(error) => Self::notion(*error),
+                CompletionApplyError::Todoist(TodoistError::RateLimited) => {
+                    Self::todoist(TodoistError::RateLimited)
+                }
                 CompletionApplyError::ScopeMismatch => Self::blocked("scope_mismatch"),
                 CompletionApplyError::IneligibleProject => Self::blocked("ineligible_project"),
                 CompletionApplyError::Changed
@@ -260,6 +272,81 @@ impl Failure {
 struct Clients {
     notion: NotionClient,
     todoist: TodoistClient,
+}
+
+/// The rate limit records of every client one command used.
+#[derive(Default)]
+struct RateLimits {
+    todoist: Vec<RateLimitRecord>,
+    notion: Vec<RateLimitRecord>,
+}
+
+impl RateLimits {
+    fn watch(&mut self, clients: &Clients) {
+        self.todoist.push(clients.todoist.rate_limit_record());
+        self.watch_notion(&clients.notion);
+    }
+
+    fn watch_notion(&mut self, client: &NotionClient) {
+        self.notion.push(client.rate_limit_record());
+    }
+
+    /// One row per limited service: its name, reason and requested delay.
+    fn rows(&self) -> Vec<(&'static str, &'static str, Option<u64>)> {
+        [
+            (
+                "todoist",
+                ["todoist_rate_limited", "todoist_rate_limited"],
+                &self.todoist,
+            ),
+            (
+                "notion",
+                ["notion_rate_limited", "notion_request_blocked"],
+                &self.notion,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(service, [limited, blocked], records)| {
+            let found: Vec<RateLimit> = records.iter().filter_map(RateLimitRecord::get).collect();
+            if found.is_empty() {
+                return None;
+            }
+            let reason = if found.iter().any(|limit| limit.blocked) {
+                blocked
+            } else {
+                limited
+            };
+            // Round up: waiting less than asked would be too early.
+            let seconds = found
+                .iter()
+                .filter_map(|limit| limit.retry_after)
+                .max()
+                .map(|delay| delay.as_secs() + u64::from(delay.subsec_nanos() != 0));
+            Some((service, reason, seconds))
+        })
+        .collect()
+    }
+
+    /// Add the limits to an output. The top level fields always describe the one
+    /// service they name; with two services they are left to `rate_limits`.
+    fn annotate(&self, output: &mut Value) {
+        let rows = self.rows();
+        let (service, reason, seconds) = match rows.as_slice() {
+            [] => return,
+            [(service, reason, seconds)] => (*service, Some(*reason), *seconds),
+            _ => ("multiple", None, None),
+        };
+        output["rate_limited_service"] = json!(service);
+        output["rate_limit_reason"] = json!(reason);
+        output["retry_after_seconds"] = json!(seconds);
+        output["rate_limits"] = json!(
+            rows.iter()
+                .map(|(service, reason, seconds)| json!({
+                    "service":service,"reason":reason,"retry_after_seconds":seconds
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 impl Clients {
@@ -428,7 +515,15 @@ fn run(
             | Action::CancelRestore
             | Action::Disable(_)
     );
-    let result = run_action(action, config, clients, writer_client, confirm);
+    let mut limits = RateLimits::default();
+    let result = run_action(action, config, clients, writer_client, confirm, &mut limits);
+    let result = if limits.rows().is_empty() {
+        result
+    } else {
+        let (exit, mut output) = result.unwrap_or_else(Failure::response);
+        limits.annotate(&mut output);
+        Ok((exit, output))
+    };
     if show_stop {
         let reason = match StateStore::restore_status(&config.directory, &config.target) {
             RestoreStatus::Clear => return result,
@@ -450,6 +545,7 @@ fn run_action(
     clients: impl FnOnce(&Settings) -> Result<Clients, Failure>,
     writer_client: impl FnOnce(&Settings) -> Result<NotionClient, Failure>,
     confirm: impl FnOnce(&Settings, ApprovalScope) -> bool,
+    limits: &mut RateLimits,
 ) -> Result<Response, Failure> {
     let open_read_only = || StateStore::open_read_only(&config.directory, &config.target);
     let read = || open_read_only().map_err(Failure::state);
@@ -465,7 +561,9 @@ fn run_action(
             if approval::any_file(config)? {
                 return Err(Failure::blocked("stale_approval_at_initialization"));
             }
-            clients(config)?.verify_target(config)?;
+            let clients = clients(config)?;
+            limits.watch(&clients);
+            clients.verify_target(config)?;
             StateStore::initialize(&config.directory, &config.target).map_err(Failure::state)?;
             Ok((
                 0,
@@ -581,15 +679,20 @@ fn run_action(
             read()?;
             reader_bot(config)?;
             let clients = clients(config)?;
+            limits.watch(&clients);
             let initial = preview_integrated(clients.input(config, None)?)
                 .map_err(|block| Failure::integrated(&block))?;
             let (preview, writer_error) = if initial.needs_notion_writer() {
                 match writer_client(config).and_then(|client| {
+                    limits.watch_notion(&client);
                     let writer = make_writer(config, &client)?;
                     preview_integrated(clients.input(config, Some(&writer))?)
                         .map_err(|block| Failure::integrated(&block))
                 }) {
                     Ok(verified) => (verified, None),
+                    // A rate limit ends the command: no plan of an interrupted
+                    // preview is offered.
+                    Err(error) if !limits.rows().is_empty() => return Err(error),
                     Err(error) => (initial, Some(error.code)),
                 }
             } else {
@@ -601,6 +704,7 @@ fn run_action(
             read()?;
             reader_bot(config)?;
             let clients = clients(config)?;
+            limits.watch(&clients);
             let report = observe_full(clients.input(config, None)?, config.full_observation)
                 .map_err(|block| Failure::integrated(&block))?;
             Ok(full_observation_output(&report, config, detail))
@@ -612,9 +716,12 @@ fn run_action(
                 return Err(Failure::blocked("approval_scope_disabled"));
             }
             reader_bot(config)?;
-            clients(config)?.verify_target(config)?;
+            let clients = clients(config)?;
+            limits.watch(&clients);
+            clients.verify_target(config)?;
             if needs_writer(scope) {
                 let client = writer_client(config)?;
+                limits.watch_notion(&client);
                 make_writer(config, &client)?
                     .verify_identity()
                     .map_err(Failure::notion)?;
@@ -659,6 +766,7 @@ fn run_action(
             }
             reader_bot(config)?;
             let clients = clients(config)?;
+            limits.watch(&clients);
             let writer_client = if config.directions.to_notion {
                 let initial = preview_integrated(clients.input(config, None)?)
                     .map_err(|block| Failure::integrated(&block))?;
@@ -669,6 +777,9 @@ fn run_action(
             } else {
                 None
             };
+            if let Some(client) = &writer_client {
+                limits.watch_notion(client);
+            }
             let notion_writer = writer_client
                 .as_ref()
                 .map(|client| make_writer(config, client))

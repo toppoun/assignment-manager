@@ -12,7 +12,7 @@ use crate::{
         completion::{
             API_VALIDATION_POLICY, Children, NotionCurrent, NotionObservation, Read,
             exceeded_completion_limits,
-            hierarchy::{ActiveHierarchy, verify_section},
+            hierarchy::{ActiveHierarchy, read_section},
         },
         integrated::{
             Agreement, Dormancy, DormancyInput, IntegratedLimits, IntegratedPlanInput,
@@ -224,20 +224,27 @@ impl Capture {
                 continue;
             }
             let (observed_at, response) = read_detail(task_id);
-            if matches!(response, Err(TodoistError::Unauthorized)) {
-                return Err(IntegratedBlock::Metadata(RunBlock::Todoist(
-                    TodoistError::Unauthorized,
-                )));
+            // A rate limit that survived the retries ends the capture: no more
+            // reads, no plan, and no binding taken as gone.
+            if let Err(error @ (TodoistError::Unauthorized | TodoistError::RateLimited)) = response
+            {
+                return Err(IntegratedBlock::Metadata(RunBlock::Todoist(error)));
             }
             if observed_at < shared_at {
                 return Err(IntegratedBlock::Completion(
                     CompletionApplyError::ClockReversed,
                 ));
             }
-            let (children, section_verified) =
+            let (children, section) =
                 detail_evidence(input, store.target(), &hierarchy, entry, &response, |id| {
                     read_detail(id).1
                 });
+            if section == Err(TodoistError::RateLimited) {
+                return Err(IntegratedBlock::Metadata(RunBlock::Todoist(
+                    TodoistError::RateLimited,
+                )));
+            }
+            let section_verified = section == Ok(true);
             details.insert(
                 task_id.to_owned(),
                 DetailRead {
@@ -470,7 +477,9 @@ pub(super) fn needs_detail(entry: &IntegratedEntry) -> bool {
         .is_some_and(|task| !task.detail_reasons.is_empty())
 }
 
-/// Ancestry and section evidence of one individually read task.
+/// Ancestry and section evidence of one individually read task. The section
+/// result is `Ok(false)` when nothing had to be read. A rate limit on an
+/// ancestor is returned there too, and no section is read after it.
 pub(super) fn detail_evidence(
     input: IntegratedApplyInput<'_>,
     target: &SyncTarget,
@@ -478,7 +487,7 @@ pub(super) fn detail_evidence(
     entry: &IntegratedEntry,
     response: &Result<TaskDetail, TodoistError>,
     mut read_ancestor: impl FnMut(&str) -> Result<TaskDetail, TodoistError>,
-) -> (Children, bool) {
+) -> (Children, Result<bool, TodoistError>) {
     let task = response
         .as_ref()
         .ok()
@@ -493,14 +502,24 @@ pub(super) fn detail_evidence(
             });
             recovering_completion || completion_candidate
         });
+    let mut limited = false;
     let children = task
         .filter(|task| task.checked && !task.due.as_ref().is_some_and(|due| due.is_recurring))
         .map_or(Children::Unknown, |task| {
-            hierarchy.verify_completed(task, &mut read_ancestor)
+            hierarchy.verify_completed(task, |id| {
+                let ancestor = read_ancestor(id);
+                limited |= matches!(ancestor, Err(TodoistError::RateLimited));
+                ancestor
+            })
         });
-    let section_verified =
-        task.is_some_and(|task| verify_section(input.metadata.todoist, target, task));
-    (children, section_verified)
+    let section = if limited {
+        Err(TodoistError::RateLimited)
+    } else {
+        task.map_or(Ok(false), |task| {
+            read_section(input.metadata.todoist, target, task)
+        })
+    };
+    (children, section)
 }
 
 /// Whether this capture may leave completed bindings unobserved, and which.
@@ -780,7 +799,8 @@ fn recovery_decisions(
                 },
             };
             // The completion recheck also reads the shared Todoist account,
-            // project and list. Its failures cannot be treated as page holds.
+            // project and list. Its failures cannot be treated as page holds,
+            // and neither can a rate limit of either service.
             if let RecoveryDisposition::CompletionReadFailed(
                 error @ (CompletionApplyError::Todoist(_)
                 | CompletionApplyError::IneligibleProject
@@ -788,7 +808,9 @@ fn recovery_decisions(
                 | CompletionApplyError::Notion(
                     NotionError::Authentication
                     | NotionError::CredentialMismatch
-                    | NotionError::IncompleteSnapshot,
+                    | NotionError::IncompleteSnapshot
+                    | NotionError::RateLimited
+                    | NotionError::RequestBlocked,
                 )),
             ) = decision
             {

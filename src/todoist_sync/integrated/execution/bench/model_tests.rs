@@ -544,11 +544,15 @@ fn rate_limits_and_timeouts_are_counted_as_arrivals_and_retries() {
     let (_, traffic) = rate_limited(0).preview("unchanged");
     assert_eq!(traffic.todoist_requests, capture.todoist() + 1);
     assert_eq!((traffic.retries, traffic.failed_responses), (1, 1));
-    // Over the five second budget there is no retry, and later reads continue.
-    let (preview, traffic) = rate_limited(6).preview("unchanged");
-    assert_eq!(traffic.todoist_requests, capture.todoist());
-    // The rate limited binding and the permanent candidate.
-    assert_eq!((traffic.retries, preview.counts["held"]), (0, 2));
+    // Over the five second budget there is no retry, and the capture ends at
+    // the first individual read: account, project, list and that one.
+    let (outcome, traffic) = rate_limited(6).step(Op::Preview);
+    assert_eq!(
+        outcome.block.as_deref(),
+        Some("Metadata(Todoist(RateLimited))")
+    );
+    assert_eq!(outcome.hash, None);
+    assert_eq!((traffic.todoist_requests, traffic.retries), (4, 0));
 
     // A held connection exceeds the client timeout and is retried once.
     let run = Run::new(Spec {

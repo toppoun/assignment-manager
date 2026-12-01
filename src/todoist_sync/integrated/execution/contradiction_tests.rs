@@ -166,9 +166,9 @@ fn a_later_preview_observes_again_and_releases_a_transient_contradiction() {
 }
 
 #[test]
-fn a_rate_limited_detail_read_is_retried_as_transport_only_and_then_held() {
+fn a_rate_limited_detail_read_is_retried_as_transport_only_and_ends_the_capture() {
     // The only bounded re-read inside a capture is the transport retry: three
-    // attempts for 429 with `Retry-After: 0`. The capture itself continues.
+    // attempts for 429 with `Retry-After: 0`. A limit that remains makes no plan.
     let case = scenario();
     let before = database(&case);
     let rows = [row(PAGE_A, TITLE, true)];
@@ -185,17 +185,13 @@ fn a_rate_limited_detail_read_is_retried_as_transport_only_and_then_held() {
         ));
     }
     script.run((4, 6), |input| {
-        let preview = preview_integrated(input).unwrap();
-        assert_eq!(preview.phase, IntegratedPhase::Unchanged);
         assert_eq!(
-            preview.plan.entries[0].action,
-            IntegratedAction::Held(IntegratedHold::Completion(Hold::TodoistObservation))
-        );
-        assert_eq!(
-            preview.plan.entries[0].todoist.as_ref().unwrap().current,
-            crate::todoist_sync::completion::Observation::ReadFailed(
-                crate::todoist_sync::completion::ReadFailure::Failed
-            )
+            preview_integrated(input).err(),
+            Some(IntegratedBlock::Metadata(
+                crate::todoist_sync::apply::RunBlock::Todoist(
+                    crate::todoist::TodoistError::RateLimited
+                )
+            ))
         );
     });
     assert!(case.remote.lock().unwrap().commands.is_empty());

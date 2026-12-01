@@ -667,6 +667,10 @@ pub(super) fn explicitly_rejected(error: NotionError) -> bool {
             | NotionError::Conflict
             | NotionError::Rejected(400)
             | NotionError::RateLimited
+            // The LMS rule for any 429: a rejected create releases its
+            // reservation, and the next run matches by key before creating. The
+            // completion writer decides differently for its own intent.
+            | NotionError::RequestBlocked
     )
 }
 

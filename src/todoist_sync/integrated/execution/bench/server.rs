@@ -25,6 +25,7 @@ pub(super) const TODOIST_COMMANDS: &str = "POST /api/v1/sync (commands)";
 pub(super) const TODOIST_PROJECT: &str = "GET /api/v1/projects/{id}";
 pub(super) const TODOIST_LIST: &str = "GET /api/v1/tasks";
 pub(super) const TODOIST_TASK: &str = "GET /api/v1/tasks/{id}";
+pub(super) const TODOIST_SECTION: &str = "GET /api/v1/sections/{id}";
 
 pub(super) const READER_TOKEN: &str = "synthetic-bench-reader";
 pub(super) const WRITER_TOKEN: &str = "synthetic-bench-writer";
@@ -248,6 +249,7 @@ fn label(method: &str, path: &str, commands: bool) -> &'static str {
         ("GET", "/api/v1/tasks") => TODOIST_LIST,
         ("GET", path) if path.starts_with("/api/v1/projects/") => TODOIST_PROJECT,
         ("GET", path) if path.starts_with("/api/v1/tasks/") => TODOIST_TASK,
+        ("GET", path) if path.starts_with("/api/v1/sections/") => TODOIST_SECTION,
         _ => panic!("bench server: unsupported request {method} {path}"),
     }
 }
@@ -501,6 +503,11 @@ fn respond(
             Some(todoist_mock::page(results, next.as_deref()))
         }
         TODOIST_TASK => world.tasks.get(last).cloned(),
+        // Every section a synthetic task names exists in the synthetic project.
+        TODOIST_SECTION => Some(json!({
+            "id":last,"user_id":ACCOUNT,"project_id":PROJECT,
+            "updated_at":null,"is_archived":false,"is_deleted":false
+        })),
         TODOIST_COMMANDS => Some(apply_command(world, command.unwrap(), applied, duplicate)),
         _ => unreachable!("labelled above"),
     }

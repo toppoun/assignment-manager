@@ -61,6 +61,10 @@ impl<'a> NotionCompletionWriter<'a> {
         &self.target
     }
 
+    pub(crate) fn rate_limit_record(&self) -> crate::RateLimitRecord {
+        self.client.rate_limit_record()
+    }
+
     pub fn verify_identity(&self) -> Result<(), NotionError> {
         self.client.verify_bot(&self.target.writer_bot_id)
     }
@@ -156,6 +160,9 @@ impl CompletionPatch<'_> {
     pub(crate) fn send(self) -> CompletionPatchOutcome {
         let response = match self.client.send_completion_patch(&self) {
             Ok(response) => response,
+            // Nothing establishes that a blocked write was not applied, so the
+            // saved intent stays unresolved.
+            Err(err @ NotionError::RequestBlocked) => return CompletionPatchOutcome::Unknown(err),
             Err(err) if explicitly_rejected(err) => return CompletionPatchOutcome::Rejected,
             Err(err) => return CompletionPatchOutcome::Unknown(err),
         };

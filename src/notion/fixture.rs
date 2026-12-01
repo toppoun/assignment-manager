@@ -254,6 +254,13 @@ enum SetupFault {
     DropCourseBeforeCommit,
     DropCourseResponse,
     DropRuleResponse,
+    /// Answer one create with a blocked 429, optionally after applying it.
+    BlockCourse {
+        applied: bool,
+    },
+    BlockRule {
+        applied: bool,
+    },
 }
 
 fn start_server_with_setup(
@@ -554,6 +561,31 @@ impl SetupFixture {
         let target = request["parent"]["data_source_id"].as_str();
         let [_, courses, rules] = self.source_ids();
         #[cfg(test)]
+        let blocked = match (&self.fail_next, target) {
+            (Some(SetupFault::BlockCourse { applied }), id) if id == Some(courses) => {
+                Some(*applied)
+            }
+            (Some(SetupFault::BlockRule { applied }), id) if id == Some(rules) => Some(*applied),
+            _ => None,
+        };
+        #[cfg(not(test))]
+        let blocked = None::<bool>;
+        let blocked_answer = || {
+            (
+                429,
+                json!({"additional_data":{"rate_limit_reason":"public_api_request_blocked"}}),
+            )
+        };
+        if blocked.is_some() {
+            #[cfg(test)]
+            {
+                self.fail_next = None;
+            }
+            if blocked == Some(false) {
+                return Some(blocked_answer());
+            }
+        }
+        #[cfg(test)]
         let drop_response = match (&self.fail_next, target) {
             (Some(SetupFault::RejectRule), id) if id == Some(rules) => {
                 self.fail_next = None;
@@ -596,6 +628,9 @@ impl SetupFixture {
         }
         let page = fixture_page(base + rows.len(), id, database, properties);
         rows.push(page.clone());
+        if blocked == Some(true) {
+            return Some(blocked_answer());
+        }
         (!drop_response).then_some((200, page))
     }
 }

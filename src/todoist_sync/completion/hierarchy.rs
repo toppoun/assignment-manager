@@ -165,21 +165,27 @@ fn valid_hierarchy(tasks: &BTreeMap<&str, &Task>) -> bool {
     reached == tasks.len()
 }
 
-pub(in crate::todoist_sync) fn verify_section(
+/// Whether the task's section was verified. `Ok(false)` means there was nothing
+/// to read; an error means the read did not verify it.
+pub(in crate::todoist_sync) fn read_section(
     client: &TodoistClient,
     target: &SyncTarget,
     task: &Task,
-) -> bool {
-    in_scope(target, task)
-        && task.section_id.as_deref().is_some_and(|section| {
-            client
-                .active_section(
-                    &target.todoist_project_id,
-                    &target.todoist_account_id,
-                    section,
-                )
-                .is_ok()
-        })
+) -> Result<bool, TodoistError> {
+    let Some(section) = task
+        .section_id
+        .as_deref()
+        .filter(|_| in_scope(target, task))
+    else {
+        return Ok(false);
+    };
+    client
+        .active_section(
+            &target.todoist_project_id,
+            &target.todoist_account_id,
+            section,
+        )
+        .map(|_| true)
 }
 
 #[cfg(test)]

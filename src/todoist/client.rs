@@ -17,7 +17,7 @@ use reqwest::{
 use serde::{Deserialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
-use crate::request_gate::{GateSlot, GateStop, RequestGate};
+use crate::request_gate::{GateSlot, GateStop, RateLimit, RateLimitRecord, RequestGate};
 
 use super::model::{
     Account, CompletedTask, CompletedTaskHistory, Project, Task, TaskDetail, valid_id,
@@ -98,6 +98,7 @@ pub struct TodoistClient {
     request_timeout: Duration,
     requests: AtomicUsize,
     gate: GateSlot,
+    limited: RateLimitRecord,
 }
 
 #[derive(Debug)]
@@ -168,11 +169,28 @@ impl TodoistClient {
             request_timeout,
             requests: AtomicUsize::new(0),
             gate: GateSlot::default(),
+            limited: RateLimitRecord::default(),
         })
     }
 
     pub(crate) fn gate(&self) -> &GateSlot {
         &self.gate
+    }
+
+    /// The rate limits of this client that no retry or later confirmation got
+    /// past.
+    pub fn rate_limit_record(&self) -> RateLimitRecord {
+        self.limited.clone()
+    }
+
+    /// Record a request that is given up. Other errors are ignored.
+    pub(super) fn note_limit(&self, error: TodoistError, retry_after: Option<Duration>) {
+        if error == TodoistError::RateLimited {
+            self.limited.note(RateLimit {
+                retry_after,
+                blocked: false,
+            });
+        }
     }
 
     pub fn account(&self) -> Result<Account, TodoistError> {
@@ -467,6 +485,7 @@ impl TodoistClient {
                     }
                     sent = Some(failure.error);
                     let give_up = || {
+                        self.note_limit(failure.error, failure.retry_after);
                         if let Some(gate) = &gate
                             && failure.error == TodoistError::RateLimited
                         {
@@ -536,9 +555,6 @@ impl TodoistClient {
             } else {
                 None
             };
-            if let Some(gate) = &gate {
-                gate.note_retry_after(header_delay.max(body_delay));
-            }
             return Err(Failure {
                 error: status_error(status),
                 retry_after: header_delay.max(body_delay),

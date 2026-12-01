@@ -141,6 +141,7 @@ impl TodoistClient {
                 }
                 serde_json::from_slice(&body).map_err(|_| TodoistError::InvalidResponse.into())
             })
+            .inspect_err(|failure| self.note_limit(failure.error, failure.retry_after))
             .map_err(|failure| match failure.error {
                 TodoistError::InvalidInput => SyncError::InvalidBatch,
                 TodoistError::Http(400) | TodoistError::Unauthorized | TodoistError::Forbidden => {

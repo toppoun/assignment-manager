@@ -1,3 +1,4 @@
+mod blocked;
 #[cfg(feature = "synthetic-https-fixture")]
 mod moodle;
 

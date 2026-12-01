@@ -62,6 +62,11 @@ impl Exchange {
         }
     }
 
+    pub(crate) fn with_body(mut self, body: String) -> Self {
+        self.body = body;
+        self
+    }
+
     pub(crate) fn check(mut self, inspect: impl FnOnce(&str, &Value) + Send + 'static) -> Self {
         self.inspect = Some(Box::new(inspect));
         self

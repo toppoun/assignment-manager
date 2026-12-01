@@ -1477,3 +1477,75 @@ fn recurring_sync_recovers_after_a_lost_create_response_without_reposting() {
     assert_eq!(report["recovered_creates"], 1);
     assert_eq!(report["moodle"]["applied"]["unchanged"], 1);
 }
+
+/// A blocked create in the recurring sync ends the run as any 429 does, and the
+/// next run creates nothing twice, whether or not the create was applied.
+#[test]
+fn recurring_sync_releases_a_blocked_create_without_duplicating_it() {
+    let moodle = managed(UniversitySource::Moodle, PAGE_A, None);
+    let web = managed(UniversitySource::WebClass, PAGE_B, None);
+    for applied in [false, true] {
+        let directory = state_directory();
+        let policy = policy(3);
+        approve(directory.path(), &policy);
+        let mut writes = writer_checks();
+        writes.extend([
+            query(vec![], None),
+            Exchange::error("POST", "/v1/pages", 429, "").with_body(
+                json!({"additional_data":{"rate_limit_reason":"public_api_request_blocked"}})
+                    .to_string(),
+            ),
+        ]);
+        let (exit, report) = apply(
+            directory.path(),
+            &policy,
+            successful_inputs(),
+            reader_script(vec![]),
+            Some(writes),
+        );
+        assert_eq!(exit, 3, "{report}");
+        assert_eq!(report["status"], "partial");
+        assert_eq!(report["error"], "notion_rate_limited");
+        assert_eq!(report["moodle"]["applied"]["create"], 0);
+        assert_eq!(report["moodle"]["applied"]["deferred"], 1);
+        // The shared limit stops the other source without writing it.
+        assert_ne!(report["webclass"]["application"], "applied");
+        assert_eq!(report["pending_creates"], 0);
+
+        let mut writes = writer_checks();
+        if !applied {
+            writes.extend([query(vec![], None), create(moodle.clone())]);
+        }
+        writes.extend([query(vec![], None), create(web.clone())]);
+        let snapshot = if applied {
+            vec![moodle.clone()]
+        } else {
+            vec![]
+        };
+        let (exit, report) = apply(
+            directory.path(),
+            &policy,
+            successful_inputs(),
+            reader_script(snapshot),
+            Some(writes),
+        );
+        assert_eq!(exit, 0, "{applied}: {report}");
+        assert_eq!(
+            report["moodle"]["applied"]["create"],
+            u64::from(!applied),
+            "{report}"
+        );
+        assert_eq!(report["webclass"]["applied"]["create"], 1);
+
+        let (exit, report) = apply(
+            directory.path(),
+            &policy,
+            successful_inputs(),
+            reader_script(vec![moodle.clone(), web.clone()]),
+            Some(writer_checks()),
+        );
+        assert_eq!(exit, 0, "{report}");
+        assert_eq!(report["moodle"]["applied"]["unchanged"], 1);
+        assert_eq!(report["webclass"]["applied"]["unchanged"], 1);
+    }
+}

@@ -30,7 +30,7 @@ use super::{
     APPROVAL_VERSION, Children, CompletionAction, CompletionExpectation, CompletionLimits,
     CompletionPlanError, CompletionPlanInput, CompletionSide, CompletionState, Hold, NotionCurrent,
     NotionObservation, NotionRead, Read, TodoistCurrent, TodoistObservation, TodoistRead,
-    hierarchy::{ActiveHierarchy, verify_section},
+    hierarchy::{ActiveHierarchy, read_section},
     plan_completion,
 };
 
@@ -608,19 +608,38 @@ pub(super) fn observe_completion<T>(
     let detail = read
         .todoist
         .task_detail(&project.id, &local.binding.task_id);
+    // A remaining rate limit ends the observation before any further read. The
+    // saved intent is left as it is.
+    let limited = CompletionApplyError::Todoist(TodoistError::RateLimited);
+    if matches!(detail, Err(TodoistError::RateLimited)) {
+        return Err(limited);
+    }
     let hierarchy = ActiveHierarchy::new(&local.target, &active_tasks);
     let task = detail.as_ref().ok().and_then(|detail| detail.task.as_ref());
+    let mut ancestor_limited = false;
     let mut children = match (read.destination, task) {
         (CompletionSide::Notion, Some(task))
             if !task.due.as_ref().is_some_and(|due| due.is_recurring) =>
         {
-            hierarchy.verify_completed(task, |id| read.todoist.task_detail(&project.id, id))
+            hierarchy.verify_completed(task, |id| {
+                let ancestor = read.todoist.task_detail(&project.id, id);
+                ancestor_limited |= matches!(ancestor, Err(TodoistError::RateLimited));
+                ancestor
+            })
         }
         (CompletionSide::Todoist, _) => hierarchy.active_children(&local.binding.task_id),
         _ => Children::Unknown,
     };
-    let section_verified =
-        task.is_some_and(|task| verify_section(read.todoist, &local.target, task));
+    if ancestor_limited {
+        return Err(limited);
+    }
+    let section = task.map_or(Ok(false), |task| {
+        read_section(read.todoist, &local.target, task)
+    });
+    if section == Err(TodoistError::RateLimited) {
+        return Err(limited);
+    }
+    let section_verified = section == Ok(true);
     let notion_at = now();
     let (notion, notion_context) = read_notion().map_err(CompletionApplyError::Notion)?;
     let checked_at = now();

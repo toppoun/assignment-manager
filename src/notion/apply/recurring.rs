@@ -950,7 +950,10 @@ fn notion_code(error: NotionError) -> &'static str {
         NotionError::IncompleteSnapshot => "incomplete_snapshot",
         NotionError::Conflict => "notion_conflict",
         NotionError::SchemaMismatch | NotionError::MethodDisabled => "target_mismatch",
-        NotionError::RateLimited | NotionError::Overloaded => "notion_rate_limited",
+        // A blocked request keeps the code of a 429, which the runner classifies.
+        NotionError::RateLimited | NotionError::Overloaded | NotionError::RequestBlocked => {
+            "notion_rate_limited"
+        }
         NotionError::Timeout | NotionError::Transport => "notion_network_failed",
         NotionError::Server(_) => "notion_server_unavailable",
         _ => "notion_invalid_response",

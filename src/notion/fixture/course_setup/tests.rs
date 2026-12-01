@@ -607,6 +607,48 @@ fn reconciles_partial_creates_and_holds_unknown_absence() {
     }
 }
 
+/// A blocked create releases its reservation. The next run reuses a page that
+/// was applied after all, by its group ID or rule key, and creates it otherwise.
+#[test]
+fn a_blocked_course_setup_create_is_never_duplicated() {
+    let (courses, events, feed) = setup_sources().unwrap();
+    let input = CourseSetupInput::new("2026:2", &courses, &events, &feed).unwrap();
+    // Pages left by the blocked run: (fault, courses, rules).
+    for (fault, left_courses, left_rules) in [
+        (SetupFault::BlockCourse { applied: false }, 0, 0),
+        (SetupFault::BlockCourse { applied: true }, 1, 0),
+        (SetupFault::BlockRule { applied: false }, 1, 0),
+        (SetupFault::BlockRule { applied: true }, 1, 1),
+    ] {
+        let directory = test_state_dir();
+        let path = directory.path().join("course-setup.sqlite3");
+        let (client, _server) = start_server_with_setup(
+            true,
+            vec![],
+            Some(SetupFixture {
+                fail_next: Some(fault),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            client.apply_course_setup(&setup_target(), &input, directory.path(), |_| true),
+            Err(ApplyError::Notion(NotionError::RequestBlocked))
+        );
+        assert_eq!(pages(&client, COURSES, COURSES_DB).len(), left_courses);
+        assert_eq!(pages(&client, RULES, RULES_DB).len(), left_rules);
+        assert_eq!(StateStore::read(&path, RULES).unwrap().unwrap().pending, 0);
+
+        let recovery = apply(&client, &input, directory.path());
+        assert_eq!(recovery.create_courses, 12 - left_courses);
+        assert_eq!(recovery.create_rules, 18 - left_rules);
+        assert_eq!(recovery.held, 0);
+        assert_eq!(pages(&client, COURSES, COURSES_DB).len(), 12);
+        assert_eq!(pages(&client, RULES, RULES_DB).len(), 18);
+        assert_eq!(apply(&client, &input, directory.path()).create_rules, 0);
+    }
+}
+
 #[test]
 fn official_notion_client_is_rejected_before_state_or_network_access() {
     let (courses, events, feed) = setup_sources().unwrap();

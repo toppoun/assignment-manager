@@ -8,6 +8,43 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A rate limit that the client's own retries did not get past.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimit {
+    /// The delay the service asked for in that answer, if any.
+    pub retry_after: Option<Duration>,
+    /// The service said that retrying will not help.
+    pub blocked: bool,
+}
+
+/// The unresolved rate limits of one client, readable after the client is gone.
+/// A limit that a retry got past is never recorded. It is for reporting only:
+/// no product decision depends on it.
+#[derive(Debug, Clone, Default)]
+pub struct RateLimitRecord(Arc<Mutex<Option<RateLimit>>>);
+
+impl RateLimitRecord {
+    pub fn get(&self) -> Option<RateLimit> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Several unresolved limits keep the longest delay, so that no service is
+    /// asked again earlier than it said.
+    pub(crate) fn note(&self, limit: RateLimit) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let earlier = slot.unwrap_or(limit);
+        *slot = Some(RateLimit {
+            retry_after: earlier.retry_after.max(limit.retry_after),
+            blocked: earlier.blocked || limit.blocked,
+        });
+    }
+
+    /// A confirmed operation shows that earlier limits did not stop the run.
+    pub(crate) fn forget(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 /// Why a gate stopped admitting requests. Once set it stays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GateStop {
@@ -30,11 +67,8 @@ pub(crate) struct RequestGate {
 
 struct State {
     attempts: usize,
-    /// Requests the gate did not let out.
-    refusals: usize,
     next: Instant,
     stop: Option<GateStop>,
-    retry_after: Option<Duration>,
 }
 
 impl RequestGate {
@@ -45,10 +79,8 @@ impl RequestGate {
             deadline,
             state: Mutex::new(State {
                 attempts: 0,
-                refusals: 0,
                 next: Instant::now(),
                 stop: None,
-                retry_after: None,
             }),
         })
     }
@@ -71,13 +103,11 @@ impl RequestGate {
                 }
             }
             if state.stop.is_some() {
-                state.refusals += 1;
                 return Err(Refused);
             }
             let wait = state.next.saturating_duration_since(now);
             if wait >= self.remaining() {
                 state.stop = Some(GateStop::Deadline);
-                state.refusals += 1;
                 return Err(Refused);
             }
             wait
@@ -94,7 +124,6 @@ impl RequestGate {
         let mut state = self.state();
         if remaining.is_zero() {
             state.stop = Some(GateStop::Deadline);
-            state.refusals += 1;
             return Err(Refused);
         }
         state.attempts += 1;
@@ -110,25 +139,12 @@ impl RequestGate {
         self.state().stop.get_or_insert(stop);
     }
 
-    pub(crate) fn note_retry_after(&self, delay: Option<Duration>) {
-        let mut state = self.state();
-        state.retry_after = state.retry_after.max(delay);
-    }
-
     pub(crate) fn stop(&self) -> Option<GateStop> {
         self.state().stop
     }
 
     pub(crate) fn attempts(&self) -> usize {
         self.state().attempts
-    }
-
-    pub(crate) fn refusals(&self) -> usize {
-        self.state().refusals
-    }
-
-    pub(crate) fn retry_after(&self) -> Option<Duration> {
-        self.state().retry_after
     }
 }
 
@@ -159,6 +175,8 @@ impl Drop for Installed<'_> {
     }
 }
 
+#[cfg(test)]
+mod limit_tests;
 #[cfg(test)]
 mod send_path_tests;
 
@@ -213,12 +231,30 @@ mod tests {
     #[test]
     fn a_remaining_rate_limit_refuses_later_requests() {
         let gate = RequestGate::new(10, Duration::ZERO, far());
-        gate.note_retry_after(Some(Duration::from_secs(30)));
-        gate.note_retry_after(None);
         gate.stop_with(GateStop::RateLimited);
         gate.stop_with(GateStop::Budget);
         assert_eq!(gate.admit(), Err(Refused));
         assert_eq!(gate.stop(), Some(GateStop::RateLimited));
-        assert_eq!(gate.retry_after(), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn unresolved_limits_keep_the_longest_delay_until_forgotten() {
+        let record = RateLimitRecord::default();
+        let shared = record.clone();
+        let limit = |seconds: Option<u64>, blocked| RateLimit {
+            retry_after: seconds.map(Duration::from_secs),
+            blocked,
+        };
+        assert_eq!(shared.get(), None);
+        record.note(limit(Some(30), false));
+        record.note(limit(None, false));
+        assert_eq!(shared.get(), Some(limit(Some(30), false)));
+        record.note(limit(Some(5), true));
+        assert_eq!(shared.get(), Some(limit(Some(30), true)));
+        record.forget();
+        assert_eq!(shared.get(), None);
+        // A value from before is not carried into a later limit.
+        record.note(limit(None, false));
+        assert_eq!(shared.get(), Some(limit(None, false)));
     }
 }

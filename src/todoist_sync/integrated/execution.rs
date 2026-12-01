@@ -93,6 +93,15 @@ impl<'a> IntegratedApplyInput<'a> {
         }
     }
 
+    /// A confirmed operation was not stopped by any limit seen before it.
+    fn forget_rate_limits(&self) {
+        self.metadata.todoist.rate_limit_record().forget();
+        self.metadata.notion.rate_limit_record().forget();
+        if let Some(writer) = self.notion_writer {
+            writer.rate_limit_record().forget();
+        }
+    }
+
     fn todoist_completion(&self, page_id: &'a str) -> TodoistCompletionInput<'a> {
         TodoistCompletionInput {
             notion: self.metadata.notion,
@@ -672,6 +681,7 @@ fn apply_writes(
             verify_remaining(first, &fresh, &processed, &expected_active)?;
         }
         apply_one(input, writer, &fresh, entry, operation, now)?;
+        input.forget_rate_limits();
         let bound = writer
             .read()
             .binding(&entry.page_id)

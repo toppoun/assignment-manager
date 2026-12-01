@@ -79,6 +79,7 @@ fn held(record: &Record, reason: &str) -> usize {
 }
 
 const OBSERVATION: &str = "Completion/TodoistObservation";
+const RATE_LIMITED: &str = "Metadata(Todoist(RateLimited))";
 const STRUCTURE: &str = "Completion/UnverifiedStructure";
 /// The always held candidate of the observing variant.
 const PERMANENT: &str = "Completion/RecurringTask";
@@ -216,57 +217,55 @@ fn todoist_rate_limits_on_individual_gets() {
     assert_eq!(once.records[0].retries, 1);
     assert_eq!(once.settled, Some(1));
 
-    // Retry-After above five seconds: one request, no wait, then held.
-    let long = run("todoist-429-get-ra6");
-    for record in &long.records {
-        assert_eq!(record.retries, 0);
-        assert_eq!(record.failed_responses, record.captures);
+    // Retry-After above five seconds: one request, no wait. A limit that stays
+    // ends every capture, so nothing is planned or written.
+    // No Retry-After: three attempts, then the same.
+    for (name, attempts) in [
+        ("todoist-429-get-ra6", 1),
+        ("todoist-429-get-none", ATTEMPTS),
+    ] {
+        let session = run(name);
+        for record in &session.records {
+            assert!(record.blocked_by(RATE_LIMITED), "{name}: {record:?}");
+            assert_eq!(record.step, "dry-run", "{name}");
+            assert_eq!(record.failed_responses, attempts, "{name}: {record:?}");
+            assert_eq!(record.retries, attempts - 1, "{name}: {record:?}");
+        }
+        assert_eq!(session.applied(), 0, "{name}");
+        assert_eq!(session.settled, None, "{name}");
     }
-    assert_eq!(held(long.last("dry-run"), OBSERVATION), 1);
-    assert_eq!(long.applied(), BASE_WRITES);
-
-    // No Retry-After: three attempts per Capture, like any other failure.
-    let none = run("todoist-429-get-none");
-    assert_failing_reads_per_capture(&none, 1);
-    assert_eq!(none.applied(), BASE_WRITES);
 }
 
 #[test]
 fn rate_limits_on_several_gets_hold_one_and_lose_the_cycle() {
+    // The first capture is abandoned after the attempts of one read; the one
+    // remaining failure is retried by the next capture.
     let session = run("todoist-429-several-ra1");
     let preview = &session.records[0];
-    assert_eq!(preview.retries, 3);
-    assert_eq!(held(preview, OBSERVATION), 1);
-    assert!(session.steps("apply")[0].blocked_by("PlanChanged"));
-    assert_eq!(session.settled, Some(2));
+    assert!(preview.blocked_by(RATE_LIMITED), "{preview:?}");
+    assert_eq!((preview.failed_responses, preview.individual_gets), (3, 3));
+    assert_eq!(session.steps("dry-run")[1].retries, 1);
+    assert_eq!(session.applied(), BASE_WRITES);
+    assert!(session.settled.is_some());
 }
 
 #[test]
-fn rate_limited_readbacks_leave_a_recovery_that_waits_for_the_limit_to_end() {
-    let session = run_with("todoist-429-all-gets", 2);
-    let first = &session.steps("apply")[0];
-    assert!(
-        first.blocked_by("Metadata(OperationNeedsRecovery)"),
-        "{first:?}"
-    );
-    assert_eq!(first.writes_applied, 1);
-    assert_eq!(first.count("readback_pending"), 1);
-    assert_eq!(first.unresolved, 1);
-    let second = &session.steps("apply")[1];
-    assert!(second.phase_is("recovery"));
-    assert!(second.blocked_by("RecoveryHeld"));
-    assert_eq!(second.writes_arrived, 0);
-    // After the limit: recovery, the baseline, then the rest.
-    let phases: Vec<_> = session.steps("dry-run")[2..]
-        .iter()
-        .map(|r| r.phase.clone().unwrap())
-        .collect();
-    assert_eq!(
-        phases,
-        ["recovery", "local_state", "new_writes", "unchanged"]
-    );
-    assert_eq!(session.applied(), BASE_WRITES);
-    assert_eq!(session.last("dry-run").unresolved, 0);
+fn a_rate_limit_on_every_get_stops_after_the_attempts_of_one_read() {
+    // Previously every individual target was attempted three times.
+    for completed in [0, 2, 100] {
+        let session = run_with("todoist-429-all-gets", completed);
+        for record in &session.records[..2] {
+            assert!(record.blocked_by(RATE_LIMITED), "{record:?}");
+            assert_eq!(record.individual_gets, ATTEMPTS, "{record:?}");
+            assert_eq!(record.failed_responses, ATTEMPTS);
+            // Account, project and list, then the one abandoned read.
+            assert_eq!(record.todoist_requests, 3 + ATTEMPTS, "{record:?}");
+            assert_eq!((record.writes_arrived, record.commits), (0, 0));
+            assert_eq!(record.unresolved, 0);
+        }
+        assert_eq!(session.applied(), BASE_WRITES, "after the limit");
+        assert_eq!(session.last("dry-run").unresolved, 0);
+    }
 }
 
 #[test]
@@ -308,15 +307,13 @@ fn notion_rate_limits_and_overload() {
     }
 }
 
-/// Current behaviour, recorded for 5E-4: the reason that tells clients not to
-/// retry is not read, so the blocked request is sent `ATTEMPTS` times.
 #[test]
-fn a_blocked_notion_integration_is_still_tried_three_times() {
+fn a_blocked_notion_integration_is_not_retried() {
     let session = run("notion-blocked");
     for record in &session.records[..2] {
-        assert!(record.blocked_by("Metadata(Notion(RateLimited))"));
-        assert_eq!(record.failed_responses, ATTEMPTS);
-        assert_eq!(record.notion_client_retries, ATTEMPTS - 1);
+        assert!(record.blocked_by("Metadata(Notion(RequestBlocked))"));
+        assert_eq!(record.failed_responses, 1);
+        assert_eq!(record.notion_client_retries, 0);
         assert_eq!(record.writes_arrived, 0);
     }
     assert_eq!(session.settled, Some(3));
@@ -571,7 +568,12 @@ fn the_original_condition_reads_the_fault_only_while_candidates_remain() {
     for name in DORMANT_TARGETS {
         let session = run_variant(find(name), Variant::Base, K);
         assert!(reached(&session) > 0, "{name}: the fault was not reached");
-        assert_eq!(session.records[0].dormancy, Some(false), "{name}");
+        // A capture that a rate limit ended reports no dormancy at all.
+        let first = &session.records[0];
+        assert!(
+            first.dormancy == Some(false) || first.blocked_by(RATE_LIMITED),
+            "{name}: {first:?}"
+        );
         for record in &session.records {
             if record.dormancy == Some(true) {
                 assert_eq!(record.failed_responses, 0, "{name}: {record:?}");

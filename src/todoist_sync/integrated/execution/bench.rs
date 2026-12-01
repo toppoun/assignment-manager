@@ -34,6 +34,8 @@ mod faults;
 mod full_tests;
 #[path = "bench/model_tests.rs"]
 mod model_tests;
+#[path = "bench/rate_limit_tests.rs"]
+mod rate_limit_tests;
 #[path = "bench/runner.rs"]
 mod runner;
 #[path = "bench/server.rs"]

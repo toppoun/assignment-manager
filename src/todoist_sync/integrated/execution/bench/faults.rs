@@ -190,6 +190,24 @@ impl Session {
         }
     }
 
+    /// Unresolved intents as (UUID, state), metadata before completion.
+    pub(super) fn intents(&self) -> Vec<(String, crate::todoist_sync::state::IntentState)> {
+        let store = StateStore::open_read_only(self.directory.path(), &data::target()).unwrap();
+        store
+            .pending_intents()
+            .unwrap()
+            .iter()
+            .map(|intent| (intent.uuid().to_owned(), intent.state()))
+            .chain(
+                store
+                    .pending_completion_intents()
+                    .unwrap()
+                    .iter()
+                    .map(|intent| (intent.uuid().to_owned(), intent.state())),
+            )
+            .collect()
+    }
+
     fn step(&mut self, kind: &'static str, op: &Op) -> (Record, Option<String>) {
         let before = runner::database(self.directory.path());
         let start = self.server.log_len();
@@ -791,7 +809,7 @@ pub(super) fn scenarios() -> Vec<(&'static str, usize, Scenario)> {
         ("todoist-429-several-ra1", usize::MAX, |k| {
             todoist_429("todoist-429-several-ra1", k, false, Some(1), 4)
         }),
-        ("todoist-429-all-gets", 100, todoist_429_all),
+        ("todoist-429-all-gets", usize::MAX, todoist_429_all),
         ("todoist-429-list-once", usize::MAX, |k| {
             let fault = Fault {
                 retry_after: Some(0),

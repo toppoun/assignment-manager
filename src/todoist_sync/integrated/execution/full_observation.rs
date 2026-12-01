@@ -174,11 +174,7 @@ impl Gates {
             bindings,
             dormancy_candidates,
             stop,
-            // Only the limit that stopped the run; a delay that a retry already
-            // satisfied, or one of Notion, would be a misleading value.
-            retry_after: (stop == Some(FullObservationStop::RateLimited))
-                .then(|| self.todoist.retry_after())
-                .flatten(),
+            retry_after: None,
             todoist_attempts: self.todoist.attempts(),
             notion_attempts: self.notion.attempts(),
             todoist_planned,
@@ -250,6 +246,8 @@ pub(in crate::todoist_sync) fn observe_bounded(
         // The Notion client keeps its own spacing.
         notion: RequestGate::new(settings.max_notion_requests, Duration::ZERO, deadline),
     };
+    let limited = input.metadata.todoist.rate_limit_record();
+    limited.forget();
     let _todoist = input.metadata.todoist.gate().install(gates.todoist.clone());
     let _notion = input.metadata.notion.gate().install(gates.notion.clone());
 
@@ -367,6 +365,7 @@ pub(in crate::todoist_sync) fn observe_bounded(
     let mut reads = BTreeMap::<String, Read>::new();
     let mut not_read = BTreeSet::new();
     // Bindings whose ancestry or section was sent for and not answered.
+    // 404 and a foreign or inactive resource are answers.
     let mut unanswered_evidence = BTreeSet::new();
     for entry in wanted {
         let task_id = entry
@@ -387,25 +386,23 @@ pub(in crate::todoist_sync) fn observe_bounded(
             }
             Err(error) => (Err(error), false),
         };
-        let refusals = gates.todoist.refusals();
-        let limited = gates.todoist.stop() == Some(GateStop::RateLimited);
         let (mut refused, mut unanswered) = (false, false);
-        let (children, section_verified) =
+        let mut note = |error: Option<TodoistError>| match error {
+            None | Some(TodoistError::NotFound | TodoistError::UnexpectedResource) => {}
+            Some(TodoistError::BudgetExhausted) => refused = true,
+            Some(_) => unanswered = true,
+        };
+        let (children, section) =
             detail_evidence(input, store.target(), &hierarchy, entry, &response, |id| {
                 let result = read_detail(id).map(|(detail, _)| detail);
-                match &result {
-                    // 404 and a foreign resource are answers.
-                    Ok(_) | Err(TodoistError::NotFound | TodoistError::UnexpectedResource) => {}
-                    Err(TodoistError::BudgetExhausted) => refused = true,
-                    Err(_) => unanswered = true,
-                }
+                note(result.as_ref().err().copied());
                 result
             });
-        // A section read reports no error of its own, so the gate is asked too.
-        unanswered |= !limited && gates.todoist.stop() == Some(GateStop::RateLimited);
+        note(section.err());
+        let section_verified = section == Ok(true);
         if unanswered {
             unanswered_evidence.insert(task_id.to_owned());
-        } else if refused || gates.todoist.refusals() != refusals {
+        } else if refused {
             // The evidence for this binding was not all asked for.
             not_read.insert(task_id.to_owned());
             continue;
@@ -559,5 +556,12 @@ pub(in crate::todoist_sync) fn observe_bounded(
             })
         })
         .collect();
-    Ok(gates.report(rows, Some(candidates.len()), gates.stop(), Some(planned)))
+    let stop = gates.stop();
+    let mut report = gates.report(rows, Some(candidates.len()), stop, Some(planned));
+    // Only the limit that stopped the run: a delay that a retry got past is not
+    // recorded.
+    report.retry_after = (stop == Some(FullObservationStop::RateLimited))
+        .then(|| limited.get()?.retry_after)
+        .flatten();
+    Ok(report)
 }

@@ -536,3 +536,118 @@ fn settings_outside_their_ranges_are_refused_before_any_request() {
     ));
     assert_eq!(run.server.log_len(), 0);
 }
+
+/// Observe with a fresh set of clients and keep the Todoist limit they saw.
+fn limited_run(
+    run: &Run,
+) -> (
+    Result<FullObservationReport, crate::todoist_sync::integrated::execution::IntegratedBlock>,
+    Option<crate::RateLimit>,
+) {
+    runner::with_input(
+        run.server.address,
+        run.dataset.directory.path(),
+        &run.spec,
+        |input, _| {
+            let record = input.metadata.todoist.rate_limit_record();
+            let report = observe_bounded(input, unlimited(), Duration::from_secs(60));
+            (report, record.get())
+        },
+    )
+}
+
+fn rate_limit(endpoint: &str, path: Option<String>, retry_after: Option<u64>) -> Fault {
+    Fault {
+        endpoint: endpoint.into(),
+        path,
+        status: 429,
+        retry_after,
+        count: usize::MAX,
+        ..Fault::default()
+    }
+}
+
+#[test]
+fn a_limit_on_a_shared_read_keeps_its_delay() {
+    let run = Run::new(Spec {
+        completed: 2,
+        ..Spec::default()
+    });
+    run.server
+        .set_faults(vec![rate_limit(server::TODOIST_LIST, None, Some(30))]);
+    let (report, limit) = limited_run(&run);
+    assert_eq!(
+        report.err(),
+        Some(
+            crate::todoist_sync::integrated::execution::IntegratedBlock::Metadata(
+                crate::todoist_sync::apply::RunBlock::Todoist(
+                    crate::todoist::TodoistError::RateLimited
+                )
+            )
+        )
+    );
+    assert_eq!(limit.unwrap().retry_after, Some(Duration::from_secs(30)));
+}
+
+/// The reported delay is that of the limit that stopped the run, not of one a
+/// retry got past.
+#[test]
+fn only_the_stopping_limit_gives_the_delay() {
+    let spec = Spec {
+        completed: 3,
+        ..Spec::default()
+    };
+    let path = |index| {
+        Some(format!(
+            "/tasks/{}",
+            task_id(&spec, Group::Completed, index)
+        ))
+    };
+    let run = Run::new(spec.clone());
+    run.server.set_faults(vec![
+        Fault {
+            count: 1,
+            ..rate_limit(server::TODOIST_TASK, path(0), Some(1))
+        },
+        rate_limit(server::TODOIST_TASK, path(1), None),
+    ]);
+    let (report, _) = limited_run(&run);
+    let report = report.unwrap();
+    assert_eq!(report.stop, Some(FullObservationStop::RateLimited));
+    assert_eq!(report.retry_after, None);
+    assert_eq!(report.by_class()[&ReadFailed], 1);
+    assert_eq!(report.by_class()[&NotRead], 1);
+}
+
+/// A section that could not be read leaves its binding unconfirmed.
+#[test]
+fn an_unanswered_section_read_is_not_a_confirmed_binding() {
+    for (status, retry_after) in [(503, None), (429, Some(30))] {
+        let spec = Spec {
+            unchanged: 1,
+            complete_todoist: 2,
+            ..Spec::default()
+        };
+        let run = Run::new(spec.clone());
+        let task = task_id(&spec, Group::CompleteTodoist, 0);
+        run.server.edit(|world| {
+            world.tasks.get_mut(&task).unwrap()["section_id"] = json!("SectionA");
+        });
+        run.server.set_faults(vec![Fault {
+            status,
+            ..rate_limit(server::TODOIST_SECTION, None, retry_after)
+        }]);
+        let (report, _) = limited_run(&run);
+        let report = report.unwrap();
+        let page = page_id(&spec, Group::CompleteTodoist, 0);
+        assert_eq!(classes(&report, &page).0, ReadFailed, "{status}");
+        assert!(!report.complete());
+        if status == 429 {
+            assert_eq!(report.stop, Some(FullObservationStop::RateLimited));
+            assert_eq!(report.retry_after, Some(Duration::from_secs(30)));
+        } else {
+            assert_eq!(report.stop, None);
+            assert_eq!(report.by_class().get(&NotRead), None);
+        }
+    }
+}

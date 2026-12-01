@@ -13,6 +13,7 @@ use super::*;
 mod contention;
 mod counts;
 mod migration;
+mod rate_limits;
 
 const A: &str = "00000000-0000-4000-8000-000000000001";
 const C: &str = "00000000-0000-4000-8000-000000000003";
@@ -39,6 +40,19 @@ struct Remote {
     edit_after_add: bool,
     /// Every received request as (method, path).
     requests: Vec<(String, String)>,
+    failing: Vec<Failing>,
+}
+
+/// Answer matching requests with an error instead.
+struct Failing {
+    /// A part of the path, or "commands" for a `/sync` command post.
+    path: String,
+    status: u16,
+    retry_after: Option<String>,
+    body: String,
+    /// Matching requests answered normally first.
+    skip: usize,
+    count: usize,
 }
 
 struct Bridge {
@@ -140,6 +154,31 @@ impl Remote {
         let mut bytes = vec![0; length];
         reader.read_exact(&mut bytes).unwrap();
         self.requests.push((method.into(), url.path().into()));
+        let commands = bytes.starts_with(b"commands=");
+        if let Some(failing) = self.failing.iter_mut().find(|failing| {
+            failing.count > 0
+                && if failing.path == "commands" {
+                    commands
+                } else {
+                    url.path().contains(&failing.path)
+                }
+        }) && !failing.take_skip()
+        {
+            failing.count -= 1;
+            let delay = failing
+                .retry_after
+                .as_ref()
+                .map_or(String::new(), |value| format!("Retry-After: {value}\r\n"));
+            write!(
+                stream,
+                "HTTP/1.1 {} Mock\r\nConnection: close\r\n{delay}Content-Length: {}\r\n\r\n{}",
+                failing.status,
+                failing.body.len(),
+                failing.body
+            )
+            .unwrap();
+            return;
+        }
         let response = if url.path().starts_with("/v1/") {
             let writer = auth == format!("Bearer {WRITER_TOKEN}");
             if writer {
@@ -291,6 +330,14 @@ impl Remote {
         };
         let response = response.to_string();
         write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}", response.len(), response).unwrap();
+    }
+}
+
+impl Failing {
+    fn take_skip(&mut self) -> bool {
+        let skipped = self.skip > 0;
+        self.skip = self.skip.saturating_sub(1);
+        skipped
     }
 }
 

@@ -12,13 +12,13 @@ use std::{
 
 use reqwest::{
     Method, StatusCode, Url,
-    blocking::{Client, Request, RequestBuilder},
+    blocking::{Client, Request, RequestBuilder, Response},
     header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER},
 };
 use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
-use crate::request_gate::{GateSlot, GateStop};
+use crate::request_gate::{GateSlot, GateStop, RateLimit, RateLimitRecord};
 
 use super::{
     apply::WriteAccess,
@@ -32,6 +32,10 @@ const BASE: &str = "https://api.notion.com";
 const ATTEMPTS: u32 = 3;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
+/// Only the rate limit reason is read from an error body.
+const MAX_LIMIT_BODY: usize = 16 * 1024;
+/// The documented reason of a 429 that must not be retried.
+const BLOCKED_REASON: &str = "public_api_request_blocked";
 const REQUEST_INTERVAL: Duration = Duration::from_millis(350);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -43,6 +47,8 @@ pub enum NotionError {
     NotFound,
     Conflict,
     RateLimited,
+    /// A 429 whose reason says that retrying will not help.
+    RequestBlocked,
     Overloaded,
     Server(u16),
     Rejected(u16),
@@ -81,6 +87,7 @@ pub struct NotionClient {
     read_retries: AtomicUsize,
     timeout: Duration,
     gate: GateSlot,
+    limited: RateLimitRecord,
     #[cfg(all(test, target_os = "macos"))]
     pub(super) verification_writes: AtomicUsize,
     #[cfg(all(test, target_os = "macos"))]
@@ -97,6 +104,8 @@ struct Pacing {
 struct Failed {
     error: NotionError,
     retry_after: Option<Duration>,
+    /// The service answered, so `retry_after` is a value it sent.
+    answered: bool,
 }
 
 impl From<NotionError> for Failed {
@@ -104,6 +113,7 @@ impl From<NotionError> for Failed {
         Self {
             error,
             retry_after: None,
+            answered: false,
         }
     }
 }
@@ -161,6 +171,7 @@ impl NotionClient {
             read_retries: AtomicUsize::new(0),
             timeout,
             gate: GateSlot::default(),
+            limited: RateLimitRecord::default(),
             #[cfg(all(test, target_os = "macos"))]
             verification_writes: AtomicUsize::new(0),
             #[cfg(all(test, target_os = "macos"))]
@@ -221,6 +232,24 @@ impl NotionClient {
         &self.gate
     }
 
+    /// The rate limits of this client that no retry or later confirmation got
+    /// past.
+    pub fn rate_limit_record(&self) -> RateLimitRecord {
+        self.limited.clone()
+    }
+
+    /// Record a request that is given up, and keep only its error.
+    fn give_up(&self, failure: Failed) -> NotionError {
+        let blocked = failure.error == NotionError::RequestBlocked;
+        if failure.answered && (blocked || failure.error == NotionError::RateLimited) {
+            self.limited.note(RateLimit {
+                retry_after: failure.retry_after,
+                blocked,
+            });
+        }
+        failure.error
+    }
+
     pub(super) fn request(
         &self,
         method: Method,
@@ -255,14 +284,14 @@ impl NotionClient {
                     }
                     sent = Some(failure.error);
                     if attempt + 1 == ATTEMPTS || !retryable(failure.error) {
-                        return Err(failure.error);
+                        return Err(self.give_up(failure));
                     }
                     let Some(delay) = retry_delay(failure.retry_after, self.retry_base, attempt)
                     else {
-                        return Err(failure.error);
+                        return Err(self.give_up(failure));
                     };
                     if gate.as_ref().is_some_and(|gate| delay >= gate.remaining()) {
-                        return Err(failure.error);
+                        return Err(self.give_up(failure));
                     }
                     thread::sleep(delay);
                 }
@@ -415,13 +444,16 @@ impl NotionClient {
         #[cfg(all(test, target_os = "macos"))]
         if matches!(access, WriteAccess::VerificationAssignments { .. }) {
             self.verification_writes.fetch_add(1, Ordering::Relaxed);
-            let result = self.execute(request).map_err(|failure| failure.error);
+            let result = self
+                .execute(request)
+                .map_err(|failure| self.give_up(failure));
             if result.is_ok() && self.lose_verification_ack.swap(false, Ordering::Relaxed) {
                 return Err(NotionError::Timeout);
             }
             return result;
         }
-        self.execute(request).map_err(|failure| failure.error)
+        self.execute(request)
+            .map_err(|failure| self.give_up(failure))
     }
 
     pub(super) fn send_completion_patch(
@@ -435,7 +467,7 @@ impl NotionClient {
         let path = format!("/v1/pages/{}", patch.page_id());
         let request = self.page_write_request(&Method::PATCH, &path, &patch.body())?;
         self.execute_with_status(request, Some(StatusCode::OK))
-            .map_err(|failure| failure.error)
+            .map_err(|failure| self.give_up(failure))
     }
 
     fn page_write_request(
@@ -516,7 +548,8 @@ impl NotionClient {
             }))
             .build()
             .map_err(|_| NotionError::Configuration)?;
-        self.execute(request).map_err(|failure| failure.error)
+        self.execute(request)
+            .map_err(|failure| self.give_up(failure))
     }
 
     fn send_read<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, Failed> {
@@ -546,12 +579,20 @@ impl NotionClient {
         let mut pacing = self.pacing.lock().map_err(|_| NotionError::Transport)?;
         let now = Instant::now();
         if let Some((error, until)) = pacing.cooldown {
-            let Some(until) =
-                until.filter(|until| until.saturating_duration_since(now) <= MAX_RETRY_AFTER)
+            // A blocked request is never waited for: until its delay has passed,
+            // later requests are refused instead of being held or sent early.
+            let longest = if error == NotionError::RequestBlocked {
+                Duration::ZERO
+            } else {
+                MAX_RETRY_AFTER
+            };
+            let Some(until) = until.filter(|until| until.saturating_duration_since(now) <= longest)
             else {
                 return Err(Failed {
                     error,
                     retry_after: Some(MAX_RETRY_AFTER + Duration::from_secs(1)),
+                    // Nothing was sent; the answer that caused this is recorded.
+                    answered: false,
                 });
             };
             pacing.next = pacing.next.max(until);
@@ -580,7 +621,7 @@ impl NotionClient {
         })?;
         let status = response.status();
         if !status.is_success() {
-            let error = match status.as_u16() {
+            let mut error = match status.as_u16() {
                 401 => NotionError::Authentication,
                 403 => NotionError::Forbidden,
                 404 => NotionError::NotFound,
@@ -596,14 +637,22 @@ impl NotionClient {
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<u64>().ok())
                 .map(Duration::from_secs);
-            if let Some(gate) = &gate {
-                gate.note_retry_after(retry_after);
+            if error == NotionError::RateLimited && blocked(response, self.timeout) {
+                error = NotionError::RequestBlocked;
             }
-            if matches!(error, NotionError::RateLimited | NotionError::Overloaded) {
+            // A blocked request is not retried, so without a requested delay
+            // there is nothing to wait for.
+            if matches!(error, NotionError::RateLimited | NotionError::Overloaded)
+                || (error == NotionError::RequestBlocked && retry_after.is_some())
+            {
                 let delay = retry_after.unwrap_or(self.retry_base);
                 pacing.cooldown = Some((error, Instant::now().checked_add(delay)));
             }
-            return Err(Failed { error, retry_after });
+            return Err(Failed {
+                error,
+                retry_after,
+                answered: true,
+            });
         }
         drop(pacing);
         if expected_success.is_some_and(|expected| status != expected) {
@@ -631,6 +680,39 @@ impl NotionClient {
         }
         serde_json::from_slice(&body).map_err(|_| NotionError::InvalidResponse.into())
     }
+}
+
+/// Whether a 429 answer says that the request is blocked. A body that is too
+/// large, cannot be read in time or does not parse is an ordinary rate limit.
+/// Nothing of the body is kept.
+fn blocked(mut response: Response, within: Duration) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Limit {
+        additional_data: Option<Reason>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Reason {
+        rate_limit_reason: Option<String>,
+    }
+    // The client's timeout applies to each read, so a body that trickles in is
+    // also bounded in total.
+    let until = Instant::now() + within;
+    let mut body = Vec::new();
+    let mut chunk = [0; 1024];
+    loop {
+        match response.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => body.extend_from_slice(&chunk[..read]),
+            Err(_) => return false,
+        }
+        if body.len() > MAX_LIMIT_BODY || Instant::now() >= until {
+            return false;
+        }
+    }
+    serde_json::from_slice::<Limit>(&body)
+        .ok()
+        .and_then(|limit| limit.additional_data?.rate_limit_reason)
+        .is_some_and(|reason| reason == BLOCKED_REASON)
 }
 
 fn permits_read(method: &Method, path: &str) -> bool {
