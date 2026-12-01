@@ -932,7 +932,7 @@ macOS・Linux では未実行。サーバーの停止のための待ちは Windo
 | 5E-2 | Windows で通信遅延なしの基礎性能測定（§6.8） | 完了（承認済み。r2 が正式な基準値。§6.10〜§6.12） |
 | 5E-3 | 障害、遅延、停滞、上限超過（§6.9） | 完了（承認済み。§6.13、[記録](benchmarks/5e-3/README.md)） |
 | 5E-4 | 最適化の設計（[TODOIST-PERFORMANCE-OPTIMIZATION.md](TODOIST-PERFORMANCE-OPTIMIZATION.md)） | 提案（`5789841`）の後、5E-4R で確定案に改訂。第 2 版（最終設計レビューの指摘を反映）を承認し、判断事項を確定（設計 §13.1） |
-| 5E-5A | 完了済み紐付けの休止、全件確認 `--full-observation`、計画ハッシュ v6、通常承認 v4 | 未着手（開始条件は満たした） |
+| 5E-5A | 完了済み紐付けの休止、全件確認 `--full-observation`、計画ハッシュ v6、通常承認 v4 | 完了（承認済み。[記録](benchmarks/5e-5a/README.md)） |
 | 5E-5B | Todoist の 429 での Capture の打ち切り、Notion の `public_api_request_blocked`、`Retry-After` の出力 | 未着手 |
 | 5E-5C | `local_state` の上限の分離、安全上限と処理予算（計画ハッシュ v7、通常承認 v5） | 未着手 |
 | 5E-5D | 観測の矛盾の原因の表示（判定の範囲は変えない） | 未着手 |

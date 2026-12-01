@@ -42,6 +42,12 @@
   "mapping": {
     "priority_by_option_id": { "synthetic_high": 4 },
     "allow_due_clear": false
+  },
+  "full_observation": {
+    "todoist_interval_ms": 200,
+    "max_todoist_requests": 10000,
+    "max_notion_requests": 1000,
+    "deadline_seconds": 3600
   }
 }
 ```
@@ -128,7 +134,7 @@ assignment-manager --config .\todoist.synthetic.json sync todoist --recover --ex
 
 プレビューは読み取り専用です。実行段階、候補数、基準、保留、未解決操作、上限、必要な承認と不足、適用可否を表示します。`--show-plan` は単独でも指定でき、変更前後や復旧意図の詳細を表示します。手動説明や認証を含み得る URL は表示から省きます。ステータス・メタデータだけのプレビューに Completion Writer の資格情報は不要です。Writer が必要な場合は不足やボット不一致を表示し、その段階の書き込みを拒否します。
 
-確認した `todoist-integrated-v5` ハッシュの完全な値を渡します。旧ハッシュは引数エラーになります。適用時は Writer ロック下で最新状態から未解決意図、隔離範囲、通常計画を再計算します。ハッシュが異なる場合は再プレビューが必要です。基準状態だけの更新にも確認済みハッシュを使用します。通常承認は `integrated-sync-v3`、方向別の復旧承認は `integrated-sync-v2` で照合します。今回の読み戻し対象の変更で、現行承認の取り直しは不要です。
+確認した `todoist-integrated-v6` ハッシュの完全な値を渡します。直前の版の `todoist-integrated-v5` は `plan_hash_version_unsupported`（`blocked`、終了コード2）で拒否し、通信しません。この拒否は、復元の停止中（`restore_pending`）の判定より先に行います。それより古い版は引数エラーになります。適用時は Writer ロック下で最新状態から未解決意図、隔離範囲、通常計画を再計算します。ハッシュが異なる場合は再プレビューが必要です。基準状態だけの更新にも確認済みハッシュを使用します。通常承認は `integrated-sync-v4`、方向別の復旧承認は `integrated-sync-v2` で照合します。以前の通常承認（v3）は `stale` になり、書き込みは `approval_stale` で止まるため、[版の更新](#版の更新と旧版への戻し方)の手順で許可し直します。復旧承認はそのまま使えます。
 
 復旧、ローカル基準・所有権更新、新規書き込みの順に段階を選びます。復旧候補は現在の観測で確定できる読み戻し、初回送信が可能な `prepared`、条件を満たした再送の順に選び、同順位ではページ ID 順とします。対象単位で確認できない候補は `recovery` に理由を表示します。選んだ `selected_recovery` に必要な承認は `required_approvals` と `missing_approvals` で確認できます。選択済みの復旧が承認不足、上限超過、前提の変化で停止した場合は再プレビューが必要です。一方だけの再オープンは保留になります。
 
@@ -137,6 +143,103 @@ assignment-manager --config .\todoist.synthetic.json sync todoist --recover --ex
 復旧段階の `recovery_sends` は選ばれた1件の書き込み消費数で、読み戻しは0件、初回送信や再送は1件です。該当種別の上限が0なら送信を拒否します。未選択の候補と背景計画は復旧の上限に加算しません。背景計画の件数と上限超過は引き続き表示し、新規書き込み段階では通常計画全体に従来の上限を適用します。
 
 `--recover` は復旧段階専用で、`--apply` でも復旧を実行できます。1回につき最大1件を扱い、その結果を反映した計画を改めて確認できるようにします。`repreview_required` が true なら次の操作前に新しいプレビューを取ります。復旧上限は1回の実行に適用されるため、定期実行に組み込む場合は実行周期内の累積書き込みにも別途上限が必要です。
+
+## 完了済み紐付けの休止
+
+完了済みで両側が一致した紐付けは、通常の確認では Todoist の個別 GET を省き、`dormant`（休止・今回未観測）として扱います。完了を確かめた結果でも、正常の確認でもありません。件数は `plan_counts.dormant` と適用結果の `counts.dormant` に出ます。`unchanged` や `confirmed` には数えず、休止だけなら終了コードは0です。休止はどこにも保存せず、毎回の入力から決め直します。
+
+次の場合は、その確認の全体で休止を無効にし、以前と同じ範囲を読みます。dry-run の `dormancy` に結果を出します。
+
+| `disabled_reasons` | 意味 |
+|---|---|
+| `unresolved_intent` | 未解決の意図がある |
+| `completion_candidate` | 書き込み方向が有効な完了の候補があり得る。原因のページは `completion_candidate_pages` |
+| `pinned_by_run` | 同じ適用の中の先の確認で無効になった |
+
+`completion_candidate` は、実際に完了できると断定するものではなく、個別 GET の前の情報から安全側に判定します。繰り返しタスク、親のあるタスク、`to_notion` が有効なときに Todoist で削除された未完了のタスクのように、保留が続く候補があると、解消するまで休止は無効のままです。原因を表示するだけで、候補の除外はしません。
+
+休止中の紐付けでは、Todoist 側の削除、別プロジェクトへの移動、移動先での再開は、休止が無効になる周期か全件確認まで検出しません。
+
+## 全件確認（`--full-observation`）
+
+```powershell
+assignment-manager --config .	odoist.synthetic.json sync todoist --full-observation --human
+```
+
+```powershell
+assignment-manager --config .	odoist.synthetic.json sync todoist --full-observation --show-plan --human
+```
+
+休止せずに全紐付けを観測する、独立した読み取り専用の操作です。Writer ロックを取らず、DB と承認ファイルを変更せず、リモートの状態を変える要求を送りません。読み取り用の POST（Todoist の主体、Notion の query）は送ります。承認に使える計画ハッシュは出さず（`plan_hash: null`）、結果はどこにも保存しません。修復もしません。
+
+各紐付けを次の順で最初に当てはまる `class` に分類し、ほかに当てはまる区分を `flags` に出します。
+
+| `class` | 意味 | 扱い |
+|---|---|---|
+| `not_read` | 予算・期限・打ち切りのため要求を送らなかった | 未確定 |
+| `read_failed` | 送ったが有効な応答がない（祖先の読み取りを含む）。消失・削除とは扱わない | 未確定 |
+| `conflict` | 一覧と個別の読み取りの矛盾、範囲外の応答、Notion の状態の矛盾 | 異常 |
+| `notion_missing` | Notion の一覧にページがない | 異常 |
+| `not_found` | 個別 GET が 404。削除とは断定できない | 異常 |
+| `deleted` / `moved` | 削除済み / 別のプロジェクトかアカウント | 異常 |
+| `reopened` | 基準が完了で、どちらかが未完了 | 異常 |
+| `held` | その他の理由で計画が保留 | 異常 |
+| `pending_sync` | 通常の同期で扱う操作がある | — |
+| `consistent` | この時点で一致している | — |
+
+`findings` には `consistent` と `pending_sync` 以外の紐付けを、`--show-plan` の `entries` には全紐付けを出します。中身はページ ID、タスク ID、区分だけです。`counts` は `bindings = observed + read_failed + not_read` が成り立ちます。
+
+| 結果 | `status` | 終了コード |
+|---|---|---:|
+| 全件を観測し、異常がない | `consistent` | 0 |
+| 全件を観測し、異常がある | `needs_review` | 6 |
+| 未読・取得失敗がある、または打ち切り | `incomplete` | 2 |
+
+打ち切りの理由は `error` に出ます: `observation_budget_insufficient`（予定数が予算を超える、または共通の読み取りの途中で予算が尽きた）、`observation_budget_exhausted`、`observation_deadline_exceeded`、`todoist_rate_limited`（再試行の後も 429。応答に待ち時間があれば `retry_after_seconds` に出す。ほかの結果では `null`）。完了の確認に必要な祖先の読み取りを送れなかった紐付けは `not_read`、有効な応答がなければ `read_failed` です。アカウント、プロジェクト、一覧、Notion の読み取りといった共通の読み取りが失敗した場合は、dry-run と同じ `failed` / `blocked` になります（区分と件数は出さず、429 でも `retry_after_seconds` はまだ出しません）。予算か期限がこの段階で尽きた場合は、全紐付けを `not_read` にして `incomplete` を返します。
+
+設定 `full_observation` は省略でき、値の範囲は次のとおりです。範囲外は `configuration_invalid` です。この設定は承認の内容に含まれないため、変更しても承認は失効しません。
+
+| 項目 | 既定値 | 範囲 |
+|---|---:|---|
+| `todoist_interval_ms` | 200 | 50〜10,000 |
+| `max_todoist_requests` | 10,000 | 1〜50,000 |
+| `max_notion_requests` | 1,000 | 1〜5,000 |
+| `deadline_seconds` | 3,600 | 60〜14,400 |
+
+予算は HTTP の送信試行を数えます。再試行、一覧のページ、祖先とセクションの読み取りも含みます。200ms は公式に安全と示された間隔ではありません。祖先を読む可能性がある紐付けは1件につき50回分を予定数に含めるため、そのような紐付けが多いと予定数だけで予算不足になります。
+
+## 版の更新と旧版への戻し方
+
+計画ハッシュは v5 から v6、通常承認は `integrated-sync-v3` から `integrated-sync-v4` になりました。復旧承認（`integrated-sync-v2`）と StateStore の schema v2 は変わりません。未解決の意図は、以前の版で作られたものもそのまま復旧できます。
+
+**更新するとき**: 定期実行を止めて新しいバイナリを置き、通常の3範囲を解除してから、必要な範囲だけを許可し直します。`--disable-writes` の範囲省略は復旧の許可も消すので使いません。
+
+```powershell
+assignment-manager --config .	odoist.synthetic.json sync todoist --disable-writes --scope metadata
+```
+
+```powershell
+assignment-manager --config .	odoist.synthetic.json sync todoist --disable-writes --scope complete-todoist
+```
+
+```powershell
+assignment-manager --config .	odoist.synthetic.json sync todoist --disable-writes --scope complete-notion
+```
+
+```powershell
+assignment-manager --config .	odoist.synthetic.json sync todoist --status --human
+```
+
+`approvals` の `metadata_write`、`complete_todoist`、`complete_notion` が **`missing`** であることを確かめます。**`stale` は解除済みではありません。** 古い許可が残っている可能性があります。例外は `legacy_approval_ignored: true` の場合で、旧 v1 の承認ファイルがあると `metadata_write` は解除後も `stale` と表示します。このファイルはどちらの版も権限に使いませんが、`todoist-write-approval.v2.json` の `grants` に `metadata_write` がないことを確かめてください。解除が `approval_revoke_all_required` で失敗する場合は、承認ファイルを読めていないので、範囲省略の `--disable-writes` を実行し、必要な復旧の範囲も許可し直します。
+
+確認の後、必要な範囲を `--enable-writes --scope` で許可し、`--dry-run` で v6 のハッシュを取り直します。更新後の最初の `--full-observation` は推奨です（必須ではありません）。
+
+**旧版に戻すとき**: 順序を守ります。通常の許可を残したまま戻すと、以前の v3 の許可が再び有効になることがあります（設定が同じなら承認の内容も同じになるため）。製品は承認ファイルを自動で削除しません。
+
+1. 定期実行を止め、**新しいバイナリで**上の3つの解除と `--status` の確認を行う。
+2. 設定ファイルから `full_observation` を削除する（旧版は未知の項目を拒否する）。
+3. 旧版のバイナリを置き、`--status` で通常の3範囲が `missing` であることを確かめる。`current` があれば、その版で解除してから進む。
+4. 必要な範囲を明示的に許可し直し、`--dry-run` で v5 のハッシュを取り直す。
 
 ## JSON と終了コード
 

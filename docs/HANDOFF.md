@@ -5,8 +5,8 @@
 ## 現在の状態（2026-11-30）
 
 - ブランチ `feature/notion-sync`。製品コードの基準は `d706e8680f8aea812edb3af8f58b201d361b9434`（`feat(todoist): guard backup restoration and safely cancel restores`）。その上に文書コミット `f4d62e9`（`docs: establish agent guidelines and development handoff`）がある。
-- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）は承認され、`c9ca4c2` でコミットした。Phase 3E-5C-3（外部変更・計画失効・競合保護の監査と試験の追加）は承認され、コミットした。**Phase 3E-5C は終了**。Windows へ移行して `8f699c2` で Phase 3E-5C-W（5C 全体の回帰検証）を実施し、失敗 0 だった（承認済み）。**Phase 3E-5C-W は完了**。コミットは `76a7e9b`。Phase 3E-5D（実環境の所有権保護）は 2026-11-30 に Windows で D0〜D6 と D8 を実施し、D7（不可逆操作）は実施していない。管理ラベル所有権の合成テストを追加した。授業ラベルの現行挙動は正式な仕様として採用した。5D は最終差分レビューを終えてコミットした。Phase 3E-5E は 5E-0（現状調査と計画、承認済み）の後、5E-1（[ベンチマーク基盤](#phase-3e-5e-1ベンチマーク基盤2026-11-30承認済み)）も承認され、[最終レビューと仕様確定](#phase-3e-5e-1-最終レビュー仕様確定コミット2026-11-30)を経てコミットした。5E-2（[規模別性能測定](#phase-3e-5e-2-規模別性能測定2026-11-30承認済みコミット済み)）は r2 を正式な基準値として承認され、最終レビューを経てコミットした。5E-3（[障害・運用負荷測定](#phase-3e-5e-3-障害運用負荷測定2026-12-01)）を実施してコミットした。5E-2・5E-3 の完了は承認された。5E-4（[最適化設計](#phase-3e-5e-4-最適化設計2026-12-01)）は提案の後、利用者の方針に沿って 5E-4R（[設計の確定](#phase-3e-5e-4r-最適化設計の確定2026-12-01承認済み)）で改訂し、最終設計レビューの指摘を反映した第 2 版が承認された。次は 5E-5（5E-5A〜5E-5E に分割）で、工程ごとにレビューを受ける。
-- 現行の版: 計画ハッシュ `todoist-integrated-v5`、通常承認 `integrated-sync-v3`、復旧承認 `integrated-sync-v2`、Todoist StateStore schema v2。コードの定数（`src/todoist_sync/integrated.rs`、`src/todoist_sync/integrated/execution/preview.rs`、`src/todoist_sync/state.rs`）と一致することを確認済み。LMS 用 DB の schema v3（`src/persistence.rs`）は別物。
+- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）は承認され、`c9ca4c2` でコミットした。Phase 3E-5C-3（外部変更・計画失効・競合保護の監査と試験の追加）は承認され、コミットした。**Phase 3E-5C は終了**。Windows へ移行して `8f699c2` で Phase 3E-5C-W（5C 全体の回帰検証）を実施し、失敗 0 だった（承認済み）。**Phase 3E-5C-W は完了**。コミットは `76a7e9b`。Phase 3E-5D（実環境の所有権保護）は 2026-11-30 に Windows で D0〜D6 と D8 を実施し、D7（不可逆操作）は実施していない。管理ラベル所有権の合成テストを追加した。授業ラベルの現行挙動は正式な仕様として採用した。5D は最終差分レビューを終えてコミットした。Phase 3E-5E は 5E-0（現状調査と計画、承認済み）の後、5E-1（[ベンチマーク基盤](#phase-3e-5e-1ベンチマーク基盤2026-11-30承認済み)）も承認され、[最終レビューと仕様確定](#phase-3e-5e-1-最終レビュー仕様確定コミット2026-11-30)を経てコミットした。5E-2（[規模別性能測定](#phase-3e-5e-2-規模別性能測定2026-11-30承認済みコミット済み)）は r2 を正式な基準値として承認され、最終レビューを経てコミットした。5E-3（[障害・運用負荷測定](#phase-3e-5e-3-障害運用負荷測定2026-12-01)）を実施してコミットした。5E-2・5E-3 の完了は承認された。5E-4（[最適化設計](#phase-3e-5e-4-最適化設計2026-12-01)）は提案の後、利用者の方針に沿って 5E-4R（[設計の確定](#phase-3e-5e-4r-最適化設計の確定2026-12-01承認済み)）で改訂し、最終設計レビューの指摘を反映した第 2 版が承認された。5E-5 は 5E-5A〜5E-5E に分割し、工程ごとにレビューを受ける。5E-5A（[休止と全件確認](#phase-3e-5e-5a-休止と全件確認2026-12-01承認済み)）は承認され、最終レビューを経てコミットした。**5E-5B 以降は未着手**。
+- 現行の版: 計画ハッシュ `todoist-integrated-v6`、通常承認 `integrated-sync-v4`、復旧承認 `integrated-sync-v2`、Todoist StateStore schema v2。コードの定数（`src/todoist_sync/integrated.rs`、`src/todoist_sync/integrated/execution/preview.rs`、`src/todoist_sync/state.rs`）と一致することを確認済み。LMS 用 DB の schema v3（`src/persistence.rs`）は別物。
 
 ## 実装済み
 
@@ -1068,3 +1068,79 @@ Windows 11、rustc 1.97.1、`--locked --offline`、ビルド先 `target/w5-defau
 ### 5E-5A の開始条件
 
 設計 §15。第 2 版の承認と判断の確定で満たした。
+
+## Phase 3E-5E-5A 休止と全件確認（2026-12-01、承認済み）
+
+開始は `5789841`。承認された第 2 版を文書だけの `b22d4f0`（`docs: finalize phase 5E performance optimization design`）で確定した後に実装した。コミットは `feat(todoist): add dormant observation and bounded full observation` と `docs: record phase 5E-5A implementation and verification`。実 API、資格情報、`local/`、実 StateStore には触れていない。StateStore の schema は v2 のまま。依存関係は追加していない。
+
+### 実装
+
+- 休止（設計 §3）: `integrated/dormancy.rs`、`may_complete`（`completion/plan.rs`）、`Dormant` の各型、`execution.rs` の実行内固定。
+- 版: 計画ハッシュ v6、通常承認 v4。復旧承認 v2 は維持。v5 のハッシュは `plan_hash_version_unsupported`（終了コード 2）。
+- 全件確認（設計 §4）: `--full-observation`、`execution/full_observation.rs`、`request_gate.rs`。
+- 使い方と移行・ロールバックの手順: [TODOIST-SYNC-CLI.md](TODOIST-SYNC-CLI.md)。設計との差は[設計 §16](TODOIST-PERFORMANCE-OPTIMIZATION.md#16-5e-5a-の実装記録2026-12-01承認済み)。
+- 要求数と障害到達: [benchmarks/5e-5a/README.md](benchmarks/5e-5a/README.md)。
+
+### 仕様の変更で期待値を変えた既存の試験
+
+| 試験 | 変更 | 理由 |
+| --- | --- | --- |
+| `cli/todoist/tests.rs`、`label_ownership_tests.rs`、`tests/cli.rs` | 仮の現行ハッシュを v5 → v6。v5 の拒否を追加 | 版の更新 |
+| `loopback/counts.rs` | 両側完了の紐付けの周期が (4, 4) → (4, 3) | 休止 |
+| `bench/expect.rs` | 要求数と件数の式に休止を追加 | 休止 |
+| `bench/model_tests.rs` | 完了済みを読まない式に変更し、通常観測の式を別に固定。流量制限・タイムアウトは恒久保留を加えて観測を維持 | 休止で注入先が読まれなくなる |
+| `bench/server_tests.rs` | 接続の再利用と欠落要求の検出は、保留の完了候補を置いて観測を維持（接続は Writer を含め 3） | 同上 |
+| `bench/fault_tests.rs` | 16 シナリオを恒久保留つきで実行し、保留数に 1 件加える。到達の確認と休止側の試験を追加 | 同上 |
+
+安全性の期待値（書き込み数、二重適用、DB 不変、保留の理由）は弱めていない。
+
+### 検証（Windows 11、`--locked --offline`）
+
+| 対象 | 通常版 | 全機能版 |
+| --- | --- | --- |
+| lib | 909 成功・1 ignored | 943 成功・1 ignored |
+| bin | 42 | 72 |
+| `tests/cli.rs` | 14 | 20 |
+| その他の統合試験と doctest | 6 + 6 | 6 + 6 |
+| 合計 | 977 成功・1 ignored・失敗 0 | 1,047 成功・1 ignored・失敗 0 |
+
+`cargo fmt --all --check`、両構成の Clippy（`--all-targets -- -D warnings`）、`git diff --check` は成功。最初の通しの回帰では `tests/cli.rs` の 2 件が両構成で失敗した（仮の現行ハッシュに v5 を使っていたため）。直して取り直した値（970・1,039）で実装を報告した。上の表は、最終レビューの修正と追加の試験の後に取り直した値である。
+
+### 最終レビュー
+
+直した点:
+
+- `src/cli/mod.rs`: `--full-observation` が macOS の recurring の使い方にも混入していた。削除した。
+- 全件確認: 祖先の読み取りに応答がない・送れない紐付けが `held` になり、`complete: true` になり得た。`read_failed`・`not_read` にした。
+- 全件確認: `retry_after_seconds` に、再試行で解消した値や Notion の値が混ざり得た。`todoist_rate_limited` のときの Todoist の値だけにした。
+- `observe_full` が範囲外の設定を受け付けた（CLI は検証済み）。拒否する。
+- `compare_counts.py` が基準値だけにある段階を無視した。失敗にする。
+
+追加した試験: 両方向の完了意図が、復旧の範囲だけの承認で、UUID・操作・承認・事前の観測を変えずに復旧すること。期限が少しずつ届く応答本文も打ち切ること。全件確認の上限が通常の同期に影響しないこと。共通の読み取りの失敗。
+
+完了意図の復旧互換性の根拠: 完了の承認ハッシュ（`todoist_apply.rs`・`notion_apply.rs` の `approval`）は、統合ポリシーの版と計画ハッシュの版を含まない。これらのファイルと StateStore は `b22d4f0` から変更していない。保存列はスキーマのトリガーで不変である。旧版のバイナリが作った DB を新版で読む試験はしていない。
+
+要求数の記録の「146 段階」と実行ログの「166 段階」の差は、リモート要求のない `status` 20 段階を比較から除いたためで、段階は減っていない。
+
+### 未検証と残るリスク
+
+- 実 API での確認（長期間たった完了タスクの GET、全件確認の各区分、実際の 429 と `Retry-After`）。200 ms の間隔は公式の保証がない。
+- macOS・Linux。時間の測定と反復測定（5E-5E）。障害シナリオの完了済み 1,000 件。
+- 全件確認のセクションの読み取りは、合成サーバーにセクションがないので、門を通ることをクライアント単体で確認した。セクションの 5xx は `held` になる。
+- 元の条件の `get-recovers` は 2 周期目から休止になり、回復の処理に到達しない（恒久保留つきの試験で確認）。
+- 効果は完了の候補が残る時間に依存する。恒久的な保留があると削減はない。
+- `may_complete` は `compare`・`DetailReason`・`observe_todoist` に依存する。変更時は網羅試験で確かめる。
+- ロールバックで通常の許可の解除を省くと、旧版で古い許可が再び有効になる。
+
+### 次の工程
+
+5E-5B は未着手。指示を受けてから始める。引き継ぎ事項:
+
+1. Todoist の個別 GET と祖先の GET の 429 で、通常の Capture を打ち切る。
+2. Notion の `public_api_request_blocked` を再試行しない。
+3. `Retry-After` を上位の層へ伝える。
+4. 全件確認の共通の読み取りが失敗した場合にも `Retry-After` を出力する。
+5. 書き込みの前、書き込みの後、復旧中の流量制限を区別する。
+6. 冪等性と未解決の意図の維持（UUID と元のペイロード、再送期限）を変えない。
+
+5E-5E へ引き継ぐ測定: 障害シナリオの完了済み 1,000 件、時間の反復測定、Ubuntu・macOS。
