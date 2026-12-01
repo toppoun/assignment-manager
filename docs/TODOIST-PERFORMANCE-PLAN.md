@@ -890,6 +890,10 @@ macOS・Linux では未実行。サーバーの停止のための待ちは Windo
 - 遅延の時間は「逐次の要求数 × 往復時間」で 1% 未満の誤差で説明できた。往復 100 ms では、完了 1,000 件の更新 1 件の周期が約 315 秒、完了 5,000 件の dry-run が約 520 秒で 5 分を超える [仮定を含む]。
 - Notion の `public_api_request_blocked`（`additional_data.rate_limit_reason` の値）を区別せず 3 回送ることを確認した。
 
+### 6.14 5E-5B の流量制限（2026-12-01）
+
+§1.5・§1.6 と §6.13 に記した「個別 GET の 429 で中断しない」「遮断も 3 回試行する」「流量制限を出力で区別できない」は 5E-5B で変わった。現在の仕様は [CLI の文書](TODOIST-SYNC-CLI.md#流量制限と遮断)、前後の要求数は [記録](benchmarks/5e-5b/README.md)。すべての個別 GET が 429 の確認は、完了済み 100 件で個別 GET 309 → 3。5 秒を超える待ち時間や再試行の回数・上限は変えていない。
+
 ## 7. 最適化候補と安全性への影響
 
 5E-4 で提案し、5E-4R（2026-12-01、第 2 版で最終設計レビューの指摘を反映）で確定案に改訂した。確定案は [TODOIST-PERFORMANCE-OPTIMIZATION.md](TODOIST-PERFORMANCE-OPTIMIZATION.md) にあり、2026-12-01 に承認された。表は 5E-0 時点の候補の一覧として残す。確定案での扱いは次のとおり。
@@ -933,7 +937,7 @@ macOS・Linux では未実行。サーバーの停止のための待ちは Windo
 | 5E-3 | 障害、遅延、停滞、上限超過（§6.9） | 完了（承認済み。§6.13、[記録](benchmarks/5e-3/README.md)） |
 | 5E-4 | 最適化の設計（[TODOIST-PERFORMANCE-OPTIMIZATION.md](TODOIST-PERFORMANCE-OPTIMIZATION.md)） | 提案（`5789841`）の後、5E-4R で確定案に改訂。第 2 版（最終設計レビューの指摘を反映）を承認し、判断事項を確定（設計 §13.1） |
 | 5E-5A | 完了済み紐付けの休止、全件確認 `--full-observation`、計画ハッシュ v6、通常承認 v4 | 完了（承認済み。[記録](benchmarks/5e-5a/README.md)） |
-| 5E-5B | Todoist の 429 での Capture の打ち切り、Notion の `public_api_request_blocked`、`Retry-After` の出力 | 未着手 |
+| 5E-5B | Todoist の 429 での Capture の打ち切り、Notion の `public_api_request_blocked`、`Retry-After` の出力 | 完了（承認済み。[記録](benchmarks/5e-5b/README.md)） |
 | 5E-5C | `local_state` の上限の分離、安全上限と処理予算（計画ハッシュ v7、通常承認 v5） | 未着手 |
 | 5E-5D | 観測の矛盾の原因の表示（判定の範囲は変えない） | 未着手 |
 | 5E-5E | 5E-2・5E-3 の条件での再測定と全回帰。Ubuntu・macOS の検証は 5E-5E〜5F で行う | 未着手 |

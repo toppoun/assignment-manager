@@ -144,6 +144,50 @@ assignment-manager --config .\todoist.synthetic.json sync todoist --recover --ex
 
 `--recover` は復旧段階専用で、`--apply` でも復旧を実行できます。1回につき最大1件を扱い、その結果を反映した計画を改めて確認できるようにします。`repreview_required` が true なら次の操作前に新しいプレビューを取ります。復旧上限は1回の実行に適用されるため、定期実行に組み込む場合は実行周期内の累積書き込みにも別途上限が必要です。
 
+## 流量制限と遮断
+
+HTTP の再試行の回数と待ち時間は次のとおりで、この版でも変えていません。
+
+| サービス | 429 の再試行 |
+|---|---|
+| Todoist | 読み取りは最大3回。待ちは 50ms・100ms と `Retry-After` の大きい方。5秒を超える指定は待たずに終了（短くして再試行はしない）。送信（`/sync` のコマンド）は再試行しない |
+| Notion | 読み取りは最大3回。60秒を超える指定は待たずに終了。`529` も同じ扱い。書き込みは再試行しない |
+| Notion の `public_api_request_blocked` | 429 の本文の `additional_data.rate_limit_reason` がこの値のときは**再試行しない**。本文は先頭 16KiB を上限にこの項目だけを読み、保存も出力もしない。理由がない、未知の値、解析できない、上限を超える、本文が要求の timeout 内に届かない場合は通常の 429 |
+
+遮断の応答に `Retry-After` があっても待ちません。指定の時間が過ぎるまで、同じクライアントの後続の要求は送らずに遮断として失敗させます（早くも送りません）。
+
+再試行の後にも 429 が残ると、その時点で読み取りを打ち切ります。**429 を削除・消失・移動とは扱いません。** ほかの失敗（5xx、タイムアウトなど）は、これまでどおりその紐付けだけを保留にします。
+
+| 時点 | 扱い |
+|---|---|
+| dry-run・apply の最初の確認 | 打ち切る。計画もハッシュも出さず、書き込まない。`blocked`（2） |
+| 2件目以降の書き込みの直前の確認 | 打ち切る。確定した操作は残し、残りは `not_executed`。`partial`（3） |
+| 書き込みの送信 | Todoist の 429 は結果不明（`outcome_unknown`、5）。Notion の完了の書き込みは、通常の 429 は拒否（これまでどおり）、**`public_api_request_blocked` は未適用と断定できないので結果不明** |
+| 書き込み後の読み戻し | 意図を残す（`readback_pending`、`partial`） |
+| 作成後の基準のための確認 | 打ち切る。基準は次の周期で初期化する |
+| 復旧の確認 | 打ち切る。復旧の判断（読み戻し、初回送信、再送）をせず、意図の状態も変えない |
+
+この結果不明の扱いは Todoist 同期の完了の書き込みだけです。大学の課題を Notion に作る同期（LMS 同期）は、[以前の 429 の扱い](NOTION-SYNC-PHASE-3C.md#障害からの復旧)のままです。
+
+流量制限を理由にした自動の再送はありません。意図の UUID、元の内容、承認、再送の期限は変わりません。遮断された Notion の完了の意図は、ページが完了になっていれば次の復旧で読み戻して確定します。完了になっていなければ自動では再送せず、手動の確認が必要です。
+
+| `error` | `status` / 終了コード |
+|---|---|
+| `todoist_rate_limited` / `notion_rate_limited` / `notion_request_blocked` | `blocked` / 2。確定した書き込みがあれば `partial` / 3、結果不明があれば `outcome_unknown` / 5 |
+
+以前は、確認中の 429 の `error` は `todoist_read_failed` / `notion_read_failed`（`failed`、1）でした。
+
+`--dry-run`、`--full-observation`、`--apply`、`--recover`、`--initialize`、`--enable-writes` で、**解消していない**流量制限があるときだけ、次の項目を出力に加えます。再試行で解消した制限と、その後に操作が確定した場合の以前の制限は含みません。
+
+| 項目 | 意味 |
+|---|---|
+| `rate_limited_service` | `todoist`、`notion`、両方なら `multiple` |
+| `rate_limit_reason` | そのサービスの `todoist_rate_limited`、`notion_rate_limited`、`notion_request_blocked`。`multiple` では `null` |
+| `retry_after_seconds` | そのサービスが最後の応答で求めた秒数（端数は切り上げ）。指定なし・読めない値・`multiple` では `null` |
+| `rate_limits` | サービスごとの `service`、`reason`、`retry_after_seconds`。値はサービスをまたいで混ぜない |
+
+`error` は停止した直接の原因です。送信の後の読み戻しの失敗のように、`error` が `operation_needs_recovery` や `operation_unconfirmed` で、流量制限が上の項目にだけ現れることがあります。`retry_after_seconds` は報告だけで、製品は次の実行を待ったり予約したりしません（定期実行は Phase 4 以降）。`529` は流量制限に数えません。
+
 ## 完了済み紐付けの休止
 
 完了済みで両側が一致した紐付けは、通常の確認では Todoist の個別 GET を省き、`dormant`（休止・今回未観測）として扱います。完了を確かめた結果でも、正常の確認でもありません。件数は `plan_counts.dormant` と適用結果の `counts.dormant` に出ます。`unchanged` や `confirmed` には数えず、休止だけなら終了コードは0です。休止はどこにも保存せず、毎回の入力から決め直します。
@@ -177,7 +221,7 @@ assignment-manager --config .	odoist.synthetic.json sync todoist --full-observat
 | `class` | 意味 | 扱い |
 |---|---|---|
 | `not_read` | 予算・期限・打ち切りのため要求を送らなかった | 未確定 |
-| `read_failed` | 送ったが有効な応答がない（祖先の読み取りを含む）。消失・削除とは扱わない | 未確定 |
+| `read_failed` | 送ったが有効な応答がない（祖先とセクションの読み取りを含む）。消失・削除とは扱わない | 未確定 |
 | `conflict` | 一覧と個別の読み取りの矛盾、範囲外の応答、Notion の状態の矛盾 | 異常 |
 | `notion_missing` | Notion の一覧にページがない | 異常 |
 | `not_found` | 個別 GET が 404。削除とは断定できない | 異常 |
@@ -195,7 +239,7 @@ assignment-manager --config .	odoist.synthetic.json sync todoist --full-observat
 | 全件を観測し、異常がある | `needs_review` | 6 |
 | 未読・取得失敗がある、または打ち切り | `incomplete` | 2 |
 
-打ち切りの理由は `error` に出ます: `observation_budget_insufficient`（予定数が予算を超える、または共通の読み取りの途中で予算が尽きた）、`observation_budget_exhausted`、`observation_deadline_exceeded`、`todoist_rate_limited`（再試行の後も 429。応答に待ち時間があれば `retry_after_seconds` に出す。ほかの結果では `null`）。完了の確認に必要な祖先の読み取りを送れなかった紐付けは `not_read`、有効な応答がなければ `read_failed` です。アカウント、プロジェクト、一覧、Notion の読み取りといった共通の読み取りが失敗した場合は、dry-run と同じ `failed` / `blocked` になります（区分と件数は出さず、429 でも `retry_after_seconds` はまだ出しません）。予算か期限がこの段階で尽きた場合は、全紐付けを `not_read` にして `incomplete` を返します。
+打ち切りの理由は `error` に出ます: `observation_budget_insufficient`（予定数が予算を超える、または共通の読み取りの途中で予算が尽きた）、`observation_budget_exhausted`、`observation_deadline_exceeded`、`todoist_rate_limited`（再試行の後も 429。応答に待ち時間があれば `retry_after_seconds` に出す。ほかの結果では `null`）。完了の確認に必要な祖先やセクションの読み取りを送れなかった紐付けは `not_read`、有効な応答がなければ `read_failed` です。404 と範囲外・アーカイブ済み・削除済みの応答は答えが得られたものとして扱います。通常の同期では、セクションの 5xx はこれまでどおり保留です。アカウント、プロジェクト、一覧、Notion の読み取りといった共通の読み取りが失敗した場合は、dry-run と同じ `failed` / `blocked` になります（区分と件数は出しません。429 と遮断では dry-run と同じ `error` と[流量制限の項目](#流量制限と遮断)を出します）。予算か期限がこの段階で尽きた場合は、全紐付けを `not_read` にして `incomplete` を返します。
 
 設定 `full_observation` は省略でき、値の範囲は次のとおりです。範囲外は `configuration_invalid` です。この設定は承認の内容に含まれないため、変更しても承認は失効しません。
 
