@@ -943,7 +943,7 @@ macOS・Linux では未実行。サーバーの停止のための待ちは Windo
 | 5E-5A | 完了済み紐付けの休止、全件確認 `--full-observation`、計画ハッシュ v6、通常承認 v4 | 完了（承認済み。[記録](benchmarks/5e-5a/README.md)） |
 | 5E-5B | Todoist の 429 での Capture の打ち切り、Notion の `public_api_request_blocked`、`Retry-After` の出力 | 完了（承認済み。[記録](benchmarks/5e-5b/README.md)） |
 | 5E-5C | `local_state` の上限の分離、安全上限と処理予算（計画ハッシュ v7、通常承認 v5） | 完了（承認済み。§6.15、[記録](benchmarks/5e-5c/README.md)） |
-| 5E-5D | 観測の矛盾の原因の表示（判定の範囲は変えない） | 未着手 |
+| 5E-5D | 観測の矛盾の原因の表示（判定の範囲は変えない） | 実装済み・レビュー待ち（設計 §19、[CLI の文書](TODOIST-SYNC-CLI.md#観測の矛盾の原因detail_conflicts)） |
 | 5E-5E | 5E-2・5E-3 の条件での再測定と全回帰。Ubuntu・macOS の検証は 5E-5E〜5F で行う | 未着手 |
 | 5E-6 | 自動同期の正式な間隔の決定（5 分は暫定） | 未着手 |
 

@@ -631,7 +631,7 @@ v4 に上げても大丈夫な根拠 [コード確認]:
   - 送信直前の再観測も同じく非原子的なので、局所化による不足を補えない。
 - 第 2 版の休止は、この結論と矛盾しない。`detail_conflict` が意味を持つ Capture（完了の送信や再送があり得る Capture）では休止を無効にし、v5 と同じ範囲で矛盾を検出する（§3.8）。
 - 同じ Capture の中で読み直して矛盾を消す仕様にはしない。
-- 5E-5D では、`detail_conflict` の原因になったタスク ID と矛盾の種類を出力に加える。判定は変えない。
+- 5E-5D では、`detail_conflict` の原因になったタスク ID と矛盾の種類を出力に加える。判定は変えない。（実施済み、§19）
 
 ## 9. 自動同期と Capture の扱い
 
@@ -916,3 +916,56 @@ A の 16 シナリオ（と、C・F で休止が有効な周期）では、次�
 - 予算は 1 回の適用の件数を制限するだけで、周期を通じた累積の上限ではない。定期実行での累積の制限と無人の承認は Phase 4 で扱う。
 - 予算を使うと周期が増え、完了の候補が残る周期は休止が無効なので、要求の合計は増える。
 - 旧版に戻すと、延期していた候補は旧版の最初の計画で一度に実行される（安全上限の内側）。
+
+## 19. 5E-5D の実装記録（2026-12-02）
+
+§8 に沿って、`detail_conflict` の原因になったタスク ID と矛盾の種類を、`--dry-run` と適用結果に加えた。診断情報だけで、判定・保護範囲・要求数・計画ハッシュ v7・通常承認 v5・復旧承認 v2・StateStore schema v2 は変えていない。仕様と出力例は [CLI の文書](TODOIST-SYNC-CLI.md#観測の矛盾の原因detail_conflicts)。
+
+### 現行の矛盾判定（コードからの整理）
+
+`detail_conflict`（Capture 全体の矛盾）を立てる条件は `ActiveHierarchy::contradicts_active` の 1 か所だけである。個別 GET を行った全紐付けのどれか 1 つでも当てはまれば、その Capture の全紐付けの子が `Children::Unknown` になる。呼び出し元は 3 か所で、いずれも同じ関数を使う。
+
+| 呼び出し元 | 用途 |
+| --- | --- |
+| `integrated.rs` の `bound_todoist_reads` | 子の観測を `Unknown` にする（保護範囲） |
+| `execution/preview.rs`（隔離の `rooted` の判定） | 矛盾があれば階層が確かでないものとして隔離に渡す |
+| `execution/full_observation.rs` | 全件確認の `conflict` の区分 |
+
+条件と、5E-5D で付けた `kind`（上から順に判定し、最初に当てはまるものを 1 つ出す）:
+
+| 一覧 | 個別 GET | `kind` |
+| --- | --- | --- |
+| あり | 成功、タスクなし | `listed_without_task` |
+| あり | 成功、削除済み | `listed_but_deleted` |
+| あり | 成功、完了（`checked` または `completed_at`） | `listed_but_completed` |
+| あり | 成功、未完了だが ID・ユーザー・プロジェクト・親・セクション・繰り返し、または一覧の行の状態が合わない（`active_agrees`） | `listed_attributes_differ` |
+| あり | 404 | `listed_but_not_found` |
+| あり | 別のリソース・対象外（`UnexpectedResource`） | `listed_unexpected_resource` |
+| なし | 成功、アクティブ | `unlisted_but_active` |
+| なし | 完了・削除・タスクなし・404・その他 | 矛盾ではない（`kind` なし） |
+| あり | 429・認証失敗などの失敗 | 矛盾ではない（Capture が打ち切られる） |
+
+これ以外に、`detail_conflict` を立てずにタスク単独の観測を `TodoistCurrent::Conflict` にする条件が 2 つある（`bound_todoist_reads`）。一覧と個別 GET のタイトル・説明・期限・優先度・ラベルの不一致（`metadata_agrees`）と、確認済みの移動のあるタスクを個別 GET で読めた場合である。どちらも Capture 全体には及ばないので、今回の診断の対象にしていない。全件確認の `conflict` の区分には、Notion の状態の矛盾と上の個別の `Conflict` も含まれる。
+
+### 実装
+
+- `hierarchy.rs`: `DetailConflictKind`（7 種）と `ActiveHierarchy::contradiction`。`contradicts_active` は `contradiction(..).is_some()` にした。判定は 1 か所に集約され、診断が判定からずれない。
+- `preview.rs`: `DetailConflict { task_id, kind }`。`Capture::read` が、計画の作成に使うのと同じ個別 GET の結果から、タスク ID の昇順（`BTreeMap`）で 1 タスク 1 件を作る。追加の要求はない。`IntegratedPreview::detail_conflicts` に持つ。
+- `execution.rs`: `IntegratedApplyReport::detail_conflicts`。`RunLatch` がすべての確認の分を `BTreeSet` に集め、適用の終了時に報告へ移す（早期の失敗でも、そこまでの確認の分は残る）。
+- `cli/todoist.rs`: `--dry-run` と適用結果に `detail_conflicts`。
+
+### 計画ハッシュ・承認への影響
+
+`IntegratedPlanHash::from_payload` の入力は、`plan.entries` などを並べたタプルで、`IntegratedPreview` 全体ではない。`detail_conflicts` はそのタプルに入れていない。`IntegratedEntry`・`IntegratedPlan` にも加えていないので、ハッシュの直列化は変わらない。版（v7・v5・v2・schema v2）は変更していない。実行ごとに変わる値（データベースのパスと更新時刻）がハッシュに入るので、変更の前後でハッシュの文字列そのものは比べられない。直列化の対象に入っていないことを、コードで確認した。
+
+### 診断情報の集約（最終レビューで確定）
+
+- 単位: `(task_id, kind)`。`BTreeSet` に入れるので、重複なし、`task_id`、`kind` の順で決定的に並ぶ。1 回の確認の中では 1 タスク 1 件、複数の確認にわたれば同じタスクで種類ごとに 1 件。
+- 範囲: `apply_integrated_reviewed` の中の確認（開始時の確認と、書き込み・復旧・基準更新の直前の再確認）。CLI が適用の前に行う、Writer の要否を調べるプレビューの確認は含まない。確認の位置は出さない。
+- 途中の失敗: `RunLatch` は適用の外で持つので、早期の失敗（429 など）の後も、失敗した確認より前の確認の分は残る。失敗した確認は計画を作らず、その分は出ない。診断のための追加の要求・再試行・処理の変更はない。
+- 全件確認には `kind` を加えない。
+
+### 設計との差
+
+- 設計は「出力に加える」だけで、適用の途中の扱いを定めていない。適用では、すべての確認の矛盾をまとめて出す（どの確認で見つけたかは出さない）。
+- 全件確認の出力には加えていない（束縛ごとの `conflict` の区分は従来どおり）。
