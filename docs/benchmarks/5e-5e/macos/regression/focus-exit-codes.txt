@@ -1,0 +1,25 @@
+== server-tests start 12:44:08
+== server-tests exit=0 end 12:44:38
+== deadline start 12:44:38
+== deadline exit=0 end 12:45:37
+== bench-integrated start 12:45:37
+== bench-integrated exit=0 end 12:46:33
+== lock-lib-1 start 12:46:33
+== lock-lib-1 exit=0 end 12:46:44
+== lock-cli-1 start 12:46:44
+== lock-cli-1 exit=0 end 12:46:47
+== lock-bin-1 start 12:46:47
+== lock-bin-1 exit=0 end 12:46:54
+== lock-lib-2 start 12:46:55
+== lock-lib-2 exit=0 end 12:47:09
+== lock-cli-2 start 12:47:09
+== lock-cli-2 exit=0 end 12:47:10
+== lock-bin-2 start 12:47:10
+== lock-bin-2 exit=0 end 12:47:16
+== lock-lib-3 start 12:47:17
+== lock-lib-3 exit=0 end 12:47:30
+== lock-cli-3 start 12:47:30
+== lock-cli-3 exit=0 end 12:47:32
+== lock-bin-3 start 12:47:32
+== lock-bin-3 exit=0 end 12:47:37
+ALLDONE

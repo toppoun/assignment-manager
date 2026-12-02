@@ -152,3 +152,17 @@ python3 -m unittest discover -s tests -p 'test_recurring_runner.py' -v
 - 4.2 の同機器の変更前後で、要求が減る条件が短縮し、変わらない条件が同等。
 - 4.3・4.4 の障害・予算が Windows と同じ周期数・書き込み数で、ハーネスの安全検査に失敗がない。
 - 結果は新しい記録（`docs/benchmarks/5e-5e/macos/`、`ubuntu/`）にまとめ、Windows の記録は変更しない。
+
+## 7. macOS の結果を踏まえた Ubuntu の引き継ぎ（5E-5E-3 の後）
+
+macOS の結果は [macos/README.md](macos/README.md)。Ubuntu では次を確認する（Ubuntu には、利用者の指示を受けてから接続する）。
+
+1. **`flock`・子プロセス・FD 継承**: §3 の 1・2。macOS では `--test-threads=4` ×3 回で `Busy` 0 件だが、`FD_CLOEXEC` を直接検査する試験はない（観測のみ）。Ubuntu でも同じ反復をし、直接観測が可能か検討する（`/proc/<pid>/fd` が使える）。
+2. **非 Windows の合成サーバー経路と EINVAL 対応**: `bench/server.rs` の `set_read_timeout` は `InvalidInput`（macOS の `EINVAL`）だけを許容し、それ以外は panic する。Linux で `deadline_tests`・`server_tests` を数回実行し、panic が出ないこと、**この分岐が使われたか**（使われなければ Linux では不要）を確認する。
+3. **ピークメモリ**: macOS は `bench_run` が値を出した（異常サンプル 0）。Linux の測定方法（`/proc` など）で値が出ること、列の意味が Windows・macOS と同じことを確認する。
+4. **全件確認の期限と要求予算**: `deadline_tests`（60 ケース＋待機 4 ケース）。macOS の最長は 1.208 秒、Windows は 1.22 秒。実測と許容幅（期限＋6 秒）を区別して報告する。
+5. **要求数の比較**: §4.1（48 条件、`--cross-platform`、差 0 が目安）。Windows・macOS と同じ基準 CSV。
+6. **同一機器の変更前後**: §4.2。**AC 電源・他の作業なし**で、変更前後を交互に 2 往復する（macOS はバッテリー駆動・メモリ圧下だった）。
+7. **障害・処理予算**: 完了 100 件の `base`・`observed`。比較は `macos/platform_fault_compare.py`（Windows の行と全カウントを照合。`nobudget-*` は名前と件数を固定して別ファイルへ）、`compare_faults.py --completed 100`、`budget_compare.py --completed 100`（`budget_compare.py` へ渡す JSONL は 1 本。`nobudget-` 専用の実行を重ねて渡すと「二重に測定」で失敗する）。入力検査の自己試験: `macos/script_selftest.py`。
+8. **件数の差**: Windows・macOS とも `cargo test -- --list` の一覧を保存し、OS ごとの差を `cfg` と突き合わせる（macOS の一覧: `macos/regression/test-list-macos-*.txt`。Windows の一覧は未保存で、macOS との 1 件単位の照合は未了）。
+9. **macOS で未検証の項目（Ubuntu でも別途必要）**: 1,000 件の障害・処理予算、20 回の全 59 条件、ストレス 11 条件、遅延（往復 50〜300 ms）、Python ランナーの Notion 429・`RequestBlocked` の分類、実際の LaunchAgent・`launchctl`・通知・Keychain、実 API。Ubuntu に定期実行の仕組みを持ち込む場合は別工程。
