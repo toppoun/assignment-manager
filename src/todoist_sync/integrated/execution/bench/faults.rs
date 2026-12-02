@@ -16,6 +16,8 @@ use std::io::Write as _;
 
 use serde::Serialize;
 
+use crate::todoist_sync::integrated::ProcessingBudget;
+
 use super::data::synthetic_id;
 use super::server::World;
 use super::*;
@@ -738,6 +740,47 @@ fn create_over_limit_resolved(k: usize) -> Session {
 }
 
 // ---------------------------------------------------------------------------
+// Processing budgets (5E-5C). The safety limits admit every candidate, as
+// after a reviewed configuration change; the budget spreads them over cycles.
+
+pub(super) fn budgeted(name: &str, spec: Spec) -> Session {
+    let mut session = Session::new(name, spec);
+    session.settle(CYCLES + 20);
+    session
+}
+
+/// A budgeted apply where something happens after its first write.
+fn budget_interrupted(name: &str, k: usize, fault: impl FnOnce(&Session) -> Fault) -> Session {
+    let spec = Spec {
+        update: 4,
+        budget: ProcessingBudget {
+            update: Some(2),
+            create: Some(1),
+            to_todoist: Some(1),
+            to_notion: Some(1),
+        },
+        ..base(k)
+    };
+    let mut session = Session::new(name, spec);
+    session.server.set_faults(vec![fault(&session)]);
+    let (preview, hash) = session.dry_run();
+    assert!(preview.phase_is("new_writes"), "{name}");
+    session.apply(&hash.unwrap());
+    session.next_cycle();
+    session.server.set_faults(Vec::new());
+    session.settle(CYCLES + 4);
+    session
+}
+
+/// The second remote write of a budgeted apply, counted over both services.
+fn second_write(endpoint: &str) -> Fault {
+    Fault {
+        after_write: true,
+        ..fault(endpoint, 0, 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Contradicting observations (§13)
 
 /// The GET of a Todoist completion candidate contradicts the active list.
@@ -948,6 +991,104 @@ pub(super) fn scenarios() -> Vec<(&'static str, usize, Scenario)> {
                 ..base(k)
             };
             over_limit("semester-start", spec)
+        }),
+        ("budget-over-limit", usize::MAX, |k| {
+            let spec = Spec {
+                create: 60,
+                limit_create: Some(20),
+                budget: ProcessingBudget {
+                    create: Some(20),
+                    ..ProcessingBudget::default()
+                },
+                ..base(k)
+            };
+            over_limit("budget-over-limit", spec)
+        }),
+        ("budget-semester-start", usize::MAX, |k| {
+            let spec = Spec {
+                create: 60,
+                budget: ProcessingBudget {
+                    create: Some(20),
+                    ..ProcessingBudget::default()
+                },
+                ..base(k)
+            };
+            budgeted("budget-semester-start", spec)
+        }),
+        ("budget-update-8", usize::MAX, |k| {
+            let spec = Spec {
+                update: 8,
+                budget: ProcessingBudget {
+                    update: Some(3),
+                    ..ProcessingBudget::default()
+                },
+                ..base(k)
+            };
+            budgeted("budget-update-8", spec)
+        }),
+        ("budget-complete-6", usize::MAX, |k| {
+            let spec = Spec {
+                complete_todoist: 6,
+                budget: ProcessingBudget {
+                    to_todoist: Some(2),
+                    ..ProcessingBudget::default()
+                },
+                ..base(k)
+            };
+            budgeted("budget-complete-6", spec)
+        }),
+        ("budget-mix", usize::MAX, |k| {
+            let spec = Spec {
+                create: 3,
+                update: 3,
+                complete_todoist: 3,
+                complete_notion: 2,
+                budget: ProcessingBudget {
+                    create: Some(1),
+                    update: Some(1),
+                    to_todoist: Some(1),
+                    to_notion: Some(1),
+                },
+                ..base(k)
+            };
+            budgeted("budget-mix", spec)
+        }),
+        ("budget-revocation-and-update", usize::MAX, |k| {
+            let spec = Spec {
+                label_revocations: 2,
+                update: 3,
+                budget: ProcessingBudget {
+                    update: Some(2),
+                    ..ProcessingBudget::default()
+                },
+                ..base(k)
+            };
+            budgeted("budget-revocation-and-update", spec)
+        }),
+        ("budget-external-change", usize::MAX, |k| {
+            budget_interrupted("budget-external-change", k, |session| {
+                // The deferred one of the two Todoist completions.
+                let id = task_id(&session.spec, Group::CompleteTodoist, 1);
+                let mut detail = session.task(&id);
+                detail["content"] = json!("外部で変更");
+                Fault {
+                    after_write: true,
+                    body: Some(detail),
+                    ..get_fault(Some(format!("/tasks/{id}")), 200, 1)
+                }
+            })
+        }),
+        ("budget-429-mid-apply", usize::MAX, |k| {
+            budget_interrupted("budget-429-mid-apply", k, |_| Fault {
+                after_write: true,
+                retry_after: Some(0),
+                ..fault(server::TODOIST_LIST, 429, ATTEMPTS)
+            })
+        }),
+        ("budget-write-lost", usize::MAX, |k| {
+            budget_interrupted("budget-write-lost", k, |_| {
+                second_write(server::TODOIST_COMMANDS)
+            })
         }),
         ("contradiction-once", usize::MAX, |k| {
             contradiction("contradiction-once", k, 1)

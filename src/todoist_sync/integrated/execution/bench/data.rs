@@ -55,6 +55,8 @@ pub(super) struct Spec {
     pub(super) limit_complete_notion: Option<usize>,
     pub(super) to_todoist: bool,
     pub(super) to_notion: bool,
+    /// Processing budgets of new writes (5E-5C). Unset by default.
+    pub(super) budget: crate::todoist_sync::integrated::ProcessingBudget,
     /// Largest number of dry-run (and apply) rounds in one sample.
     pub(super) max_cycles: usize,
     /// Also apply when the first dry-run already has nothing to do.
@@ -96,6 +98,7 @@ impl Default for Spec {
             limit_complete_notion: None,
             to_todoist: true,
             to_notion: true,
+            budget: Default::default(),
             max_cycles: 3,
             apply_unchanged: false,
             measure_status: false,

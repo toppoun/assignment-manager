@@ -155,6 +155,7 @@ pub(super) fn run_child() {
                     notion_completion_target: writer.as_ref().map(NotionCompletionWriter::target),
                     directions: request.directions,
                 }),
+                budget: Default::default(),
             };
             match action {
                 Action::Preview => match preview_integrated(input) {

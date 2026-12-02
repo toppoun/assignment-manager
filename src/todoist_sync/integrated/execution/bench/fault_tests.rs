@@ -434,14 +434,11 @@ fn a_label_removed_every_cycle_defers_all_other_work() {
 
 // --- Change limits ------------------------------------------------------------
 
+/// Since 5E-5C the local stage of `revocation-and-update-limit` runs within its
+/// own limit, so that scenario is checked in `budget_tests`.
 #[test]
 fn an_exceeded_limit_stops_everything_in_every_cycle() {
-    for name in [
-        "update-over-limit",
-        "complete-over-limit",
-        "revocation-and-update-limit",
-        "semester-start",
-    ] {
+    for name in ["update-over-limit", "complete-over-limit", "semester-start"] {
         let session = run(name);
         assert_eq!(session.cycle, 3);
         for record in &session.records {

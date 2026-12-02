@@ -16,7 +16,7 @@ use crate::{
         },
         integrated::{
             Agreement, Dormancy, DormancyInput, IntegratedLimits, IntegratedPlanInput,
-            ObservationMode, TodoistDetailObservation, evaluate_dormancy, plan_observed,
+            ObservationMode, TodoistDetailObservation, defer, evaluate_dormancy, plan_observed,
         },
         plan::exceeded_limits,
         recovery,
@@ -28,9 +28,9 @@ use crate::{
 
 use super::*;
 
-const HASH_VERSION: &str = "todoist-integrated-v6";
-/// Only recognized so that it can be refused by name; it is never accepted.
-const SUPERSEDED_HASH_VERSION: &str = "todoist-integrated-v5";
+const HASH_VERSION: &str = "todoist-integrated-v7";
+/// Only recognized so that they can be refused by name; never accepted.
+const SUPERSEDED_HASH_VERSIONS: [&str; 2] = ["todoist-integrated-v5", "todoist-integrated-v6"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegratedPlanHash(String);
@@ -40,9 +40,11 @@ impl IntegratedPlanHash {
         Self::has_shape(value, HASH_VERSION).then(|| Self(value.into()))
     }
 
-    /// A hash of the previous plan version, which cannot be approved anymore.
+    /// A hash of a previous plan version, which cannot be approved anymore.
     pub fn is_superseded(value: &str) -> bool {
-        Self::has_shape(value, SUPERSEDED_HASH_VERSION)
+        SUPERSEDED_HASH_VERSIONS
+            .iter()
+            .any(|version| Self::has_shape(value, version))
     }
 
     fn has_shape(value: &str, expected: &str) -> bool {
@@ -117,6 +119,13 @@ pub(super) enum RecoveryPriority {
     Replay,
 }
 
+/// More owned-label revocations than the `update` safety limit admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ExceededRevocationLimit {
+    pub planned: usize,
+    pub limit: usize,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Revocation {
     pub page_id: String,
@@ -160,9 +169,15 @@ impl Capture {
         input: IntegratedApplyInput<'_>,
         store: &StateStore,
         now: &impl Fn() -> DateTime<Utc>,
-        // An earlier capture of this apply observed every binding.
-        pinned: bool,
+        pins: Pins<'_>,
     ) -> Result<Self, IntegratedBlock> {
+        let limits = IntegratedLimits {
+            metadata: input.metadata.limits,
+            completion: input.completion_limits,
+        };
+        if !input.budget.is_valid(limits) {
+            return Err(IntegratedBlock::InvalidSettings);
+        }
         let local = store
             .integrated_plan_state()
             .map_err(IntegratedBlock::State)?;
@@ -190,7 +205,7 @@ impl Capture {
             &shared,
             &preliminary,
             ObservationMode::Normal,
-            pinned,
+            pins.observe_all,
         );
         let dormant = if dormancy.enabled {
             eligible
@@ -335,6 +350,18 @@ impl Capture {
         } else {
             IntegratedPhase::Unchanged
         };
+        // The budget chooses among new writes that the safety limits admitted,
+        // which were counted above over every candidate. A later capture of an
+        // apply keeps the first selection, whatever phase it would take alone.
+        if pins.selection.is_some() || (phase == IntegratedPhase::NewWrites && plan.within_limits())
+        {
+            defer(&mut plan, input.budget, pins.selection);
+        }
+        let exceeded_revocation_limit = (label_revocations.len() > plan.limits.metadata.update)
+            .then_some(ExceededRevocationLimit {
+                planned: label_revocations.len(),
+                limit: plan.limits.metadata.update,
+            });
         let required_scopes = match phase {
             IntegratedPhase::Recovery => plan
                 .entries
@@ -405,7 +432,10 @@ impl Capture {
                 &isolation,
                 protected_state.as_ref().map(IntegratedPlanHash::as_str),
             ),
-            (ObservationMode::Normal, plan.dormancy.enabled),
+            (
+                (ObservationMode::Normal, plan.dormancy.enabled),
+                (&input.budget, &exceeded_revocation_limit),
+            ),
         ))?;
         Ok(Self {
             identity,
@@ -420,6 +450,8 @@ impl Capture {
                 recovery_metadata_limits,
                 recovery_completion_limits,
                 label_revocations,
+                exceeded_revocation_limit,
+                budget: input.budget,
             },
             active_ids,
             protected_state,

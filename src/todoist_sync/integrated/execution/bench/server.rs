@@ -108,7 +108,13 @@ struct Shared {
     wrote: bool,
     failed: Option<String>,
     log: Vec<Entry>,
+    /// An outside change made, under the same lock, right after the next
+    /// applied remote write: deterministically between two captures.
+    after_write: Option<WorldChange>,
 }
+
+/// A change of the synthetic remote state, made by the server itself.
+type WorldChange = Box<dyn FnOnce(&mut World) + Send>;
 
 pub(super) struct Server {
     pub(super) address: std::net::SocketAddr,
@@ -205,6 +211,11 @@ impl Server {
     /// Change the remote state behind the client's back.
     pub(super) fn edit(&self, change: impl FnOnce(&mut World)) {
         change(&mut self.shared.lock().unwrap().world);
+    }
+
+    /// Change the remote state right after the next applied remote write.
+    pub(super) fn edit_after_next_write(&self, change: impl FnOnce(&mut World) + Send + 'static) {
+        self.shared.lock().unwrap().after_write = Some(Box::new(change));
     }
 
     pub(super) fn set_faults(&self, faults: Vec<Fault>) {
@@ -368,6 +379,12 @@ fn handle(
                 &mut applied,
                 &mut duplicate,
             );
+            if mutating
+                && applied
+                && let Some(change) = state.after_write.take()
+            {
+                change(&mut state.world);
+            }
         }
         let (status, headers, body, hold) = match fault {
             Some(fault) => (

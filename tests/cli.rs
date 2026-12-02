@@ -1268,7 +1268,7 @@ fn todoist_restore_stop_is_enforced_by_new_cli_processes() {
     let stop = state_dir.join("todoist-restore-stop.v1.json");
     let content = fs::read(&database).unwrap();
     let record = fs::read(&stop).unwrap();
-    let current = format!("todoist-integrated-v6:{}", "0".repeat(64));
+    let current = format!("todoist-integrated-v7:{}", "0".repeat(64));
     for args in [
         &["--apply", "--expect-plan-hash", &current][..],
         &["--recover", "--expect-plan-hash", &current],
@@ -1281,12 +1281,14 @@ fn todoist_restore_stop_is_enforced_by_new_cli_processes() {
         assert_eq!(code, Some(2), "{args:?}: {out}");
         assert_eq!(out["error"], "restore_pending");
     }
-    let superseded = format!("todoist-integrated-v5:{}", "0".repeat(64));
-    for operation in ["--apply", "--recover"] {
-        let (code, out) = execute(&[operation, "--expect-plan-hash", &superseded]);
-        assert_eq!(code, Some(2), "{out}");
-        assert_eq!(out["error"], "plan_hash_version_unsupported");
-        assert_eq!(out["status"], "blocked");
+    for version in ["v5", "v6"] {
+        let superseded = format!("todoist-integrated-{version}:{}", "0".repeat(64));
+        for operation in ["--apply", "--recover"] {
+            let (code, out) = execute(&[operation, "--expect-plan-hash", &superseded]);
+            assert_eq!(code, Some(2), "{out}");
+            assert_eq!(out["error"], "plan_hash_version_unsupported");
+            assert_eq!(out["status"], "blocked");
+        }
     }
     assert_eq!(execute(&["--disable-writes"]).0, Some(0));
     assert_eq!(fs::read(&stop).unwrap(), record);
@@ -1383,7 +1385,7 @@ fn todoist_cli_processes_are_refused_while_another_process_owns_the_writer() {
         )
     };
     let database = fs::read(directory.join(DATABASE_NAME)).unwrap();
-    let current = format!("todoist-integrated-v6:{}", "0".repeat(64));
+    let current = format!("todoist-integrated-v7:{}", "0".repeat(64));
     // Writer-side actions in a new CLI process stop at the lock before any
     // credential lookup or network access.
     for args in [

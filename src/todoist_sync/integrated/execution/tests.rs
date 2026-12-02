@@ -177,6 +177,7 @@ impl<'a> Fixture<'a> {
                     ..WriteDirections::default()
                 },
             }),
+            budget: Default::default(),
         });
         assert_eq!(notion.read_counts(), (counts.0 - self.patches, 0));
         notion_server.join().unwrap();

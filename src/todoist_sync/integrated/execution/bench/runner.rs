@@ -148,6 +148,7 @@ pub(super) fn with_input<T>(
         notion_writer: writer.as_ref(),
         safety: None,
         completion_limits: spec.completion_limits(),
+        budget: spec.budget,
         review_policy: Some(ReviewPolicy {
             reader_bot_id: BOT,
             notion_completion_target: writer.as_ref().map(NotionCompletionWriter::target),
@@ -190,6 +191,7 @@ fn perform(input: IntegratedApplyInput<'_>, op: &Op) -> Outcome {
                             "held"
                         }
                         IntegratedAction::Dormant => "dormant",
+                        IntegratedAction::Deferred(_) => "deferred",
                     };
                     *outcome.counts.entry(kind.into()).or_default() += 1;
                 }

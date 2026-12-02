@@ -101,7 +101,7 @@ impl Context {
             config.limits,
         )
         .map_err(|_| Failure::failed("approval_policy_invalid"))?;
-        let payload = serde_json::to_vec(&(
+        let common = (
             "todoist-cli-approval-v2",
             policy_version,
             API_VALIDATION_POLICY,
@@ -111,7 +111,14 @@ impl Context {
             &config.completion_writer,
             config.completion_limits,
             config.directions,
-        ))
+        );
+        // Budgets govern new writes only. Recovery contexts stay byte for byte
+        // what earlier builds saved, so their grants remain current.
+        let payload = if policy_version == RECOVERY_APPROVAL_POLICY_VERSION {
+            serde_json::to_vec(&common)
+        } else {
+            serde_json::to_vec(&(common, config.budget))
+        }
         .map_err(|_| Failure::failed("approval_policy_invalid"))?;
         let policy = digest(&SHA256, &payload)
             .as_ref()

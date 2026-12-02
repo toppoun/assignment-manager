@@ -529,7 +529,9 @@ pub(in crate::todoist_sync) fn observe_bounded(
                     | IntegratedAction::CompleteTodoist(_)
                     | IntegratedAction::CompleteNotion { .. }
                     | IntegratedAction::InitializeBaseline(_)
-                    | IntegratedAction::UpdateBaseline(_) => PendingSync,
+                    | IntegratedAction::UpdateBaseline(_)
+                    // Not reachable: the full observation applies no budget.
+                    | IntegratedAction::Deferred(_) => PendingSync,
                     IntegratedAction::Unchanged
                         if entry
                             .observed_managed_labels

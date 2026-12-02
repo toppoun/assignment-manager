@@ -165,7 +165,7 @@ fn removed_course_label_preview_changes_nothing_without_the_reviewed_approval() 
 
     let mut other = approve(&reviewed);
     other.hash =
-        IntegratedPlanHash::parse(&format!("todoist-integrated-v6:{}", "0".repeat(64))).unwrap();
+        IntegratedPlanHash::parse(&format!("todoist-integrated-v7:{}", "0".repeat(64))).unwrap();
     let report = session(
         &case,
         Some(COURSE_A),

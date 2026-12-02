@@ -88,6 +88,7 @@ fn with_input<T>(
             notion_completion_target: Some(writer.target()),
             directions: case.directions,
         }),
+        budget: Default::default(),
     })
 }
 

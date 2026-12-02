@@ -1,10 +1,10 @@
-//! Phase 3E-5E-5A: moving from plan v5 and write policy v3, and the CLI output
-//! of the full observation.
+//! Phase 3E-5E-5A and 5C: moving from plans v5 and v6 and write policies v3 and
+//! v4, and the CLI output of the full observation.
 
 use assignment_manager::todoist::{CommandOutcome, CommandResult};
 use assignment_manager::todoist_sync::{Change, UpdateFields, state::IntentState};
 
-use super::super::{WRITE_SCOPES, as_previous_policy};
+use super::super::{WRITE_SCOPES, as_policy, as_previous_policy};
 use super::*;
 
 #[test]
@@ -57,6 +57,25 @@ fn a_previous_grant_cannot_write_and_a_previous_intent_still_recovers() {
         (refused.status, refused.code, refused.exit),
         ("blocked", "plan_hash_version_unsupported", 2)
     );
+    assert_eq!(fs::read(database(&config)).unwrap(), before);
+    assert_eq!(bridge.remote.lock().unwrap().commands.len(), 1);
+
+    // A grant of the 5E-5A/5B policy (v4) cannot write either.
+    as_policy(&config, &WRITE_SCOPES[..1], "integrated-sync-v4");
+    let review = plan();
+    assert_eq!(review["approvals"]["metadata_write"], "stale");
+    assert_eq!(
+        review["budget"],
+        json!({"create":null,"update":null,"to_todoist":null,"to_notion":null})
+    );
+    assert_eq!(review["plan_counts"]["deferred"], 0);
+    assert_eq!(review["deferred"], json!([]));
+    assert_eq!(review["revocation_limit_error"], Value::Null);
+    let hash = IntegratedPlanHash::parse(review["plan_hash"].as_str().unwrap()).unwrap();
+    assert!(hash.as_str().starts_with("todoist-integrated-v7:"));
+    let (exit, report) = run(Action::Apply(hash), &config, clients, no_prompt).unwrap();
+    assert_eq!(exit, 2);
+    assert_eq!(report["error"], "approval_stale");
     assert_eq!(fs::read(database(&config)).unwrap(), before);
     assert_eq!(bridge.remote.lock().unwrap().commands.len(), 1);
 
@@ -117,6 +136,76 @@ fn a_previous_grant_cannot_write_and_a_previous_intent_still_recovers() {
     assert_eq!(intent().state(), IntentState::Confirmed);
     assert_eq!(intent().command_json(), saved);
     assert_eq!(bridge.remote.lock().unwrap().commands.len(), 1);
+    bridge.finish();
+}
+
+/// 5E-5C: a budget change is a new approval context and a new plan. The
+/// recovery grant stays current, and nothing is written under the old grant.
+#[test]
+fn a_budget_change_requires_a_new_write_approval_and_hash() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("synthetic.json");
+    let config = settings(&path, &config_json());
+    let bridge = Bridge::start();
+    let clients = |config: &Settings| bridge.clients(config);
+    create_bound(&bridge, &config);
+    run(
+        Action::Enable(ApprovalScope::MetadataRecovery),
+        &config,
+        clients,
+        |_| true,
+    )
+    .unwrap();
+    bridge.remote.lock().unwrap().title = Some("予算の変更の後".into());
+    let plan = |config: &Settings| {
+        run(Action::DryRun { detail: false }, config, clients, no_prompt)
+            .unwrap()
+            .1
+    };
+    let before_budget = plan(&config);
+    assert_eq!(before_budget["can_apply"], true);
+
+    let mut json = config_json();
+    json["budget"] = json!({"update":1});
+    let budgeted = settings(&path, &json);
+    let review = plan(&budgeted);
+    assert_eq!(review["budget"]["update"], 1);
+    assert_eq!(review["approvals"]["metadata_write"], "stale");
+    assert_eq!(review["approvals"]["metadata_recovery"], "current");
+    assert_eq!(review["can_apply"], false);
+    assert_ne!(review["plan_hash"], before_budget["plan_hash"]);
+    let before = fs::read(database(&budgeted)).unwrap();
+    let commands = bridge.remote.lock().unwrap().commands.len();
+    // Neither the old hash nor the new one writes under the old grant.
+    for (hash, error) in [
+        (&before_budget["plan_hash"], "plan_hash_mismatch"),
+        (&review["plan_hash"], "approval_stale"),
+    ] {
+        let hash = IntegratedPlanHash::parse(hash.as_str().unwrap()).unwrap();
+        let (exit, report) = run(Action::Apply(hash), &budgeted, clients, no_prompt).unwrap();
+        assert_eq!(exit, 2, "{report}");
+        assert_eq!(report["error"], error, "{report}");
+    }
+    assert_eq!(fs::read(database(&budgeted)).unwrap(), before);
+    assert_eq!(bridge.remote.lock().unwrap().commands.len(), commands);
+
+    run(
+        Action::Enable(ApprovalScope::MetadataWrite),
+        &budgeted,
+        clients,
+        |_| true,
+    )
+    .unwrap();
+    let review = plan(&budgeted);
+    assert_eq!(review["can_apply"], true);
+    assert_eq!(review["plan_counts"]["update"], 1);
+    assert_eq!(review["plan_counts"]["deferred"], 0);
+    let hash = IntegratedPlanHash::parse(review["plan_hash"].as_str().unwrap()).unwrap();
+    let (exit, report) = run(Action::Apply(hash), &budgeted, clients, no_prompt).unwrap();
+    assert_eq!(exit, 0, "{report}");
+    assert_eq!(report["counts"]["confirmed"], 1);
+    assert_eq!(report["counts"]["deferred"], 0);
     bridge.finish();
 }
 

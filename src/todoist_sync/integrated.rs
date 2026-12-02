@@ -30,12 +30,15 @@ use super::{
 
 pub mod execution;
 
+mod budget;
 mod dormancy;
 
+pub use budget::{BudgetKind, Deferral, DeferralReason, ProcessingBudget};
+pub(in crate::todoist_sync) use budget::{Selection, defer, selection};
 pub use dormancy::{Dormancy, DormancyBlocker, ObservationMode};
 pub(in crate::todoist_sync) use dormancy::{DormancyInput, evaluate_dormancy};
 
-pub const POLICY_VERSION: &str = "integrated-sync-v4";
+pub const POLICY_VERSION: &str = "integrated-sync-v5";
 pub const RECOVERY_APPROVAL_POLICY_VERSION: &str = "integrated-sync-v2";
 
 pub struct IntegratedPlanInput<'a> {
@@ -159,6 +162,9 @@ pub enum IntegratedAction {
     /// Not observed by this capture. Nothing may be written, agreed, owned or
     /// recovered because of it, and it does not report the remote as healthy.
     Dormant,
+    /// A candidate left out by the processing budget. It needs no approval,
+    /// is not executed, and only a later preview may choose it again.
+    Deferred(Deferral),
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
@@ -253,7 +259,8 @@ impl IntegratedAction {
             | Self::Unchanged
             | Self::Skipped(_)
             | Self::Held(_)
-            | Self::Dormant => return None,
+            | Self::Dormant
+            | Self::Deferred(_) => return None,
         })
     }
 }

@@ -7,7 +7,10 @@ use assignment_manager::{
     todoist_sync::{
         ChangeLimits, MappingSettings, SyncTarget,
         completion::CompletionLimits,
-        integrated::execution::{FullObservationSettings, ReviewPolicy, WriteDirections},
+        integrated::{
+            IntegratedLimits, ProcessingBudget,
+            execution::{FullObservationSettings, ReviewPolicy, WriteDirections},
+        },
     },
 };
 use serde::Deserialize;
@@ -38,6 +41,9 @@ struct FileSettings {
     /// Not part of the approval context: the full observation never writes.
     #[serde(default)]
     full_observation: FullObservationSettings,
+    /// Part of the write approval context and of the plan hash.
+    #[serde(default)]
+    budget: ProcessingBudget,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +98,7 @@ pub(super) struct Settings {
     pub completion_limits: CompletionLimits,
     pub directions: WriteDirections,
     pub full_observation: FullObservationSettings,
+    pub budget: ProcessingBudget,
 }
 
 impl Settings {
@@ -104,6 +111,10 @@ impl Settings {
             serde_json::from_slice(bytes).map_err(|_| ConfigError::Invalid)?;
         if raw.notion.course_rules.is_some()
             || !raw.full_observation.is_valid()
+            || !raw.budget.is_valid(IntegratedLimits {
+                metadata: raw.limits,
+                completion: raw.completion_limits,
+            })
             || raw.state_directory.as_os_str().is_empty()
             || !valid_id(&raw.todoist_account_id)
             || !valid_id(&raw.todoist_project_id)
@@ -224,6 +235,7 @@ impl Settings {
             completion_limits: raw.completion_limits,
             directions: raw.directions,
             full_observation: raw.full_observation,
+            budget: raw.budget,
         })
     }
 

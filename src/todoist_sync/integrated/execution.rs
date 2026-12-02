@@ -13,7 +13,7 @@ use crate::notion::{NotionCompletionWriter, NotionError};
 
 use super::{
     ApprovalScope, IntegratedAction, IntegratedEntry, IntegratedPlan, IntegratedPlanError,
-    RecoveryOperation,
+    ProcessingBudget, RecoveryOperation, Selection,
 };
 use crate::todoist_sync::{
     PlanAction, PlanEntry,
@@ -35,7 +35,7 @@ pub use full_observation::{
 };
 pub use isolation::{Isolation, IsolationHold, IsolationStop};
 use preview::{Capture, RecoveryPriority};
-pub use preview::{IntegratedPlanHash, RecoveryDisposition, Revocation};
+pub use preview::{ExceededRevocationLimit, IntegratedPlanHash, RecoveryDisposition, Revocation};
 
 #[derive(Clone, Copy)]
 pub struct IntegratedApplyInput<'a> {
@@ -44,6 +44,8 @@ pub struct IntegratedApplyInput<'a> {
     pub safety: Option<&'a dyn CompletionSafetyVerifier>,
     pub completion_limits: CompletionLimits,
     pub review_policy: Option<ReviewPolicy<'a>>,
+    /// Applies to new writes only. The default leaves every kind unbudgeted.
+    pub budget: ProcessingBudget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -154,15 +156,32 @@ pub struct IntegratedPreview {
     pub recovery_metadata_limits: Vec<crate::todoist_sync::ExceededLimit>,
     pub recovery_completion_limits: Vec<crate::todoist_sync::completion::ExceededCompletionLimit>,
     pub label_revocations: Vec<Revocation>,
+    /// The local safety limit: revocations are counted against `update`.
+    pub exceeded_revocation_limit: Option<ExceededRevocationLimit>,
+    pub budget: ProcessingBudget,
 }
 
 impl IntegratedPreview {
+    /// The safety limits of the phase that would run. The local stage writes
+    /// nothing remote, so only its own revocations count there; remote
+    /// candidates over their limits still stop every new write.
     pub fn within_limits(&self) -> bool {
-        if self.phase == IntegratedPhase::Recovery {
-            self.recovery_metadata_limits.is_empty() && self.recovery_completion_limits.is_empty()
-        } else {
-            self.plan.within_limits()
+        match self.phase {
+            IntegratedPhase::Recovery => {
+                self.recovery_metadata_limits.is_empty()
+                    && self.recovery_completion_limits.is_empty()
+            }
+            IntegratedPhase::LocalState => self.exceeded_revocation_limit.is_none(),
+            IntegratedPhase::NewWrites | IntegratedPhase::Unchanged => self.plan.within_limits(),
         }
+    }
+
+    pub fn deferred(&self) -> usize {
+        self.plan
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.action, IntegratedAction::Deferred(_)))
+            .count()
     }
 
     pub fn selected_recovery_sends(&self) -> usize {
@@ -243,7 +262,7 @@ pub enum IntegratedBlock {
     OperationUnconfirmed,
     ApprovalDenied,
     NotionWriterMissing,
-    /// Full observation settings outside their ranges.
+    /// Full observation settings or a processing budget outside their ranges.
     InvalidSettings,
 }
 
@@ -262,6 +281,8 @@ pub enum IntegratedStatus {
     StateWriteFailed,
     /// The binding was not observed, which is neither unchanged nor confirmed.
     Dormant,
+    /// Left out by the processing budget: not approved and not executed.
+    Deferred,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
@@ -297,7 +318,7 @@ pub(in crate::todoist_sync) fn preview_at(
 ) -> Result<IntegratedPreview, IntegratedBlock> {
     let store = StateStore::open_read_only(input.metadata.state_directory, input.metadata.target)
         .map_err(IntegratedBlock::State)?;
-    Ok(Capture::read(input, &store, now, false)?.preview)
+    Ok(Capture::read(input, &store, now, Pins::default())?.preview)
 }
 
 pub fn apply_integrated(
@@ -340,8 +361,8 @@ fn apply_reviewed_at(
     let result = (|| {
         let writer = StateStore::open_writer(input.metadata.state_directory, input.metadata.target)
             .map_err(IntegratedBlock::State)?;
-        let first = Capture::read(input, writer.read(), now, false)?;
-        let mut latch = DormancyLatch::default();
+        let first = Capture::read(input, writer.read(), now, Pins::default())?;
+        let mut latch = RunLatch::default();
         latch.observe(&first);
         let preview = &first.preview;
         report.phase = Some(preview.phase);
@@ -372,6 +393,7 @@ fn apply_reviewed_at(
                         IntegratedStatus::Unchanged
                     }
                     IntegratedAction::Dormant => IntegratedStatus::Dormant,
+                    IntegratedAction::Deferred(_) => IntegratedStatus::Deferred,
                     _ => IntegratedStatus::NotExecuted,
                 };
                 let uuid = if let IntegratedAction::Recover(intent) = &entry.action {
@@ -433,6 +455,8 @@ fn apply_reviewed_at(
                 apply_local(input, &writer, &first, &mut report, &mut latch, now)
             }
             IntegratedPhase::NewWrites => {
+                // What is deferred needs another preview and review to run.
+                report.repreview_required |= preview.deferred() != 0;
                 apply_writes(input, &writer, &first, &mut report, &mut latch, now)
             }
             IntegratedPhase::Unchanged => Ok(()),
@@ -458,17 +482,36 @@ thread_local! {
     // Removes the latch, so that a test can show what it prevents.
     pub(in crate::todoist_sync) static UNLATCHED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    // Chooses afresh in every capture, so that a test can show what the pinned
+    // selection prevents.
+    pub(in crate::todoist_sync) static UNPINNED_SELECTION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
-/// Once one capture of an apply observes every binding, all later captures of
-/// that apply do too. Otherwise the run's own completion would make a binding
-/// dormant and stop the run as if something outside had changed.
+/// What later captures of one apply keep from its first capture.
+///
+/// Once one capture observes every binding, all later captures do too.
+/// Otherwise the run's own completion would make a binding dormant and stop
+/// the run as if something outside had changed.
+///
+/// The budget's selection is fixed for new writes: a later capture chooses only
+/// among the reviewed candidates, so neither a confirmed write nor an outside
+/// change brings in a candidate that was deferred.
 #[derive(Default)]
-struct DormancyLatch {
+struct RunLatch {
     pinned: bool,
+    selection: Option<Selection>,
 }
 
-impl DormancyLatch {
+/// Inputs of a capture that an earlier capture of the same apply decided.
+#[derive(Default, Clone, Copy)]
+pub(super) struct Pins<'a> {
+    /// An earlier capture observed every binding.
+    pub(super) observe_all: bool,
+    pub(super) selection: Option<&'a Selection>,
+}
+
+impl RunLatch {
     fn observe(&mut self, capture: &Capture) {
         self.pinned |= !capture.preview.plan.dormancy.enabled;
         #[cfg(test)]
@@ -483,7 +526,11 @@ impl DormancyLatch {
         writer: &StateWriter,
         now: &impl Fn() -> DateTime<Utc>,
     ) -> Result<Capture, IntegratedBlock> {
-        let capture = Capture::read(input, writer.read(), now, self.pinned)?;
+        let pins = Pins {
+            observe_all: self.pinned,
+            selection: self.selection.as_ref(),
+        };
+        let capture = Capture::read(input, writer.read(), now, pins)?;
         self.observe(&capture);
         Ok(capture)
     }
@@ -494,7 +541,7 @@ fn apply_local(
     writer: &StateWriter,
     capture: &Capture,
     report: &mut IntegratedApplyReport,
-    latch: &mut DormancyLatch,
+    latch: &mut RunLatch,
     now: &impl Fn() -> DateTime<Utc>,
 ) -> Result<(), IntegratedBlock> {
     let mut revocations = capture.preview.label_revocations.iter().peekable();
@@ -522,7 +569,7 @@ fn apply_local(
             let pending = |page: &str| !processed.contains(page);
             if !same_isolation(capture, fresh)
                 || capture.active_ids != fresh.active_ids
-                || !fresh.preview.within_limits()
+                || fresh.preview.exceeded_revocation_limit.is_some()
                 || (processed.is_empty() && fresh.preview.hash != capture.preview.hash)
                 || !capture
                     .preview
@@ -588,7 +635,7 @@ fn run_recovery(
     entry: &IntegratedEntry,
     capture: &Capture,
     report: &mut IntegratedOperationReport,
-    latch: &mut DormancyLatch,
+    latch: &mut RunLatch,
     now: &impl Fn() -> DateTime<Utc>,
 ) -> Result<(), IntegratedBlock> {
     let IntegratedAction::Recover(intent) = &entry.action else {
@@ -657,11 +704,18 @@ fn apply_writes(
     writer: &StateWriter,
     first: &Capture,
     report: &mut IntegratedApplyReport,
-    latch: &mut DormancyLatch,
+    latch: &mut RunLatch,
     now: &impl Fn() -> DateTime<Utc>,
 ) -> Result<(), IntegratedBlock> {
     let mut processed: BTreeMap<&str, CompletedWrite<'_>> = BTreeMap::new();
     let mut expected_active = first.active_ids.clone();
+    if input.budget.is_enabled() {
+        latch.selection = Some(super::selection(&first.preview.plan, input.budget));
+    }
+    #[cfg(test)]
+    if UNPINNED_SELECTION.get() {
+        latch.selection = None;
+    }
     for (entry, operation) in first
         .preview
         .plan
@@ -743,7 +797,8 @@ fn verify_remaining(
 ) -> Result<(), IntegratedBlock> {
     if !same_isolation(initial, fresh)
         || expected_active != &fresh.active_ids
-        || !fresh.preview.within_limits()
+        // The remote safety limits, whatever phase this capture alone would take.
+        || !fresh.preview.plan.within_limits()
         || !fresh.preview.label_revocations.is_empty()
     {
         return Err(IntegratedBlock::PlanChanged);

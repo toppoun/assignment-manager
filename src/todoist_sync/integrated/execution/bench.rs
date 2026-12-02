@@ -20,6 +20,8 @@ use crate::{
 
 use super::*;
 
+#[path = "bench/budget_tests.rs"]
+mod budget_tests;
 #[path = "bench/data.rs"]
 mod data;
 #[path = "bench/dormant_tests.rs"]

@@ -390,8 +390,10 @@ fn local_state_applies_with_one_capture_and_no_remote_write() {
     run.preview("new_writes");
 }
 
+/// Before 5E-5C the remote excess also stopped the revocation. Now the local
+/// stage is judged by its own limit, and only the new writes stop.
 #[test]
-fn exceeded_update_limit_also_blocks_the_label_revocation() {
+fn exceeded_update_limit_stops_new_writes_but_not_the_label_revocation() {
     let run = Run::new(Spec {
         courses: 1,
         unchanged: 1,
@@ -400,10 +402,17 @@ fn exceeded_update_limit_also_blocks_the_label_revocation() {
         limit_update: Some(2),
         ..spec()
     });
+    let (preview, _) = run.preview("local_state");
+    // The removed label is also an update candidate.
+    assert_eq!(preview.counts["update"], 3);
+    assert_eq!(preview.within_limits, Some(true));
+    let (applied, traffic) = run.apply(&preview);
+    assert_eq!(applied.block, None);
+    assert_eq!(applied.counts["labels_revoked"], 1);
+    assert_eq!((traffic.captures, traffic.writes_arrived), (1, 0));
     let before = fs::read(run.dataset.directory.path().join(DATABASE_NAME)).unwrap();
     for _ in 0..2 {
-        let (preview, _) = run.preview("local_state");
-        // The removed label is also an update candidate.
+        let (preview, _) = run.preview("new_writes");
         assert_eq!(preview.counts["update"], 3);
         assert_eq!(preview.within_limits, Some(false));
         let (applied, traffic) = run.apply(&preview);

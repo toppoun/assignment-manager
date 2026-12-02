@@ -387,6 +387,7 @@ impl Clients {
             safety: None,
             completion_limits: config.completion_limits,
             review_policy: Some(policy),
+            budget: config.budget,
         })
     }
 
@@ -640,6 +641,7 @@ fn run_action(
                     "bindings":summary.bindings,"pending":summary.pending(),"intents_by_state":summary.intents,
                     "write_approval":approvals[&ApprovalScope::MetadataWrite],"approvals":approvals,
                     "legacy_approval_ignored":approval::legacy_exists(config)?,"directions":config.directions,
+                    "budget":config.budget,
                     "completion_api_validation":API_VALIDATION_POLICY,
                 }),
             ))
@@ -835,7 +837,7 @@ fn confirm_writes(config: &Settings, scope: ApprovalScope) -> bool {
         return false;
     }
     eprintln!(
-        "Enable {:?} for Notion {} (Reader {}, Completion Writer {}) and Todoist {}/{}? Limits create {}, update {}, complete Todoist {}, complete Notion {}. Due clearing {}. Type ENABLE to confirm.",
+        "Enable {:?} for Notion {} (Reader {}, Completion Writer {}) and Todoist {}/{}? Limits create {}, update {}, complete Todoist {}, complete Notion {}. Budget {}. Due clearing {}. Type ENABLE to confirm.",
         scope,
         config.target.notion_data_source_id,
         config.reader_bot_id.as_deref().unwrap_or("unconfigured"),
@@ -849,6 +851,7 @@ fn confirm_writes(config: &Settings, scope: ApprovalScope) -> bool {
         config.limits.update,
         config.completion_limits.to_todoist,
         config.completion_limits.to_notion,
+        serde_json::to_string(&config.budget).unwrap_or_default(),
         if config.mapping.allow_due_clear {
             "allowed"
         } else {
@@ -884,10 +887,12 @@ fn preview_output(
         ("held", 0),
         ("held_fields", 0),
         ("dormant", 0),
+        ("deferred", 0),
     ]);
     let mut pending = BTreeMap::new();
     let mut baselines = BTreeMap::new();
     let mut held = Vec::new();
+    let mut deferred = Vec::new();
     for entry in &preview.plan.entries {
         let kind = match &entry.action {
             IntegratedAction::CreateTodoist(_) => "create",
@@ -907,6 +912,12 @@ fn preview_output(
                 "held"
             }
             IntegratedAction::Dormant => "dormant",
+            IntegratedAction::Deferred(deferral) => {
+                deferred.push(
+                    json!({"page_id":entry.page_id,"kind":deferral.kind,"reason":deferral.reason}),
+                );
+                "deferred"
+            }
         };
         *counts.entry(kind).or_insert(0) += 1;
         *counts.entry("held_fields").or_insert(0) += entry.held_fields.len();
@@ -935,6 +946,8 @@ fn preview_output(
         "remaining_capacity":preview.plan.project_capacity.saturating_sub(preview.plan.active_tasks),
         "metadata_limit_errors":preview.plan.exceeded_metadata_limits,
         "completion_limit_errors":preview.plan.exceeded_completion_limits,
+        "revocation_limit_error":preview.exceeded_revocation_limit,
+        "budget":preview.budget,"deferred":deferred,
         "recovery_metadata_limit_errors":preview.recovery_metadata_limits,
         "recovery_completion_limit_errors":preview.recovery_completion_limits,
         "required_approvals":preview.required_scopes,"missing_approvals":missing,"approvals":approvals,
@@ -1142,7 +1155,7 @@ fn apply_output(report: &IntegratedApplyReport, gate_error: Option<&Failure>) ->
                 "confirmed":confirmed,"baseline_confirmed":report.operations.iter().filter(|op| op.baseline_confirmed).count(),
                 "remote_succeeded":remote_succeeded,"rejected":count(Rejected),"unknown":unknown,
                 "recovered":if report.phase == Some(IntegratedPhase::Recovery) { confirmed } else { 0 },
-                "dormant":count(Dormant),
+                "dormant":count(Dormant),"deferred":count(Deferred),
                 "held":count(Held),"not_executed":count(NotExecuted),"readback_pending":count(ReadbackPending),
                 "pending":report.pending_by_state.values().sum::<usize>(),
                 "needs_review":count(Held) + count(ReadbackPending) + count(StateWriteFailed),

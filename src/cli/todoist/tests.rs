@@ -1,5 +1,7 @@
 use super::*;
 
+use assignment_manager::todoist_sync::integrated::ProcessingBudget;
+
 mod journal;
 #[cfg(feature = "synthetic-https-fixture")]
 mod loopback;
@@ -64,7 +66,7 @@ fn no_prompt(_: &Settings) -> bool {
 }
 
 fn hash() -> IntegratedPlanHash {
-    IntegratedPlanHash::parse(&format!("todoist-integrated-v6:{}", "00".repeat(32))).unwrap()
+    IntegratedPlanHash::parse(&format!("todoist-integrated-v7:{}", "00".repeat(32))).unwrap()
 }
 
 #[test]
@@ -157,18 +159,19 @@ fn cli_requires_config_and_rejects_legacy_hash_and_old_apply_spelling() {
     assert!(Action::parse(&["--dry-run", "--intent", READER]).is_none());
     let old = format!("todoist-integrated-v4:{}", "00".repeat(32));
     assert!(Action::parse(&["--recover", "--expect-plan-hash", &old]).is_none());
-    // The previous version is recognized only to be refused by name.
-    let superseded = format!("todoist-integrated-v5:{}", "00".repeat(32));
-    assert!(IntegratedPlanHash::parse(&superseded).is_none());
-    for operation in ["--apply", "--recover"] {
-        assert_eq!(
-            Action::parse(&[operation, "--expect-plan-hash", &superseded]),
-            Some(Action::UnsupportedPlanHash)
-        );
+    // The previous versions are recognized only to be refused by name.
+    for version in ["v5", "v6"] {
+        let superseded = format!("todoist-integrated-{version}:{}", "00".repeat(32));
+        assert!(IntegratedPlanHash::parse(&superseded).is_none());
+        for operation in ["--apply", "--recover"] {
+            assert_eq!(
+                Action::parse(&[operation, "--expect-plan-hash", &superseded]),
+                Some(Action::UnsupportedPlanHash)
+            );
+        }
+        let truncated = format!("todoist-integrated-{version}:00");
+        assert!(Action::parse(&["--apply", "--expect-plan-hash", &truncated]).is_none());
     }
-    assert!(
-        Action::parse(&["--apply", "--expect-plan-hash", "todoist-integrated-v5:00"]).is_none()
-    );
     assert_eq!(
         Action::parse(&["--full-observation"]),
         Some(Action::FullObservation { detail: false })
@@ -599,8 +602,8 @@ fn approvals_do_not_cover_changed_directions_limits_target_or_writer() {
     );
 }
 
-/// The grants an `integrated-sync-v3` build would have saved for this setup.
-fn as_previous_policy(config: &Settings, scopes: &[ApprovalScope]) {
+/// The approval context an earlier build computed: no budget in its payload.
+fn previous_context(config: &Settings, policy_version: &str) -> String {
     let metadata = apply::policy_fingerprint(
         &config.target,
         &config.notion,
@@ -611,7 +614,7 @@ fn as_previous_policy(config: &Settings, scopes: &[ApprovalScope]) {
     .unwrap();
     let payload = serde_json::to_vec(&(
         "todoist-cli-approval-v2",
-        "integrated-sync-v3",
+        policy_version,
         assignment_manager::todoist_sync::completion::API_VALIDATION_POLICY,
         metadata,
         &config.target,
@@ -621,11 +624,20 @@ fn as_previous_policy(config: &Settings, scopes: &[ApprovalScope]) {
         config.directions,
     ))
     .unwrap();
-    let digest: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &payload)
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &payload)
         .as_ref()
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect();
+        .collect()
+}
+
+/// The grants an `integrated-sync-v3` build would have saved for this setup.
+fn as_previous_policy(config: &Settings, scopes: &[ApprovalScope]) {
+    as_policy(config, scopes, "integrated-sync-v3");
+}
+
+fn as_policy(config: &Settings, scopes: &[ApprovalScope], policy_version: &str) {
+    let digest = previous_context(config, policy_version);
     let path = config.directory.join(approval::FILE_NAME);
     let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     for scope in scopes {
@@ -711,6 +723,118 @@ fn previous_write_grants_are_stale_and_removed_scope_by_scope() {
     {
         assert_eq!(status(scope), approval::ApprovalStatus::Current);
     }
+}
+
+/// Grants of the two previous write policies are stale. Recovery grants keep
+/// the exact context earlier builds saved, so they stay current.
+#[test]
+fn previous_write_policies_are_stale_and_recovery_contexts_are_unchanged() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
+    let directory = tempfile::tempdir().unwrap();
+    let config = settings(
+        &directory.path().join("synthetic.json"),
+        &with_completion(config_json()),
+    );
+    StateStore::initialize(&config.directory, &config.target).unwrap();
+    let writer = StateStore::open_writer(&config.directory, &config.target).unwrap();
+    for scope in approval::SCOPES {
+        approval::enable(&config, &writer, scope).unwrap();
+    }
+    drop(writer);
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(config.directory.join(approval::FILE_NAME)).unwrap())
+            .unwrap();
+    let recovery = previous_context(&config, "integrated-sync-v2");
+    for scope in [
+        "metadata_recovery",
+        "todoist_completion_recovery",
+        "notion_completion_recovery",
+    ] {
+        assert_eq!(
+            saved["grants"][scope]["context"]["policy"],
+            json!(recovery),
+            "{scope}"
+        );
+    }
+    // A write grant now also covers the budget, so it differs from v4's.
+    assert_ne!(
+        saved["grants"]["metadata_write"]["context"]["policy"],
+        json!(previous_context(&config, POLICY_VERSION))
+    );
+    for version in ["integrated-sync-v3", "integrated-sync-v4"] {
+        as_policy(&config, &WRITE_SCOPES, version);
+        let status = approval::status(&config).unwrap();
+        for scope in approval::SCOPES {
+            let expected = if scope.is_recovery() {
+                approval::ApprovalStatus::Current
+            } else {
+                approval::ApprovalStatus::Stale
+            };
+            assert_eq!(status[&scope], expected, "{version} {scope:?}");
+        }
+    }
+}
+
+#[test]
+fn budget_settings_have_bounds_and_belong_to_the_write_approval() {
+    let _os_locks = crate::cli::test_lock_scope::os_lock_scope();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("synthetic.json");
+    // Unset by default: every kind behaves as before.
+    assert_eq!(
+        settings(&path, &with_completion(config_json())).budget,
+        ProcessingBudget::default()
+    );
+    let parse = |value: Value| {
+        let mut json = with_completion(config_json());
+        json["budget"] = value;
+        Settings::parse(&path, &serde_json::to_vec(&json).unwrap())
+    };
+    // Limits are 2 for every kind in this configuration.
+    for name in ["create", "update", "to_todoist", "to_notion"] {
+        for value in [1, 2] {
+            assert!(parse(json!({name:value})).is_ok(), "{name} {value}");
+        }
+        for value in [json!(0), json!(3), json!(-1), json!(1.5), json!("1")] {
+            assert!(parse(json!({name:value})).is_err(), "{name} {value}");
+        }
+        assert!(parse(json!({name:null})).is_ok(), "{name} null");
+    }
+    assert!(parse(json!({"unknown":1})).is_err());
+    assert!(parse(json!({})).is_ok());
+    // A direction that is off has no limit, so no budget either.
+    let mut off = config_json();
+    off["budget"] = json!({"to_todoist":1});
+    assert!(Settings::parse(&path, &serde_json::to_vec(&off).unwrap()).is_err());
+
+    let original = settings(&path, &with_completion(config_json()));
+    StateStore::initialize(&original.directory, &original.target).unwrap();
+    let writer = StateStore::open_writer(&original.directory, &original.target).unwrap();
+    for scope in approval::SCOPES {
+        approval::enable(&original, &writer, scope).unwrap();
+    }
+    drop(writer);
+    for budget in [
+        json!({"update":1}),
+        json!({"create":2}),
+        json!({"to_notion":1}),
+    ] {
+        let changed = parse(budget.clone()).unwrap();
+        let status = approval::status(&changed).unwrap();
+        for scope in approval::SCOPES {
+            let expected = if scope.is_recovery() {
+                approval::ApprovalStatus::Current
+            } else {
+                approval::ApprovalStatus::Stale
+            };
+            assert_eq!(status[&scope], expected, "{budget} {scope:?}");
+        }
+    }
+    // The same budget again is the same approval context.
+    assert_eq!(
+        approval::authorized(&approval::status(&parse(json!({})).unwrap()).unwrap()).len(),
+        6
+    );
 }
 
 #[test]
