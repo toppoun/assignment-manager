@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 """Compare the fault scenarios of Phase 3E-5E-3 with a new run, side by side.
 
-    python compare_faults.py OUTPUT.csv BASE_5E3.csv NEW_BASE.csv [NEW_OBSERVED.csv]
+    python compare_faults.py [--completed 100[,1000]] OUTPUT.csv BASE_5E3.csv NEW_BASE.csv [NEW_OBSERVED.csv]
+
+`--completed LIST` names the completed counts that the run is expected to hold
+(default `100,1000`, the Windows run). A platform run of only 100 completed
+bindings passes `--completed 100`: the 5E-3 record is then reduced to those
+counts, **every scenario must still be measured at every named count**, and a
+row at any other count in NEW_BASE or NEW_OBSERVED is an error (nothing is
+dropped silently).
 
 All inputs are made by docs/benchmarks/5e-3/summarize_faults.py. BASE_5E3 is the
 5E-3 record (`fault-results.csv`), NEW_BASE the same condition run on the
@@ -89,9 +96,19 @@ def load(path):
     return rows
 
 
-def main(output, old_path, new_path, observed_path=None):
+def main(output, old_path, new_path, observed_path=None, completed_counts=COMPLETED):
     old, new, observed = load(old_path), load(new_path), load(observed_path)
+    if completed_counts != COMPLETED:
+        old = {k: v for k, v in old.items() if k[1] in completed_counts}
+    unexpected = sorted(
+        (k, label)
+        for label, rows_ in (("base", new), ("observed", observed))
+        for k in rows_
+        if k[1] not in completed_counts
+    )
     rows, problems = [], []
+    for key, label in unexpected:
+        problems.append(f"{key}: {label} row at a completed count that was not asked for")
     if observed_path and set(new) != set(observed):
         for key in sorted(set(new) ^ set(observed)):
             problems.append(f"{key}: only in {'base' if key in new else 'observed'}")
@@ -99,7 +116,7 @@ def main(output, old_path, new_path, observed_path=None):
         problems.append(f"{key}: in the 5E-3 record but missing from base")
     old_names = {k[0] for k in old}
     for scenario in sorted({k[0] for k in new}):
-        for completed in sorted(COMPLETED):
+        for completed in sorted(completed_counts):
             if (scenario, completed) not in new:
                 problems.append(f"{(scenario, completed)}: not measured")
         if scenario not in old_names and scenario not in NEW_SINCE_5E3:
@@ -145,6 +162,14 @@ def main(output, old_path, new_path, observed_path=None):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (4, 5):
+    args, counts = sys.argv[1:], COMPLETED
+    if args[:1] == ["--completed"]:
+        if len(args) < 2:
+            sys.exit(__doc__)
+        counts = set(args[1].split(","))
+        if not counts or not counts <= {"100", "1000", "5000"}:
+            sys.exit(f"--completed: unsupported {args[1]}")
+        args = args[2:]
+    if len(args) not in (3, 4):
         sys.exit(__doc__)
-    sys.exit(main(*sys.argv[1:]))
+    sys.exit(main(*args, completed_counts=counts))

@@ -276,6 +276,23 @@ fn label(method: &str, path: &str, commands: bool) -> &'static str {
     }
 }
 
+/// Set the read timeout of a served connection.
+///
+/// macOS refuses a socket option on a connection that the peer has already
+/// closed or reset (`EINVAL`, `InvalidInput`). That is not a failure of the
+/// server: nothing is dropped here, because the caller goes on to read, and the
+/// read of a dead connection ends the connection (or serves what was already
+/// received). Any other error, and a zero timeout (which `std` also reports as
+/// `InvalidInput`), still fails loudly.
+fn set_read_timeout(stream: &TcpStream, timeout: Duration) {
+    assert!(!timeout.is_zero(), "bench server: a zero read timeout");
+    match stream.set_read_timeout(Some(timeout)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+        Err(error) => panic!("bench server: set_read_timeout failed: {error}"),
+    }
+}
+
 /// Serve the requests of one connection in order until either side ends it.
 fn serve(shared: &Mutex<Shared>, stream: &TcpStream, done: &AtomicBool) {
     stream.set_nonblocking(false).unwrap();
@@ -285,7 +302,7 @@ fn serve(shared: &Mutex<Shared>, stream: &TcpStream, done: &AtomicBool) {
     let mut reader = BufReader::new(stream);
     loop {
         let idle = idle.unwrap_or(IDLE_TIMEOUT);
-        stream.set_read_timeout(Some(idle)).unwrap();
+        set_read_timeout(stream, idle);
         // Closed or reset by the client (also when its process dies), idle for
         // too long, or shut down by the server.
         if (reader.buffer().is_empty() && !wait_for_request(stream, done, idle))
@@ -293,7 +310,7 @@ fn serve(shared: &Mutex<Shared>, stream: &TcpStream, done: &AtomicBool) {
         {
             return;
         }
-        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        set_read_timeout(stream, REQUEST_TIMEOUT);
         let request = todoist_mock::Request::read_from(&mut reader);
         if !handle(shared, request, stream, done) {
             return;

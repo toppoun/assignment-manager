@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """Per-cycle record of the processing-budget scenarios, with and without budget.
 
-    python budget_compare.py OUTPUT_DIR FAULTS.jsonl [FAULTS.jsonl ...]
+    python budget_compare.py [--completed 100[,1000]] OUTPUT_DIR FAULTS.jsonl [FAULTS.jsonl ...]
+
+`--completed LIST` names the completed counts the run must hold (default
+`100,1000`, the Windows run; a platform run of 100 only passes `--completed
+100`). Every expected scenario must be present at every named count, and a
+`budget-*`/`nobudget-*` summary at any other count is an error (nothing is
+dropped silently).
 
 Inputs are written by the `bench_faults` test (several files are merged, and a
 scenario measured twice is an error). Writes two CSV files to OUTPUT_DIR, which
@@ -66,18 +72,21 @@ def read(paths):
     return steps, summaries
 
 
-def main(output, inputs):
+def main(output, inputs, completed_counts=COMPLETED):
     out = pathlib.Path(output)
     out.mkdir(parents=True)
     steps, summaries = read(inputs)
     problems, cycle_rows, total_rows = [], [], []
     for scenario in sorted(EXPECTED):
-        for completed in COMPLETED:
+        for completed in completed_counts:
             if (scenario, completed) not in summaries:
                 problems.append(f"{(scenario, completed)}: expected but missing")
     for key in sorted(summaries, key=lambda k: (int(k[1]), k[0])):
         scenario, completed = key
         if not scenario.startswith(("budget-", "nobudget-")):
+            continue
+        if completed not in completed_counts:
+            problems.append(f"{key}: measured at a completed count that was not asked for")
             continue
         records = steps[key]
         budget = BUDGETS.get(scenario, {})
@@ -160,6 +169,17 @@ def main(output, inputs):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
+    args, counts = sys.argv[1:], COMPLETED
+    if args[:1] == ["--completed"]:
+        if len(args) < 2:
+            sys.exit(__doc__)
+        try:
+            counts = tuple(int(n) for n in args[1].split(","))
+        except ValueError:
+            sys.exit(f"--completed: not a list of integers: {args[1]}")
+        if not counts or not set(counts) <= {100, 1000, 5000}:
+            sys.exit(f"--completed: unsupported {args[1]}")
+        args = args[2:]
+    if len(args) < 2:
         sys.exit(__doc__)
-    sys.exit(main(sys.argv[1], sys.argv[2:]))
+    sys.exit(main(args[0], args[1:], counts))
