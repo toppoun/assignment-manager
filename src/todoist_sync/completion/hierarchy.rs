@@ -10,6 +10,28 @@ use super::{Children, observation::active_agrees};
 /// The published nesting limit need not be known to bound ancestor reads.
 const MAX_ANCESTOR_READS: usize = 50;
 
+/// Which condition made an individual read contradict the active list. A
+/// diagnostic only: it carries no title, description, note or response body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailConflictKind {
+    /// Listed as active; the individual read has no task.
+    ListedWithoutTask,
+    /// Listed as active; the individual read says deleted.
+    ListedButDeleted,
+    /// Listed as active; the individual read says completed.
+    ListedButCompleted,
+    /// Listed as active; the individual read differs in identity, scope, parent,
+    /// section or recurrence.
+    ListedAttributesDiffer,
+    /// Listed as active; the individual read answered 404.
+    ListedButNotFound,
+    /// Listed as active; the individual read answered a foreign or inactive resource.
+    ListedUnexpectedResource,
+    /// Absent from the complete list; the individual read says active.
+    UnlistedButActive,
+}
+
 pub(in crate::todoist_sync) struct ActiveHierarchy<'a> {
     target: &'a SyncTarget,
     tasks: BTreeMap<&'a str, &'a Task>,
@@ -64,18 +86,38 @@ impl<'a> ActiveHierarchy<'a> {
         id: &str,
         detail: Result<&TaskDetail, TodoistError>,
     ) -> bool {
+        self.contradiction(id, detail).is_some()
+    }
+
+    /// The single definition of a contradiction between the complete active
+    /// list and one individual read. The kind only names which condition held;
+    /// whether there is a contradiction is decided by nothing else.
+    pub(in crate::todoist_sync) fn contradiction(
+        &self,
+        id: &str,
+        detail: Result<&TaskDetail, TodoistError>,
+    ) -> Option<DetailConflictKind> {
+        use DetailConflictKind::*;
         match (self.active_task(id), detail) {
-            (Some(row), Ok(detail)) => !detail.task.as_ref().is_some_and(|task| {
-                !task.checked
-                    && !task.is_deleted
-                    && task.completed_at.is_none()
-                    && active_agrees(task, row)
-            }),
-            (Some(_), Err(TodoistError::NotFound | TodoistError::UnexpectedResource)) => true,
-            (None, Ok(detail)) => detail.task.as_ref().is_some_and(|task| {
-                !task.checked && !task.is_deleted && task.completed_at.is_none()
-            }),
-            _ => false,
+            (Some(row), Ok(detail)) => match detail.task.as_ref() {
+                None => Some(ListedWithoutTask),
+                Some(task) if task.is_deleted => Some(ListedButDeleted),
+                Some(task) if task.checked || task.completed_at.is_some() => {
+                    Some(ListedButCompleted)
+                }
+                Some(task) if !active_agrees(task, row) => Some(ListedAttributesDiffer),
+                Some(_) => None,
+            },
+            (Some(_), Err(TodoistError::NotFound)) => Some(ListedButNotFound),
+            (Some(_), Err(TodoistError::UnexpectedResource)) => Some(ListedUnexpectedResource),
+            (None, Ok(detail)) => detail
+                .task
+                .as_ref()
+                .is_some_and(|task| {
+                    !task.checked && !task.is_deleted && task.completed_at.is_none()
+                })
+                .then_some(UnlistedButActive),
+            _ => None,
         }
     }
 
@@ -200,6 +242,178 @@ mod tests {
         row["completed_at"] = json!("2026-11-28T02:00:00Z");
         row["parent_id"] = json!(parent);
         serde_json::from_value(row).unwrap()
+    }
+
+    fn detail_of(id: &str, task: Option<Task>) -> TaskDetail {
+        let template: Task = serde_json::from_value(fixture::task(id, Value::Null)).unwrap();
+        TaskDetail {
+            account_id: template.user_id,
+            project_id: template.project_id,
+            task_id: id.into(),
+            task,
+        }
+    }
+
+    fn variant(id: &str, edit: impl FnOnce(&mut Value)) -> Task {
+        let mut row = fixture::task(id, Value::Null);
+        edit(&mut row);
+        serde_json::from_value(row).unwrap()
+    }
+
+    /// The condition as it was written before kinds existed.
+    fn contradicts_before_kinds(
+        hierarchy: &ActiveHierarchy<'_>,
+        id: &str,
+        detail: Result<&TaskDetail, TodoistError>,
+    ) -> bool {
+        match (hierarchy.active_task(id), detail) {
+            (Some(row), Ok(detail)) => !detail.task.as_ref().is_some_and(|task| {
+                !task.checked
+                    && !task.is_deleted
+                    && task.completed_at.is_none()
+                    && active_agrees(task, row)
+            }),
+            (Some(_), Err(TodoistError::NotFound | TodoistError::UnexpectedResource)) => true,
+            (None, Ok(detail)) => detail.task.as_ref().is_some_and(|task| {
+                !task.checked && !task.is_deleted && task.completed_at.is_none()
+            }),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn each_contradiction_has_one_kind_and_the_judgement_is_unchanged() {
+        use DetailConflictKind::*;
+        let listed = variant("Listed", |_| {});
+        let target = SyncTarget {
+            notion_data_source_id: "00000000-0000-4000-8000-000000000001".into(),
+            todoist_account_id: listed.user_id.clone(),
+            todoist_project_id: listed.project_id.clone(),
+        };
+        let active = [listed.clone()];
+        let hierarchy = ActiveHierarchy::new(&target, &active);
+        let deleted = variant("Listed", |row| row["is_deleted"] = json!(true));
+        let checked = variant("Listed", |row| row["checked"] = json!(true));
+        let both = variant("Listed", |row| {
+            row["is_deleted"] = json!(true);
+            row["checked"] = json!(true);
+        });
+        let completed_at = variant("Listed", |row| {
+            row["completed_at"] = json!("2026-11-28T02:00:00Z");
+        });
+        let other_parent = variant("Listed", |row| row["parent_id"] = json!("OtherParent"));
+        let unlisted = variant("Unlisted", |_| {});
+        let unlisted_done = variant("Unlisted", |row| row["checked"] = json!(true));
+        let cases: Vec<(
+            &str,
+            Result<TaskDetail, TodoistError>,
+            Option<DetailConflictKind>,
+        )> = vec![
+            (
+                "Listed",
+                Ok(detail_of("Listed", Some(listed.clone()))),
+                None,
+            ),
+            (
+                "Listed",
+                Ok(detail_of("Listed", None)),
+                Some(ListedWithoutTask),
+            ),
+            (
+                "Listed",
+                Ok(detail_of("Listed", Some(deleted))),
+                Some(ListedButDeleted),
+            ),
+            // One kind per task: a deleted and completed read is reported as deleted.
+            (
+                "Listed",
+                Ok(detail_of("Listed", Some(both))),
+                Some(ListedButDeleted),
+            ),
+            (
+                "Listed",
+                Ok(detail_of("Listed", Some(checked))),
+                Some(ListedButCompleted),
+            ),
+            (
+                "Listed",
+                Ok(detail_of("Listed", Some(completed_at))),
+                Some(ListedButCompleted),
+            ),
+            (
+                "Listed",
+                Ok(detail_of("Listed", Some(other_parent))),
+                Some(ListedAttributesDiffer),
+            ),
+            (
+                "Listed",
+                Err(TodoistError::NotFound),
+                Some(ListedButNotFound),
+            ),
+            (
+                "Listed",
+                Err(TodoistError::UnexpectedResource),
+                Some(ListedUnexpectedResource),
+            ),
+            ("Listed", Err(TodoistError::RateLimited), None),
+            ("Listed", Err(TodoistError::Unauthorized), None),
+            (
+                "Unlisted",
+                Ok(detail_of("Unlisted", Some(unlisted))),
+                Some(UnlistedButActive),
+            ),
+            (
+                "Unlisted",
+                Ok(detail_of("Unlisted", Some(unlisted_done))),
+                None,
+            ),
+            ("Unlisted", Ok(detail_of("Unlisted", None)), None),
+            ("Unlisted", Err(TodoistError::NotFound), None),
+            ("Unlisted", Err(TodoistError::UnexpectedResource), None),
+        ];
+        for (index, (id, response, kind)) in cases.iter().enumerate() {
+            let detail = response.as_ref().map_err(|error| *error);
+            assert_eq!(
+                hierarchy.contradiction(id, detail),
+                *kind,
+                "case {index}: {id}"
+            );
+            assert_eq!(
+                hierarchy.contradicts_active(id, detail),
+                contradicts_before_kinds(&hierarchy, id, detail),
+                "case {index}: {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn conflict_kinds_serialize_as_stable_names_without_task_content() {
+        use DetailConflictKind::*;
+        let names: Vec<_> = [
+            ListedWithoutTask,
+            ListedButDeleted,
+            ListedButCompleted,
+            ListedAttributesDiffer,
+            ListedButNotFound,
+            ListedUnexpectedResource,
+            UnlistedButActive,
+        ]
+        .iter()
+        .map(|kind| serde_json::to_value(kind).unwrap())
+        .collect();
+        assert_eq!(
+            names,
+            [
+                "listed_without_task",
+                "listed_but_deleted",
+                "listed_but_completed",
+                "listed_attributes_differ",
+                "listed_but_not_found",
+                "listed_unexpected_resource",
+                "unlisted_but_active",
+            ]
+            .map(Value::from)
+        );
     }
 
     #[test]

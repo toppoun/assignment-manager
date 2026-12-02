@@ -35,7 +35,9 @@ pub use full_observation::{
 };
 pub use isolation::{Isolation, IsolationHold, IsolationStop};
 use preview::{Capture, RecoveryPriority};
-pub use preview::{ExceededRevocationLimit, IntegratedPlanHash, RecoveryDisposition, Revocation};
+pub use preview::{
+    DetailConflict, ExceededRevocationLimit, IntegratedPlanHash, RecoveryDisposition, Revocation,
+};
 
 #[derive(Clone, Copy)]
 pub struct IntegratedApplyInput<'a> {
@@ -159,6 +161,9 @@ pub struct IntegratedPreview {
     /// The local safety limit: revocations are counted against `update`.
     pub exceeded_revocation_limit: Option<ExceededRevocationLimit>,
     pub budget: ProcessingBudget,
+    /// Why the individual reads contradicted the active list in this capture.
+    /// Diagnostic only: not hashed, and no decision reads it.
+    pub detail_conflicts: Vec<DetailConflict>,
 }
 
 impl IntegratedPreview {
@@ -304,6 +309,9 @@ pub struct IntegratedApplyReport {
     pub repreview_required: bool,
     pub isolation: Option<Isolation>,
     pub pending_by_state: BTreeMap<IntentState, usize>,
+    /// Every contradiction seen by any capture of this apply, once each and in
+    /// task order. Diagnostic only.
+    pub detail_conflicts: Vec<DetailConflict>,
 }
 
 pub fn preview_integrated(
@@ -358,11 +366,11 @@ fn apply_reviewed_at(
     now: &impl Fn() -> DateTime<Utc>,
 ) -> IntegratedApplyReport {
     let mut report = IntegratedApplyReport::default();
+    let mut latch = RunLatch::default();
     let result = (|| {
         let writer = StateStore::open_writer(input.metadata.state_directory, input.metadata.target)
             .map_err(IntegratedBlock::State)?;
         let first = Capture::read(input, writer.read(), now, Pins::default())?;
-        let mut latch = RunLatch::default();
         latch.observe(&first);
         let preview = &first.preview;
         report.phase = Some(preview.phase);
@@ -474,6 +482,7 @@ fn apply_reviewed_at(
     })();
     report.block = result.err();
     report.repreview_required |= report.block.is_some();
+    report.detail_conflicts = latch.conflicts.into_iter().collect();
     report
 }
 
@@ -501,6 +510,8 @@ thread_local! {
 struct RunLatch {
     pinned: bool,
     selection: Option<Selection>,
+    /// Diagnostic record of the contradictions of every capture so far.
+    conflicts: BTreeSet<DetailConflict>,
 }
 
 /// Inputs of a capture that an earlier capture of the same apply decided.
@@ -514,6 +525,8 @@ pub(super) struct Pins<'a> {
 impl RunLatch {
     fn observe(&mut self, capture: &Capture) {
         self.pinned |= !capture.preview.plan.dormancy.enabled;
+        self.conflicts
+            .extend(capture.preview.detail_conflicts.iter().cloned());
         #[cfg(test)]
         if UNLATCHED.get() {
             self.pinned = false;

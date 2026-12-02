@@ -31,7 +31,7 @@ fn run_script<T>(script: Fixture<'_>, run: impl FnOnce(IntegratedApplyInput<'_>)
 }
 
 /// Two tasks created and bound by an ordinary approved run, with open baselines.
-fn bound_pair() -> Scenario {
+pub(super) fn bound_pair() -> Scenario {
     let mut case = Scenario::new();
     case.limits.create = 2;
     let rows = [row(PAGE_A, TITLE, false), row(MANUAL, OTHER_TITLE, false)];

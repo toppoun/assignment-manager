@@ -948,6 +948,7 @@ fn preview_output(
         "completion_limit_errors":preview.plan.exceeded_completion_limits,
         "revocation_limit_error":preview.exceeded_revocation_limit,
         "budget":preview.budget,"deferred":deferred,
+        "detail_conflicts":preview.detail_conflicts,
         "recovery_metadata_limit_errors":preview.recovery_metadata_limits,
         "recovery_completion_limit_errors":preview.recovery_completion_limits,
         "required_approvals":preview.required_scopes,"missing_approvals":missing,"approvals":approvals,
@@ -1150,6 +1151,7 @@ fn apply_output(report: &IntegratedApplyReport, gate_error: Option<&Failure>) ->
             "version":2,"status":status,"error":failure.map(|failure| failure.code),
             "phase":report.phase,"repreview_required":report.repreview_required,"missing_approvals":missing,
             "isolation":report.isolation,"pending_by_state":report.pending_by_state,
+            "detail_conflicts":report.detail_conflicts,
             "counts":{
                 "executed":changed + count(Rejected) + unknown + count(ReadbackPending) + count(StateWriteFailed),
                 "confirmed":confirmed,"baseline_confirmed":report.operations.iter().filter(|op| op.baseline_confirmed).count(),

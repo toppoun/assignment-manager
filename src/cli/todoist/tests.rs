@@ -544,6 +544,45 @@ fn result_codes_distinguish_partial_unknown_and_manual_review() {
     );
 }
 
+/// Phase 5E-5D: the cause of a contradiction is shown as identifiers and kinds
+/// only, and it changes neither the status nor the exit code.
+#[test]
+fn apply_output_shows_contradiction_causes_without_changing_the_result() {
+    use assignment_manager::todoist_sync::completion::DetailConflictKind;
+    use assignment_manager::todoist_sync::integrated::execution::DetailConflict;
+    let stopped = IntegratedApplyReport {
+        block: Some(IntegratedBlock::PlanChanged),
+        ..Default::default()
+    };
+    let (exit, plain) = apply_output(&stopped, None);
+    assert_eq!(plain["detail_conflicts"], json!([]));
+    let report = IntegratedApplyReport {
+        detail_conflicts: vec![
+            DetailConflict {
+                task_id: "1111111111".into(),
+                kind: DetailConflictKind::ListedButCompleted,
+            },
+            DetailConflict {
+                task_id: "2222222222".into(),
+                kind: DetailConflictKind::UnlistedButActive,
+            },
+        ],
+        ..stopped
+    };
+    let (with_exit, with) = apply_output(&report, None);
+    assert_eq!(exit, with_exit);
+    assert_eq!(
+        with["detail_conflicts"],
+        json!([
+            {"task_id":"1111111111","kind":"listed_but_completed"},
+            {"task_id":"2222222222","kind":"unlisted_but_active"},
+        ])
+    );
+    let mut without = with.clone();
+    without["detail_conflicts"] = json!([]);
+    assert_eq!(without, plain);
+}
+
 /// Phase 3E-5C-3: a configuration edited after approval (for example by a
 /// later process) cannot reuse grants issued under the previous settings.
 #[test]

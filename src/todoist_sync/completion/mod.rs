@@ -6,6 +6,7 @@ mod observation;
 mod plan;
 pub(super) mod todoist_apply;
 
+pub use hierarchy::DetailConflictKind;
 pub(super) use observation::observe_notion;
 pub(super) use plan::{exceeded_completion_limits, may_complete, structure_hold};
 

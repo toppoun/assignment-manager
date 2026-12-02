@@ -134,6 +134,14 @@ pub struct Revocation {
     pub retained: BTreeSet<String>,
 }
 
+/// A task whose individual read contradicted the complete active list, and how.
+/// Diagnostic only: it is not part of the plan, the plan hash or any approval.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct DetailConflict {
+    pub task_id: String,
+    pub kind: crate::todoist_sync::completion::DetailConflictKind,
+}
+
 #[derive(PartialEq, Eq, Serialize)]
 pub(super) struct Identity {
     database: (PathBuf, SystemTime),
@@ -277,6 +285,18 @@ impl Capture {
                 detail: detail.response.as_ref().map_err(|error| *error),
                 children: detail.children,
                 section_verified: detail.section_verified,
+            })
+            .collect();
+        // Ordered by task id, one per task, from the reads the plan itself uses.
+        let detail_conflicts: Vec<_> = details
+            .iter()
+            .filter_map(|(id, read)| {
+                hierarchy
+                    .contradiction(id, read.response.as_ref().map_err(|err| *err))
+                    .map(|kind| DetailConflict {
+                        task_id: id.clone(),
+                        kind,
+                    })
             })
             .collect();
         let mut plan = if details.is_empty() && dormant.is_empty() {
@@ -452,6 +472,7 @@ impl Capture {
                 label_revocations,
                 exceeded_revocation_limit,
                 budget: input.budget,
+                detail_conflicts,
             },
             active_ids,
             protected_state,
