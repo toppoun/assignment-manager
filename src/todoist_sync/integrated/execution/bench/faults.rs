@@ -640,6 +640,84 @@ fn blocked_body() -> Value {
 }
 
 // ---------------------------------------------------------------------------
+// Ancestor, section and write-path faults (5E-5E)
+
+/// A Notion completion candidate with two completed ancestors, one of which
+/// cannot be read.
+fn ancestor_fault(name: &str, k: usize, status: u16) -> Session {
+    let spec = Spec {
+        ancestors: 2,
+        ..base(k)
+    };
+    let path = Some(format!(
+        "/tasks/{}Parent0",
+        task_id(&spec, Group::CompleteNotion, 0)
+    ));
+    let faults = vec![Fault {
+        retry_after: (status == 429).then_some(0),
+        ..get_fault(path, status, ALWAYS)
+    }];
+    let mut session = Session::new(name, with_faults(spec, faults));
+    session.settle(CYCLES);
+    session
+}
+
+/// A Todoist completion candidate in a section that cannot be read.
+fn section_fault(name: &str, k: usize, status: u16) -> Session {
+    let spec = base(k);
+    let faults = vec![Fault {
+        retry_after: (status == 429).then_some(0),
+        ..fault(server::TODOIST_SECTION, status, ALWAYS)
+    }];
+    let task = task_id(&spec, Group::CompleteTodoist, 0);
+    let mut session = Session::new(name, with_faults(spec, faults));
+    session.edit(|world| {
+        world.tasks.get_mut(&task).unwrap()["section_id"] = json!("SectionA");
+    });
+    session.settle(CYCLES);
+    session
+}
+
+/// A command request answered 429 before anything is applied: the first one
+/// (`skip` 0) or one in the middle of the apply.
+fn write_429(name: &str, k: usize, skip: usize) -> Session {
+    let faults = vec![Fault {
+        skip,
+        retry_after: Some(0),
+        ..fault(server::TODOIST_COMMANDS, 429, 1)
+    }];
+    let mut session = Session::new(name, with_faults(base(k), faults));
+    session.settle(CYCLES + 4);
+    session
+}
+
+/// The check before the second write is rate limited (the first three list
+/// reads, of the dry-run and the apply's first checks, pass), so the apply
+/// stops with its first write done and the rest not executed.
+fn precheck_429(k: usize) -> Session {
+    let faults = vec![Fault {
+        skip: 3,
+        retry_after: Some(0),
+        ..fault(server::TODOIST_LIST, 429, ATTEMPTS)
+    }];
+    let mut session = Session::new("write-precheck-429", with_faults(base(k), faults));
+    session.settle(CYCLES + 4);
+    session
+}
+
+/// The read-back of an updated task fails after the write was applied.
+fn readback_failure(k: usize) -> Session {
+    let spec = base(k);
+    let faults = vec![Fault {
+        after_write: true,
+        ..get_fault(task_path(&spec, Group::Update, 0), 503, ATTEMPTS)
+    }];
+    let mut session = Session::new("write-readback-503", with_faults(spec, faults));
+    session.settle(CYCLES + 4);
+    session
+}
+
+// ---------------------------------------------------------------------------
 // Timeouts and lost connections (§10)
 
 const SHORT_TIMEOUT_MS: u64 = 300;
@@ -903,6 +981,26 @@ pub(super) fn scenarios() -> Vec<(&'static str, usize, Scenario)> {
             };
             notion_query_fault("notion-529-once", k, fault, 0)
         }),
+        ("ancestor-429", usize::MAX, |k| {
+            ancestor_fault("ancestor-429", k, 429)
+        }),
+        ("ancestor-503", usize::MAX, |k| {
+            ancestor_fault("ancestor-503", k, 503)
+        }),
+        ("section-429", usize::MAX, |k| {
+            section_fault("section-429", k, 429)
+        }),
+        ("section-503", usize::MAX, |k| {
+            section_fault("section-503", k, 503)
+        }),
+        ("write-429-first", usize::MAX, |k| {
+            write_429("write-429-first", k, 0)
+        }),
+        ("write-429-mid", usize::MAX, |k| {
+            write_429("write-429-mid", k, 2)
+        }),
+        ("write-precheck-429", usize::MAX, precheck_429),
+        ("write-readback-503", usize::MAX, readback_failure),
         ("notion-blocked", usize::MAX, |k| {
             let fault = Fault {
                 body: Some(blocked_body()),
@@ -1053,6 +1151,39 @@ pub(super) fn scenarios() -> Vec<(&'static str, usize, Scenario)> {
             };
             budgeted("budget-mix", spec)
         }),
+        // The same work as the budget scenarios above, without a budget (5E-5E):
+        // the single large apply that the budget splits into several.
+        ("nobudget-semester-start", usize::MAX, |k| {
+            let spec = Spec {
+                create: 60,
+                ..base(k)
+            };
+            budgeted("nobudget-semester-start", spec)
+        }),
+        ("nobudget-update-8", usize::MAX, |k| {
+            let spec = Spec {
+                update: 8,
+                ..base(k)
+            };
+            budgeted("nobudget-update-8", spec)
+        }),
+        ("nobudget-complete-6", usize::MAX, |k| {
+            let spec = Spec {
+                complete_todoist: 6,
+                ..base(k)
+            };
+            budgeted("nobudget-complete-6", spec)
+        }),
+        ("nobudget-mix", usize::MAX, |k| {
+            let spec = Spec {
+                create: 3,
+                update: 3,
+                complete_todoist: 3,
+                complete_notion: 2,
+                ..base(k)
+            };
+            budgeted("nobudget-mix", spec)
+        }),
         ("budget-revocation-and-update", usize::MAX, |k| {
             let spec = Spec {
                 label_revocations: 2,
@@ -1159,6 +1290,15 @@ fn bench_faults() {
         .map(|count| count.trim().parse().expect("a completed-binding count"))
         .collect();
     let only = std::env::var("AM_BENCH_ONLY").ok();
+    // `AM_BENCH_VARIANT=observed` keeps a permanently held completion candidate,
+    // so that every capture observes the completed bindings and each fault is
+    // met in every cycle (5E-5E). The default is the 5E-3 condition.
+    let variant = match std::env::var("AM_BENCH_VARIANT").as_deref() {
+        Ok("observed") => Variant::Observed,
+        Ok("quiet") => Variant::Quiet,
+        Ok("base") | Err(_) => Variant::Base,
+        Ok(other) => panic!("unknown AM_BENCH_VARIANT {other}"),
+    };
     let path = std::env::var_os("AM_BENCH_OUT").map_or_else(
         || {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1181,7 +1321,7 @@ fn bench_faults() {
         "logical_cpus":std::thread::available_parallelism().map(usize::from).ok(),
         "profile":if cfg!(debug_assertions) { "debug" } else { "release" },
         "all_features":cfg!(feature = "synthetic-https-fixture"),
-        "counts":counts,"in_process":true,"notion_request_interval_ms":0,
+        "counts":counts,"variant":format!("{variant:?}"),"in_process":true,"notion_request_interval_ms":0,
         "notion_retry_base_ms":0,"started_at":Utc::now(),
     });
     writeln!(output, "{environment}").unwrap();
@@ -1205,7 +1345,7 @@ fn bench_faults() {
             }
             eprintln!("{name} with {count} completed bindings");
             let started = Instant::now();
-            let session = scenario(count);
+            let session = run_variant(scenario, variant, count);
             let wall_ms = started.elapsed().as_secs_f64() * 1_000.0;
             for record in &session.records {
                 let mut line = serde_json::to_value(record).unwrap();

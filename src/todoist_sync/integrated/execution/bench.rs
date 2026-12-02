@@ -24,6 +24,8 @@ use super::*;
 mod budget_tests;
 #[path = "bench/data.rs"]
 mod data;
+#[path = "bench/deadline_tests.rs"]
+mod deadline_tests;
 #[path = "bench/dormant_tests.rs"]
 mod dormant_tests;
 #[path = "bench/expect.rs"]

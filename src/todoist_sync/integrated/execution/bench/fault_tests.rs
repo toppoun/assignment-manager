@@ -605,3 +605,109 @@ fn an_unresolved_intent_keeps_a_failing_completed_read_exercised() {
     assert_eq!(preview.dormancy, Some(true));
     assert_eq!(preview.failed_responses, 0);
 }
+
+// --- Ancestors, sections and the write path (5E-5E) ------------------------
+
+/// Run a scenario of the observing variant: the fault is read in every cycle.
+fn observed(name: &str) -> Session {
+    let session = run_variant(find(name), Variant::Observed, K);
+    assert!(reached(&session) > 0, "{name}: the fault was not reached");
+    session
+}
+
+/// A rate limit on an ancestor or section read ends the whole read like any
+/// other 429 (docs/TODOIST-SYNC-CLI.md, "流量制限と遮断"): nothing is planned
+/// or written for as long as it lasts. It is safe, and it is not progress.
+#[test]
+fn a_rate_limited_ancestor_or_section_stops_every_cycle_without_a_write() {
+    for name in ["ancestor-429", "section-429"] {
+        for session in [run(name), observed(name)] {
+            assert_eq!(session.settled, None, "{name}");
+            assert_eq!(session.applied(), 0, "{name}");
+            assert!(session.steps("apply").is_empty(), "{name}");
+            assert!(
+                blocks(&session)
+                    .iter()
+                    .all(|(_, step, block)| *step == "dry-run" && *block == RATE_LIMITED),
+                "{name}: {:?}",
+                blocks(&session)
+            );
+            assert_eq!(blocks(&session).len(), session.records.len(), "{name}");
+        }
+    }
+}
+
+/// An ancestor or section that fails with a 5xx holds its candidate only.
+#[test]
+fn an_unreadable_ancestor_or_section_holds_its_candidate_only() {
+    for name in ["ancestor-503", "section-503"] {
+        for session in [run(name), observed(name)] {
+            assert_eq!(session.settled, Some(1), "{name}");
+            assert_eq!(session.applied(), BASE_WRITES - 1, "{name}");
+            assert_eq!(held(session.last("dry-run"), STRUCTURE), 1, "{name}");
+            assert!(blocks(&session).is_empty(), "{name}");
+            assert_eq!(session.last("apply").unresolved, 0, "{name}");
+        }
+    }
+}
+
+/// A command answered 429 was not applied, so it is an unknown outcome: the
+/// recovery sends it again with its UUID, and nothing is applied twice.
+#[test]
+fn a_rate_limited_write_is_recovered_without_a_double_application() {
+    for name in ["write-429-first", "write-429-mid"] {
+        let session = run(name);
+        assert!(session.settled.is_some(), "{name}");
+        assert_eq!(session.applied(), BASE_WRITES, "{name}");
+        assert_eq!(session.records.last().unwrap().unresolved, 0, "{name}");
+        let first = &session.steps("apply")[0];
+        assert!(
+            first.blocked_by("Metadata(OperationNeedsRecovery)"),
+            "{name}"
+        );
+        assert_eq!(first.failed_responses, 1, "{name}");
+    }
+}
+
+/// A rate-limited check before the second write stops the apply there: the
+/// first write is kept and the other five are not executed.
+#[test]
+fn a_rate_limited_check_before_a_later_write_keeps_the_first_write_only() {
+    let session = run("write-precheck-429");
+    let first = &session.steps("apply")[0];
+    assert!(first.blocked_by(RATE_LIMITED));
+    assert_eq!((first.writes_arrived, first.count("confirmed")), (1, 1));
+    assert_eq!(first.count("not_executed"), BASE_WRITES - 1);
+    assert!(session.settled.is_some());
+    assert_eq!(session.applied(), BASE_WRITES);
+}
+
+/// A failed read-back after an applied write leaves an unresolved intent that
+/// the next cycle's recovery confirms.
+#[test]
+fn a_failed_readback_leaves_an_intent_that_recovery_confirms() {
+    let session = run("write-readback-503");
+    let first = &session.steps("apply")[0];
+    assert!(first.blocked_by("Metadata(OperationNeedsRecovery)"));
+    assert!(first.unresolved >= 1);
+    assert!(session.settled.is_some());
+    assert_eq!(session.applied(), BASE_WRITES);
+    assert_eq!(session.records.last().unwrap().unresolved, 0);
+}
+
+/// Without a budget the same work is one apply, which the budget splits.
+#[test]
+fn the_unbudgeted_scenarios_apply_everything_at_once() {
+    for (name, writes) in [
+        ("nobudget-semester-start", 65),
+        ("nobudget-update-8", 12),
+        ("nobudget-complete-6", 10),
+        ("nobudget-mix", 11),
+    ] {
+        let session = run(name);
+        assert_eq!(session.settled, Some(1), "{name}");
+        assert_eq!(session.steps("apply").len(), 1, "{name}");
+        assert_eq!(session.applied(), writes, "{name}");
+        assert_eq!(session.last("dry-run").count("deferred"), 0, "{name}");
+    }
+}

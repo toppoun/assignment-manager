@@ -59,6 +59,17 @@ pub(super) struct Fault {
     /// Answer with this body instead of `{}`. With status 200 it replaces a
     /// valid answer, for example to make one observation contradict another.
     pub(super) body: Option<Value>,
+    /// Wait this long before sending the status line and headers (status
+    /// other than zero).
+    pub(super) header_ms: u64,
+    /// Send the body one byte at a time, this far apart, after the headers.
+    /// With status 200 and no `body`, the body is the genuine answer, so a
+    /// slow success is as valid as a fast one. Needs `apply_first` for a
+    /// genuine answer to exist.
+    pub(super) drip_ms: u64,
+    /// With `drip_ms`, close the connection after this many body bytes
+    /// (zero: never), leaving a declared length unmet.
+    pub(super) cut_after: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -340,7 +351,7 @@ fn handle(
     let mutating = matches!(endpoint, NOTION_PATCH | TODOIST_COMMANDS);
     let key = format!("{} {} {}", request.method, request.url, request.body);
 
-    let (status, headers, body, hold, index) = {
+    let (status, headers, body, hold, index, shape) = {
         let mut guard = shared.lock().unwrap();
         let state = &mut *guard;
         let retry = state.failed.as_deref() == Some(key.as_str());
@@ -386,18 +397,26 @@ fn handle(
                 change(&mut state.world);
             }
         }
+        let mut shape = (0, 0, 0);
         let (status, headers, body, hold) = match fault {
-            Some(fault) => (
-                fault.status,
-                fault
-                    .retry_after
-                    .map_or(String::new(), |value| format!("Retry-After: {value}\r\n")),
-                fault
-                    .body
-                    .as_ref()
-                    .map_or_else(|| "{}".to_owned(), Value::to_string),
-                fault.hold_ms,
-            ),
+            Some(fault) => {
+                shape = (fault.header_ms, fault.drip_ms, fault.cut_after);
+                let genuine = (fault.drip_ms > 0 && fault.status == 200 && fault.body.is_none())
+                    .then(|| body.take())
+                    .flatten();
+                (
+                    fault.status,
+                    fault
+                        .retry_after
+                        .map_or(String::new(), |value| format!("Retry-After: {value}\r\n")),
+                    fault
+                        .body
+                        .as_ref()
+                        .or(genuine.as_ref())
+                        .map_or_else(|| "{}".to_owned(), Value::to_string),
+                    fault.hold_ms,
+                )
+            }
             None => match body {
                 Some(body) => (200, String::new(), body.to_string(), 0),
                 None => (404, String::new(), "{}".to_owned(), 0),
@@ -413,8 +432,9 @@ fn handle(
             duplicate,
             busy_us: 0,
         });
-        (status, headers, body, hold, state.log.len() - 1)
+        (status, headers, body, hold, state.log.len() - 1, shape)
     };
+    let (header_ms, drip_ms, cut_after) = shape;
     let latency = shared.lock().unwrap().behaviour.latency_ms;
     thread::sleep(Duration::from_millis(latency));
     let mut keep = status != 0 && !request.wants_close();
@@ -424,7 +444,27 @@ fn handle(
         while !done.load(Ordering::SeqCst) && Instant::now() < until {
             thread::sleep(Duration::from_millis(10));
         }
+    } else if drip_ms > 0 {
+        sleep_unless_done(header_ms, done);
+        // A slow body is not reusable after the client gives up on it.
+        keep = false;
+        let head = format!(
+            "HTTP/1.1 {status} Bench\r\nConnection: close\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\n\r\n",
+            body.len() + usize::from(cut_after > 0) * 1_000_000
+        );
+        if stream.write_all(head.as_bytes()).is_ok() {
+            for (sent, byte) in body.bytes().enumerate() {
+                if done.load(Ordering::SeqCst) || (cut_after > 0 && sent >= cut_after) {
+                    break;
+                }
+                sleep_unless_done(drip_ms, done);
+                if stream.write_all(&[byte]).is_err() {
+                    break;
+                }
+            }
+        }
     } else {
+        sleep_unless_done(header_ms, done);
         let close = if keep { "" } else { "Connection: close\r\n" };
         // One write: several small ones would stall on delayed acknowledgements.
         let response = format!(
@@ -435,6 +475,18 @@ fn handle(
     }
     shared.lock().unwrap().log[index].busy_us = started.elapsed().as_micros() as u64;
     keep
+}
+
+/// Sleep in slices, so that dropping the server does not wait for the delay.
+fn sleep_unless_done(milliseconds: u64, done: &AtomicBool) {
+    let until = Instant::now() + Duration::from_millis(milliseconds);
+    while !done.load(Ordering::SeqCst) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        thread::sleep(left.min(Duration::from_millis(10)));
+    }
 }
 
 /// One page of `rows` in their order, and the cursor if more follow. Only the
