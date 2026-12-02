@@ -1,0 +1,119 @@
+scenario,completed,cycles,settled_at,steps,notion_requests,todoist_requests,individual_gets,retries,failed_responses,writes_arrived,writes_applied,writes_duplicate,elapsed_ms,max_dry_run_requests,max_apply_requests,max_step_ms,blocks,final_held,final_unresolved
+get-transient-1,100,2,1,3,92,1121,1059,1,1,6,6,0,308.3,115,984,215.9,,"{""Completion/RecurringTask"": 1}",0
+get-held-once,100,3,2,5,106,1336,1268,2,3,6,6,0,440.7,116,984,208.1,0:apply:PlanChanged,"{""Completion/RecurringTask"": 1}",0
+get-persistent-1,100,2,1,3,92,1140,1078,20,30,6,6,0,1770.4,116,1000,1427.8,,"{""Completion/RecurringTask"": 1, ""Completion/TodoistObservation"": 1}",0
+get-persistent-10,100,2,1,3,92,1320,1258,200,300,6,6,0,15358.3,134,1144,12297.0,,"{""Completion/RecurringTask"": 1, ""Completion/TodoistObservation"": 10}",0
+get-flapping,100,6,5,11,148,1992,1906,16,24,6,6,0,1696.4,116,984,236.7,0:apply:PlanChanged | 1:apply:PlanChanged | 2:apply:PlanChanged | 3:apply:PlanChanged,"{""Completion/RecurringTask"": 1}",0
+get-apply-recheck,100,3,2,5,106,1336,1268,2,3,6,6,0,503.1,114,984,250.0,0:apply:PlanChanged,"{""Completion/RecurringTask"": 1}",0
+get-mid-apply,100,4,3,7,120,1547,1473,2,3,6,6,0,541.7,115,748,237.7,0:apply:PlanChanged,"{""Completion/RecurringTask"": 1}",0
+get-recovers,100,3,2,4,99,1247,1182,20,30,6,6,0,1853.7,116,1000,1470.0,,"{""Completion/RecurringTask"": 1}",0
+get-mixed-404-moved,100,2,1,3,92,1240,1178,20,30,6,6,0,1825.6,126,1080,1468.8,,"{""Completion/RecurringTask"": 1, ""Completion/TodoistObservation"": 11}",0
+get-candidate,100,2,1,3,79,1017,968,18,27,5,5,0,1617.0,116,864,1268.7,,"{""Completion/RecurringTask"": 1, ""Completion/TodoistObservation"": 1}",0
+todoist-429-get-ra0-once,100,2,1,3,92,1121,1059,1,1,6,6,0,363.1,115,984,261.0,,"{""Completion/RecurringTask"": 1}",0
+todoist-429-get-ra6,100,6,,6,42,24,6,0,6,0,0,0,74.9,11,,14.4,0:dry-run:Metadata(Todoist(RateLimited)) | 1:dry-run:Metadata(Todoist(RateLimited)) | 2:dry-run:Metadata(Todoist(RateLimited)) | 3:dry-run:Metadata(Todoist(RateLimited)) | 4:dry-run:Metadata(Todoist(RateLimited)) | 5:dry-run:Metadata(Todoist(RateLimited)),{},0
+todoist-429-get-none,100,6,,6,42,36,18,12,18,0,0,0,979.6,13,,165.0,0:dry-run:Metadata(Todoist(RateLimited)) | 1:dry-run:Metadata(Todoist(RateLimited)) | 2:dry-run:Metadata(Todoist(RateLimited)) | 3:dry-run:Metadata(Todoist(RateLimited)) | 4:dry-run:Metadata(Todoist(RateLimited)) | 5:dry-run:Metadata(Todoist(RateLimited)),{},0
+todoist-429-several-ra1,100,3,2,4,99,1127,1062,3,4,6,6,0,3290.1,115,984,2016.6,0:dry-run:Metadata(Todoist(RateLimited)),"{""Completion/RecurringTask"": 1}",0
+todoist-429-all-gets,100,4,3,5,106,1132,1064,4,6,6,6,0,581.9,114,984,213.8,0:dry-run:Metadata(Todoist(RateLimited)) | 1:dry-run:Metadata(Todoist(RateLimited)),"{""Completion/RecurringTask"": 1}",0
+todoist-429-list-once,100,2,1,3,92,1121,1058,1,1,6,6,0,281.4,115,984,194.9,,"{""Completion/RecurringTask"": 1}",0
+todoist-429-list-ra6,100,4,3,5,104,1126,1058,0,2,6,6,0,246.6,114,984,193.2,0:dry-run:Metadata(Todoist(RateLimited)) | 1:dry-run:Metadata(Todoist(RateLimited)),"{""Completion/RecurringTask"": 1}",0
+notion-429-query-ra0-once,100,2,1,3,93,1120,1058,1,1,6,6,0,231.4,115,984,193.1,,"{""Completion/RecurringTask"": 1}",0
+notion-429-query-ra1-once,100,2,1,3,93,1120,1058,1,1,6,6,0,1233.8,115,984,1020.2,,"{""Completion/RecurringTask"": 1}",0
+notion-429-query-none,100,3,2,4,98,1122,1058,2,3,6,6,0,232.7,114,984,192.5,0:dry-run:Metadata(Notion(RateLimited)),"{""Completion/RecurringTask"": 1}",0
+notion-429-query-ra61,100,4,3,5,100,1124,1058,0,2,6,6,0,245.5,114,984,199.1,0:dry-run:Metadata(Notion(RateLimited)) | 1:dry-run:Metadata(Notion(RateLimited)),"{""Completion/RecurringTask"": 1}",0
+notion-529-once,100,2,1,3,93,1120,1058,1,1,6,6,0,233.0,115,984,194.7,,"{""Completion/RecurringTask"": 1}",0
+ancestor-429,100,6,,6,42,654,636,12,18,0,0,0,1011.8,116,,170.9,0:dry-run:Metadata(Todoist(RateLimited)) | 1:dry-run:Metadata(Todoist(RateLimited)) | 2:dry-run:Metadata(Todoist(RateLimited)) | 3:dry-run:Metadata(Todoist(RateLimited)) | 4:dry-run:Metadata(Todoist(RateLimited)) | 5:dry-run:Metadata(Todoist(RateLimited)),{},0
+ancestor-503,100,2,1,3,75,1027,977,18,27,5,5,0,1578.0,117,868,1235.5,,"{""Completion/RecurringTask"": 1, ""Completion/UnverifiedStructure"": 1}",0
+section-429,100,6,,6,42,642,606,12,18,0,0,0,1017.9,114,,172.5,0:dry-run:Metadata(Todoist(RateLimited)) | 1:dry-run:Metadata(Todoist(RateLimited)) | 2:dry-run:Metadata(Todoist(RateLimited)) | 3:dry-run:Metadata(Todoist(RateLimited)) | 4:dry-run:Metadata(Todoist(RateLimited)) | 5:dry-run:Metadata(Todoist(RateLimited)),{},0
+section-503,100,2,1,3,79,1026,950,18,27,5,5,0,1579.6,117,871,1237.8,,"{""Completion/RecurringTask"": 1, ""Completion/UnverifiedStructure"": 1}",0
+write-429-first,100,5,4,9,134,1759,1678,0,1,7,6,0,343.1,115,748,149.9,0:apply:Metadata(OperationNeedsRecovery),"{""Completion/RecurringTask"": 1}",0
+write-429-mid,100,5,4,9,134,1767,1686,0,1,7,6,0,340.2,116,516,99.5,0:apply:Metadata(OperationNeedsRecovery),"{""Completion/RecurringTask"": 1}",0
+write-precheck-429,100,4,3,7,119,1442,1366,2,3,6,6,0,448.5,115,748,201.1,0:apply:Metadata(Todoist(RateLimited)),"{""Completion/RecurringTask"": 1}",0
+write-readback-503,100,5,4,9,134,1768,1688,2,3,6,6,0,492.1,116,632,216.3,0:apply:Metadata(OperationNeedsRecovery),"{""Completion/RecurringTask"": 1}",0
+notion-blocked,100,4,3,5,100,1124,1058,0,2,6,6,0,235.6,114,984,190.9,0:dry-run:Metadata(Notion(RequestBlocked)) | 1:dry-run:Metadata(Notion(RequestBlocked)),"{""Completion/RecurringTask"": 1}",0
+read-timeout-once,100,2,1,3,92,1121,1059,1,1,6,6,0,582.9,115,984,375.1,,"{""Completion/RecurringTask"": 1}",0
+read-timeout-persistent,100,2,1,3,92,1140,1078,20,30,6,6,0,10964.8,116,1000,8786.0,,"{""Completion/RecurringTask"": 1, ""Completion/TodoistObservation"": 1}",0
+disconnect-list-once,100,2,1,3,92,1121,1058,1,1,6,6,0,286.6,115,984,197.6,,"{""Completion/RecurringTask"": 1}",0
+write-lost-before-apply,100,5,4,9,134,1759,1678,0,1,7,6,0,340.4,115,748,150.8,0:apply:Metadata(OperationNeedsRecovery),"{""Completion/RecurringTask"": 1}",0
+write-lost-after-apply,100,5,4,9,134,1759,1678,0,1,7,6,1,348.2,115,748,149.8,0:apply:Metadata(OperationNeedsRecovery),"{""Completion/RecurringTask"": 1}",0
+notion-patch-lost-after-apply,100,2,1,3,92,1120,1058,0,1,6,6,0,229.3,114,984,192.8,,"{""Completion/RecurringTask"": 1}",0
+unresolved-3,100,5,4,9,155,2107,2015,0,0,9,9,0,407.3,117,984,200.3,,"{""Completion/RecurringTask"": 1}",0
+revocation-1,100,3,2,5,113,1444,1372,0,0,7,7,0,300.5,114,1101,224.1,,"{""Completion/RecurringTask"": 1}",0
+revocations-5,100,3,2,5,141,1884,1796,0,0,11,11,0,405.1,114,1569,318.4,,"{""Completion/RecurringTask"": 1}",0
+baseline-and-revocation,100,3,2,5,113,1448,1376,0,0,7,7,0,301.9,116,1101,220.5,,"{""Completion/RecurringTask"": 1}",0
+revocation-every-cycle,100,6,5,11,176,2412,2310,0,0,10,10,0,490.2,114,1448,288.6,,"{""Completion/RecurringTask"": 1}",0
+create-over-limit-resolved,100,5,4,9,155,2113,2021,0,0,9,9,0,432.9,114,1356,285.7,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,"{""Completion/RecurringTask"": 1}",0
+update-over-limit,100,3,,6,42,642,624,0,0,0,0,0,120.1,114,114,22.1,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+complete-over-limit,100,3,,6,42,666,648,0,0,0,0,0,113.5,118,118,19.6,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+revocation-and-update-limit,100,3,,6,42,642,624,0,0,0,0,0,120.6,114,114,25.9,1:apply:Limits | 2:apply:Limits,{},0
+semester-start,100,3,,6,42,642,624,0,0,0,0,0,119.8,114,114,21.2,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+budget-over-limit,100,3,,6,42,642,624,0,0,0,0,0,123.5,114,114,21.5,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+budget-semester-start,100,4,3,7,547,8917,8601,0,0,65,65,0,2167.0,114,3492,782.7,,"{""Completion/RecurringTask"": 1}",0
+budget-update-8,100,4,3,7,162,2203,2105,0,0,12,12,0,465.0,114,1101,218.5,,"{""Completion/RecurringTask"": 1}",0
+budget-complete-6,100,4,3,7,172,2100,1974,0,0,10,10,0,437.0,118,1016,206.7,,"{""Completion/RecurringTask"": 1}",0
+budget-mix,100,4,3,7,185,2375,2258,0,0,11,11,0,474.9,116,745,144.8,,"{""Completion/RecurringTask"": 1}",0
+budget-revocation-and-update,100,5,4,9,155,2089,1997,0,0,9,9,0,475.1,114,984,192.0,,"{""Completion/RecurringTask"": 1}",0
+budget-external-change,100,5,4,9,148,1977,1889,0,0,8,8,0,401.2,115,615,127.7,0:apply:PlanChanged,"{""Completion/RecurringTask"": 1}",0
+budget-429-mid-apply,100,5,4,9,147,1874,1784,2,3,8,8,0,528.9,115,615,198.8,0:apply:Metadata(Todoist(RateLimited)),"{""Completion/RecurringTask"": 1}",0
+budget-write-lost,100,6,5,11,162,2198,2103,0,1,9,8,0,451.3,116,615,129.5,0:apply:Metadata(OperationNeedsRecovery),"{""Completion/RecurringTask"": 1}",0
+contradiction-once,100,3,2,5,119,1464,1383,0,0,7,7,0,297.7,115,654,131.9,,"{""Completion/RecurringTask"": 1}",0
+contradiction-persistent,100,5,4,7,133,1680,1593,0,0,7,7,0,325.8,115,654,131.3,,"{""Completion/RecurringTask"": 1}",0
+contradiction-completed,100,2,1,3,49,758,734,0,0,3,3,0,150.1,114,579,112.4,,"{""Completion/RecurringTask"": 1, ""Completion/TodoistObservation"": 1, ""Completion/UnverifiedStructure"": 3}",0
+get-transient-1,1000,2,1,3,182,10121,10059,1,1,6,6,0,1330.8,1024,8256,1024.5,,"{""Completion/RecurringTask"": 1}",0
+get-held-once,1000,3,2,5,214,12136,12068,2,3,6,6,0,1621.2,1025,8256,994.5,0:apply:PlanChanged,"{""Completion/RecurringTask"": 1}",0
+get-persistent-1,1000,2,1,3,182,10140,10078,20,30,6,6,0,2770.4,1025,8272,2231.3,,"{""Completion/RecurringTask"": 1, ""Completion/TodoistObservation"": 1}",0
+get-persistent-10,1000,2,1,3,182,10320,10258,200,300,6,6,0,16400.6,1043,8416,13133.7,,"{""Completion/RecurringTask"": 1, ""Completion/TodoistObservation"": 10}",0
+get-flapping,1000,6,5,11,310,18192,18106,16,24,6,6,0,3435.0,1025,8256,995.3,0:apply:PlanChanged | 1:apply:PlanChanged | 2:apply:PlanChanged | 3:apply:PlanChanged,"{""Completion/RecurringTask"": 1}",0
+get-apply-recheck,1000,3,2,5,214,12136,12068,2,3,6,6,0,1678.2,1023,8256,1023.9,0:apply:PlanChanged,"{""Completion/RecurringTask"": 1}",0
+get-mid-apply,1000,4,3,7,246,14147,14073,2,3,6,6,0,1883.3,1024,6202,767.4,0:apply:PlanChanged,"{""Completion/RecurringTask"": 1}",0
+get-recovers,1000,3,2,4,198,11147,11082,20,30,6,6,0,2887.0,1025,8272,2222.2,,"{""Completion/RecurringTask"": 1}",0
+get-mixed-404-moved,1000,2,1,3,182,10240,10178,20,30,6,6,0,2844.8,1035,8352,2301.1,,"{""Completion/RecurringTask"": 1, ""Completion/TodoistObservation"": 11}",0
+get-candidate,1000,2,1,3,160,9117,9068,18,27,5,5,0,2564.9,1025,7227,2013.9,,"{""Completion/RecurringTask"": 1, ""Completion/TodoistObservation"": 1}",0
+todoist-429-get-ra0-once,1000,2,1,3,182,10121,10059,1,1,6,6,0,1304.0,1024,8256,1005.0,,"{""Completion/RecurringTask"": 1}",0
+todoist-429-get-ra6,1000,6,,6,96,24,6,0,6,0,0,0,238.2,20,,42.2,0:dry-run:Metadata(Todoist(RateLimited)) | 1:dry-run:Metadata(Todoist(RateLimited)) | 2:dry-run:Metadata(Todoist(RateLimited)) | 3:dry-run:Metadata(Todoist(RateLimited)) | 4:dry-run:Metadata(Todoist(RateLimited)) | 5:dry-run:Metadata(Todoist(RateLimited)),{},0
+todoist-429-get-none,1000,6,,6,96,36,18,12,18,0,0,0,1163.1,22,,196.7,0:dry-run:Metadata(Todoist(RateLimited)) | 1:dry-run:Metadata(Todoist(RateLimited)) | 2:dry-run:Metadata(Todoist(RateLimited)) | 3:dry-run:Metadata(Todoist(RateLimited)) | 4:dry-run:Metadata(Todoist(RateLimited)) | 5:dry-run:Metadata(Todoist(RateLimited)),{},0
+todoist-429-several-ra1,1000,3,2,4,198,10127,10062,3,4,6,6,0,4354.5,1024,8256,2050.9,0:dry-run:Metadata(Todoist(RateLimited)),"{""Completion/RecurringTask"": 1}",0
+todoist-429-all-gets,1000,4,3,5,214,10132,10064,4,6,6,6,0,1636.3,1023,8256,998.1,0:dry-run:Metadata(Todoist(RateLimited)) | 1:dry-run:Metadata(Todoist(RateLimited)),"{""Completion/RecurringTask"": 1}",0
+todoist-429-list-once,1000,2,1,3,182,10121,10058,1,1,6,6,0,1296.5,1024,8256,1008.9,,"{""Completion/RecurringTask"": 1}",0
+todoist-429-list-ra6,1000,4,3,5,212,10126,10058,0,2,6,6,0,1587.9,1023,8256,1214.2,0:dry-run:Metadata(Todoist(RateLimited)) | 1:dry-run:Metadata(Todoist(RateLimited)),"{""Completion/RecurringTask"": 1}",0
+notion-429-query-ra0-once,1000,2,1,3,183,10120,10058,1,1,6,6,0,1476.2,1024,8256,1196.7,,"{""Completion/RecurringTask"": 1}",0
+notion-429-query-ra1-once,1000,2,1,3,183,10120,10058,1,1,6,6,0,2447.6,1024,8256,1157.8,,"{""Completion/RecurringTask"": 1}",0
+notion-429-query-none,1000,3,2,4,188,10122,10058,2,3,6,6,0,1493.9,1023,8256,1199.8,0:dry-run:Metadata(Notion(RateLimited)),"{""Completion/RecurringTask"": 1}",0
+notion-429-query-ra61,1000,4,3,5,190,10124,10058,0,2,6,6,0,1501.6,1023,8256,1193.2,0:dry-run:Metadata(Notion(RateLimited)) | 1:dry-run:Metadata(Notion(RateLimited)),"{""Completion/RecurringTask"": 1}",0
+notion-529-once,1000,2,1,3,183,10120,10058,1,1,6,6,0,1458.0,1024,8256,1161.7,,"{""Completion/RecurringTask"": 1}",0
+ancestor-429,1000,6,,6,96,6054,6036,12,18,0,0,0,1718.9,1025,,306.2,0:dry-run:Metadata(Todoist(RateLimited)) | 1:dry-run:Metadata(Todoist(RateLimited)) | 2:dry-run:Metadata(Todoist(RateLimited)) | 3:dry-run:Metadata(Todoist(RateLimited)) | 4:dry-run:Metadata(Todoist(RateLimited)) | 5:dry-run:Metadata(Todoist(RateLimited)),{},0
+ancestor-503,1000,2,1,3,156,9127,9077,18,27,5,5,0,2642.0,1026,7231,2059.7,,"{""Completion/RecurringTask"": 1, ""Completion/UnverifiedStructure"": 1}",0
+section-429,1000,6,,6,96,6042,6006,12,18,0,0,0,1669.7,1023,,283.4,0:dry-run:Metadata(Todoist(RateLimited)) | 1:dry-run:Metadata(Todoist(RateLimited)) | 2:dry-run:Metadata(Todoist(RateLimited)) | 3:dry-run:Metadata(Todoist(RateLimited)) | 4:dry-run:Metadata(Todoist(RateLimited)) | 5:dry-run:Metadata(Todoist(RateLimited)),{},0
+section-503,1000,2,1,3,160,9126,9050,18,27,5,5,0,2673.3,1026,7234,2098.2,,"{""Completion/RecurringTask"": 1, ""Completion/UnverifiedStructure"": 1}",0
+write-429-first,1000,5,4,9,278,16159,16078,0,1,7,6,0,2253.2,1024,6202,881.4,0:apply:Metadata(OperationNeedsRecovery),"{""Completion/RecurringTask"": 1}",0
+write-429-mid,1000,5,4,9,278,16167,16086,0,1,7,6,0,2099.6,1025,4152,544.0,0:apply:Metadata(OperationNeedsRecovery),"{""Completion/RecurringTask"": 1}",0
+write-precheck-429,1000,4,3,7,245,13142,13066,2,3,6,6,0,1853.4,1024,6202,786.3,0:apply:Metadata(Todoist(RateLimited)),"{""Completion/RecurringTask"": 1}",0
+write-readback-503,1000,5,4,9,278,16168,16088,2,3,6,6,0,2164.7,1025,5177,650.1,0:apply:Metadata(OperationNeedsRecovery),"{""Completion/RecurringTask"": 1}",0
+notion-blocked,1000,4,3,5,190,10124,10058,0,2,6,6,0,1254.8,1023,8256,1007.0,0:dry-run:Metadata(Notion(RequestBlocked)) | 1:dry-run:Metadata(Notion(RequestBlocked)),"{""Completion/RecurringTask"": 1}",0
+read-timeout-once,1000,2,1,3,182,10121,10059,1,1,6,6,0,1619.1,1024,8256,1007.2,,"{""Completion/RecurringTask"": 1}",0
+read-timeout-persistent,1000,2,1,3,182,10140,10078,20,30,6,6,0,12057.4,1025,8272,9658.6,,"{""Completion/RecurringTask"": 1, ""Completion/TodoistObservation"": 1}",0
+disconnect-list-once,1000,2,1,3,182,10121,10058,1,1,6,6,0,1370.9,1024,8256,1084.9,,"{""Completion/RecurringTask"": 1}",0
+write-lost-before-apply,1000,5,4,9,278,16159,16078,0,1,7,6,0,1961.9,1024,6202,764.8,0:apply:Metadata(OperationNeedsRecovery),"{""Completion/RecurringTask"": 1}",0
+write-lost-after-apply,1000,5,4,9,278,16159,16078,0,1,7,6,1,2079.6,1024,6202,836.2,0:apply:Metadata(OperationNeedsRecovery),"{""Completion/RecurringTask"": 1}",0
+notion-patch-lost-after-apply,1000,2,1,3,182,10120,10058,0,1,6,6,0,1548.8,1023,8256,1236.3,,"{""Completion/RecurringTask"": 1}",0
+unresolved-3,1000,5,4,9,326,19207,19115,0,0,9,9,0,3059.4,1026,8256,1480.8,,"{""Completion/RecurringTask"": 1}",0
+revocation-1,1000,3,2,5,230,13144,13072,0,0,7,7,0,1910.3,1023,9282,1335.1,,"{""Completion/RecurringTask"": 1}",0
+revocations-5,1000,3,2,5,294,17184,17096,0,0,11,11,0,2325.4,1023,13386,1811.1,,"{""Completion/RecurringTask"": 1}",0
+baseline-and-revocation,1000,3,2,5,230,13148,13076,0,0,7,7,0,1718.7,1025,9282,1174.6,,"{""Completion/RecurringTask"": 1}",0
+revocation-every-cycle,1000,6,5,11,374,22212,22110,0,0,10,10,0,2940.4,1023,12356,1643.5,,"{""Completion/RecurringTask"": 1}",0
+create-over-limit-resolved,1000,5,4,9,326,19213,19121,0,0,9,9,0,2420.1,1023,11355,1436.7,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,"{""Completion/RecurringTask"": 1}",0
+update-over-limit,1000,3,,6,96,6042,6024,0,0,0,0,0,837.5,1023,1023,153.2,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+complete-over-limit,1000,3,,6,96,6066,6048,0,0,0,0,0,889.3,1027,1027,178.5,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+revocation-and-update-limit,1000,3,,6,96,6042,6024,0,0,0,0,0,940.9,1023,1023,187.0,1:apply:Limits | 2:apply:Limits,{},0
+semester-start,1000,3,,6,96,6042,6024,0,0,0,0,0,791.1,1023,1023,148.2,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+budget-over-limit,1000,3,,6,96,6042,6024,0,0,0,0,0,793.4,1023,1023,138.1,0:apply:Limits | 1:apply:Limits | 2:apply:Limits,{},0
+budget-semester-start,1000,4,3,7,1222,76417,76101,0,0,65,65,0,10476.2,1023,28035,3757.2,,"{""Completion/RecurringTask"": 1}",0
+budget-update-8,1000,4,3,7,342,20203,20105,0,0,12,12,0,2625.3,1023,9282,1241.1,,"{""Completion/RecurringTask"": 1}",0
+budget-complete-6,1000,4,3,7,334,18300,18174,0,0,10,10,0,2325.6,1027,8288,1070.8,,"{""Completion/RecurringTask"": 1}",0
+budget-mix,1000,4,3,7,374,21275,21158,0,0,11,11,0,2658.7,1025,6199,757.2,,"{""Completion/RecurringTask"": 1}",0
+budget-revocation-and-update,1000,5,4,9,326,19189,19097,0,0,9,9,0,2437.9,1023,8256,1084.0,,"{""Completion/RecurringTask"": 1}",0
+budget-external-change,1000,5,4,9,310,18177,18089,0,0,8,8,0,2272.7,1024,5160,642.7,0:apply:PlanChanged,"{""Completion/RecurringTask"": 1}",0
+budget-429-mid-apply,1000,5,4,9,309,17174,17084,2,3,8,8,0,2353.9,1024,5160,668.4,0:apply:Metadata(Todoist(RateLimited)),"{""Completion/RecurringTask"": 1}",0
+budget-write-lost,1000,6,5,11,342,20198,20103,0,1,9,8,0,2542.2,1025,5160,633.4,0:apply:Metadata(OperationNeedsRecovery),"{""Completion/RecurringTask"": 1}",0
+contradiction-once,1000,3,2,5,236,13164,13083,0,0,7,7,0,1882.6,1024,5199,763.1,,"{""Completion/RecurringTask"": 1}",0
+contradiction-persistent,1000,5,4,7,268,15180,15093,0,0,7,7,0,2065.5,1024,5199,729.1,,"{""Completion/RecurringTask"": 1}",0
+contradiction-completed,1000,2,1,3,112,7058,7034,0,0,3,3,0,826.4,1023,5124,596.5,,"{""Completion/RecurringTask"": 1, ""Completion/TodoistObservation"": 1, ""Completion/UnverifiedStructure"": 3}",0

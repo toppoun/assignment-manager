@@ -1,0 +1,50 @@
+[
+{
+"name": "l50-todoist1-c100",
+"courses": 10,
+"unchanged": 49,
+"completed": 100,
+"complete_todoist": 1,
+"latency_ms": 50
+},
+{
+"name": "l50-unres1-c100",
+"courses": 10,
+"unchanged": 49,
+"completed": 100,
+"unresolved": 1,
+"latency_ms": 50
+},
+{
+"name": "l100-todoist1-c100",
+"courses": 10,
+"unchanged": 49,
+"completed": 100,
+"complete_todoist": 1,
+"latency_ms": 100
+},
+{
+"name": "l100-unres1-c100",
+"courses": 10,
+"unchanged": 49,
+"completed": 100,
+"unresolved": 1,
+"latency_ms": 100
+},
+{
+"name": "l300-todoist1-c100",
+"courses": 10,
+"unchanged": 49,
+"completed": 100,
+"complete_todoist": 1,
+"latency_ms": 300
+},
+{
+"name": "l300-unres1-c100",
+"courses": 10,
+"unchanged": 49,
+"completed": 100,
+"unresolved": 1,
+"latency_ms": 300
+}
+]
