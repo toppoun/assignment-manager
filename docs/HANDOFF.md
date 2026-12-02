@@ -5,8 +5,8 @@
 ## 現在の状態（2026-11-30）
 
 - ブランチ `feature/notion-sync`。製品コードの基準は `d706e8680f8aea812edb3af8f58b201d361b9434`（`feat(todoist): guard backup restoration and safely cancel restores`）。その上に文書コミット `f4d62e9`（`docs: establish agent guidelines and development handoff`）がある。
-- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）は承認され、`c9ca4c2` でコミットした。Phase 3E-5C-3（外部変更・計画失効・競合保護の監査と試験の追加）は承認され、コミットした。**Phase 3E-5C は終了**。Windows へ移行して `8f699c2` で Phase 3E-5C-W（5C 全体の回帰検証）を実施し、失敗 0 だった（承認済み）。**Phase 3E-5C-W は完了**。コミットは `76a7e9b`。Phase 3E-5D（実環境の所有権保護）は 2026-11-30 に Windows で D0〜D6 と D8 を実施し、D7（不可逆操作）は実施していない。管理ラベル所有権の合成テストを追加した。授業ラベルの現行挙動は正式な仕様として採用した。5D は最終差分レビューを終えてコミットした。Phase 3E-5E は 5E-0（現状調査と計画、承認済み）の後、5E-1（[ベンチマーク基盤](#phase-3e-5e-1ベンチマーク基盤2026-11-30承認済み)）も承認され、[最終レビューと仕様確定](#phase-3e-5e-1-最終レビュー仕様確定コミット2026-11-30)を経てコミットした。5E-2（[規模別性能測定](#phase-3e-5e-2-規模別性能測定2026-11-30承認済みコミット済み)）は r2 を正式な基準値として承認され、最終レビューを経てコミットした。5E-3（[障害・運用負荷測定](#phase-3e-5e-3-障害運用負荷測定2026-12-01)）を実施してコミットした。5E-2・5E-3 の完了は承認された。5E-4（[最適化設計](#phase-3e-5e-4-最適化設計2026-12-01)）は提案の後、利用者の方針に沿って 5E-4R（[設計の確定](#phase-3e-5e-4r-最適化設計の確定2026-12-01承認済み)）で改訂し、最終設計レビューの指摘を反映した第 2 版が承認された。5E-5 は 5E-5A〜5E-5E に分割し、工程ごとにレビューを受ける。5E-5A（[休止と全件確認](#phase-3e-5e-5a-休止と全件確認2026-12-01承認済み)）は承認され、最終レビューを経てコミットした。5E-5B（[流量制限と遮断](#phase-3e-5e-5b-流量制限と遮断2026-12-01承認済み)）は承認され、最終レビューを経てコミットした。**5E-5C 以降は未着手**。
-- 現行の版: 計画ハッシュ `todoist-integrated-v6`、通常承認 `integrated-sync-v4`、復旧承認 `integrated-sync-v2`、Todoist StateStore schema v2。コードの定数（`src/todoist_sync/integrated.rs`、`src/todoist_sync/integrated/execution/preview.rs`、`src/todoist_sync/state.rs`）と一致することを確認済み。LMS 用 DB の schema v3（`src/persistence.rs`）は別物。
+- Phase 3E-5B-3C-3 まで完了。開発環境を macOS（Codex）から Windows 11（Claude Code）へ移行し、Phase 3E-5W の Windows ベースライン検証を実施した（承認済み）。macOS（Apple M2、Claude Code）で Phase 3E-5C-1A の `Busy` 原因調査を行い、承認された。Phase 3E-5C-1B（lib と bin のテスト基盤の修正）は承認され、`3454b33` でコミットした。Phase 3E-5C-2（別プロセス間の CLI 排他の検証）は承認され、`c9ca4c2` でコミットした。Phase 3E-5C-3（外部変更・計画失効・競合保護の監査と試験の追加）は承認され、コミットした。**Phase 3E-5C は終了**。Windows へ移行して `8f699c2` で Phase 3E-5C-W（5C 全体の回帰検証）を実施し、失敗 0 だった（承認済み）。**Phase 3E-5C-W は完了**。コミットは `76a7e9b`。Phase 3E-5D（実環境の所有権保護）は 2026-11-30 に Windows で D0〜D6 と D8 を実施し、D7（不可逆操作）は実施していない。管理ラベル所有権の合成テストを追加した。授業ラベルの現行挙動は正式な仕様として採用した。5D は最終差分レビューを終えてコミットした。Phase 3E-5E は 5E-0（現状調査と計画、承認済み）の後、5E-1（[ベンチマーク基盤](#phase-3e-5e-1ベンチマーク基盤2026-11-30承認済み)）も承認され、[最終レビューと仕様確定](#phase-3e-5e-1-最終レビュー仕様確定コミット2026-11-30)を経てコミットした。5E-2（[規模別性能測定](#phase-3e-5e-2-規模別性能測定2026-11-30承認済みコミット済み)）は r2 を正式な基準値として承認され、最終レビューを経てコミットした。5E-3（[障害・運用負荷測定](#phase-3e-5e-3-障害運用負荷測定2026-12-01)）を実施してコミットした。5E-2・5E-3 の完了は承認された。5E-4（[最適化設計](#phase-3e-5e-4-最適化設計2026-12-01)）は提案の後、利用者の方針に沿って 5E-4R（[設計の確定](#phase-3e-5e-4r-最適化設計の確定2026-12-01承認済み)）で改訂し、最終設計レビューの指摘を反映した第 2 版が承認された。5E-5 は 5E-5A〜5E-5E に分割し、工程ごとにレビューを受ける。5E-5A（[休止と全件確認](#phase-3e-5e-5a-休止と全件確認2026-12-01承認済み)）は承認され、最終レビューを経てコミットした。5E-5B（[流量制限と遮断](#phase-3e-5e-5b-流量制限と遮断2026-12-01承認済み)）は承認され、最終レビューを経てコミットした。5E-5C（[ローカル段階・安全上限・処理予算](#phase-3e-5e-5c-ローカル段階安全上限処理予算2026-12-02承認済み)）は承認され、最終レビューを経てコミットした。**5E-5D 以降は未着手**。
+- 現行の版（5E-5C の作業ツリー）: 計画ハッシュ `todoist-integrated-v7`、通常承認 `integrated-sync-v5`、復旧承認 `integrated-sync-v2`、Todoist StateStore schema v2。コードの定数（`src/todoist_sync/integrated.rs`、`src/todoist_sync/integrated/execution/preview.rs`、`src/todoist_sync/state.rs`）と一致することを確認済み。LMS 用 DB の schema v3（`src/persistence.rs`）は別物。
 
 ## 実装済み
 
@@ -1190,4 +1190,89 @@ Windows 11、rustc 1.97.1、`--locked --offline`、ビルド先 `target/w5-defau
 
 ### 次の工程
 
-5E-5C（`local_state`・安全上限・処理予算、計画ハッシュ v7、通常承認 v5）は指示を受けてから始める。
+5E-5C（`local_state`・安全上限・処理予算、計画ハッシュ v7、通常承認 v5）は指示を受けてから始める（実施済み、下記）。
+
+## Phase 3E-5E-5C ローカル段階・安全上限・処理予算（2026-12-02、承認済み）
+
+`2326309` の上で実装した。コミットは `feat(todoist): separate safety limits and add per-apply processing budgets` と `docs: record phase 5E-5C processing budgets and verification`。実 API、資格情報、`local/`、実 StateStore には触れていない。StateStore の schema は v2 のまま。依存関係は追加していない。
+
+### 実装
+
+- ローカル段階: 所有ラベルの取り消しの件数だけを `limits.update` で判定する（`ExceededRevocationLimit`、出力 `revocation_limit_error`）。基準の初期化・更新は数えない。新規書き込みの候補の超過は出力とハッシュに残すが、ローカル段階を止めない。`IntegratedPreview::within_limits` が段階ごとに判定する。
+- 処理予算: `integrated/budget.rs`。設定 `budget: { create, update, to_todoist, to_notion }`（既定は無効、値は 1〜その種類の安全上限）。新規書き込みの段階で、安全上限を全候補で判定した後に、種類ごとにページ ID の昇順で選ぶ。残りは `IntegratedAction::Deferred`（範囲なし、実行なし、状態 `deferred`）。
+- 複数書き込み中: 最初の確認の選択を `RunLatch` に固定し、以後の確認は選ばれたページだけを候補にする（補充しない）。外部の変更は `verify_remaining` で停止する。
+- 版: 計画ハッシュ v7（v5・v6 は通信前に `plan_hash_version_unsupported`）。通常承認 v5。予算は計画ハッシュと通常承認の内容に入る。復旧承認の内容は以前とバイト単位で同じ（v2 の許可は `current` のまま）。
+- 使い方・既定値・範囲・移行・ロールバック: [CLI の文書](TODOIST-SYNC-CLI.md#安全上限と処理予算)。設計との差: [設計 §18](TODOIST-PERFORMANCE-OPTIMIZATION.md)。周期ごとの比較: [記録](benchmarks/5e-5c/README.md)。
+
+### 仕様の変更で期待値を変えた既存の試験
+
+| 試験 | 変更 | 理由 |
+| --- | --- | --- |
+| `bench/model_tests.rs` の `exceeded_update_limit_also_blocks_the_label_revocation` | 取り消しが進み、次の新規書き込みが `Limits` で止まる試験に置き換えた（名前も変更） | ローカル段階の上限の分離（設計 §7.2） |
+| `bench/fault_tests.rs` の `an_exceeded_limit_stops_everything_in_every_cycle` | `revocation-and-update-limit` を対象から外し、`budget_tests.rs` で新しい挙動を確かめる | 同上 |
+| `cli/todoist/tests.rs`、`label_ownership_tests.rs`、`tests/cli.rs` | 仮の現行ハッシュを v6 → v7。v5 と v6 の拒否 | 版の更新 |
+
+安全性の期待値（書き込み数、二重適用、DB 不変、保留の理由）は弱めていない。新規の試験は `bench/budget_tests.rs`（23 件）、CLI の承認・設定・移行の試験（通常版 2 件、全機能版はループバックを含め 3 件）。合成サーバーに「次の書き込みの直後に遠隔の状態を変える」機能（`Server::edit_after_next_write`）を加え、適用の途中の外部変更を決定的に起こせるようにした。
+
+### 承認された設計との差（最終レビューで確認）
+
+予算 0 と安全上限を超える値は設定の誤り、省略・`null` は予算なし。安全上限を超えた計画には延期を付けない。適用中の選択の固定。隔離中のローカル段階の再確認もローカルの上限で行う。延期が残る適用は `repreview_required`。既存の保護と承認の意味は変えていない（下の最終レビュー）。
+
+予算を無効に戻した場合: 承認の内容は設定（予算を含む）から計算するので、予算を設定した状態の許可は `stale` になる。以前に**同じ v5 で予算なしの設定**のまま許可した範囲が解除されずに残っていれば、それは再び `current` になる（上限などほかの設定項目を戻した場合と同じ挙動で、その設定を承認した記録である）。v3・v4 の許可は版が違うので、予算を戻しても `current` にならない。
+
+### 検証（Windows 11、rustc 1.97.1、`--locked --offline`、既定の並列）
+
+| 対象 | 通常版 | 全機能版 |
+| --- | --- | --- |
+| lib | 959 成功・1 ignored | 994 成功・1 ignored |
+| bin | 44 | 80 |
+| `tests/cli.rs` | 14 | 20 |
+| その他と doctest | 6・6 | 6・6 |
+| 合計 | 1,029 成功・1 ignored・失敗 0 | 1,106 成功・1 ignored・失敗 0 |
+
+直前の基準（1,004・1,080）との差は追加した試験の分（lib 23、bin 通常版 2・全機能版 3）。最終レビューの試験を加えた最終の形で、通常版 1 回・全機能版 3 回続けて失敗 0（全回帰と負荷の大きい測定は並行させていない）。`cargo fmt --all --check`、両構成の Clippy（`--all-targets -- -D warnings`）、`git diff --check` は成功。5E-3 の 42 シナリオと予算の 9 シナリオを完了済み 100 件で測った（[記録](benchmarks/5e-5c/README.md)）。
+
+不安定な失敗の経緯は下の「回帰の負荷と不安定な失敗」。
+
+### 最終レビュー（2026-12-02）
+
+- ローカル段階: リモートの候補だけが上限を超える場合に実行し、取り消しの件数が上限を超えれば基準を含めて止まる。基準の初期化・更新は数えない。`metadata` の承認とハッシュの照合、リモートの書き込み 0、`repreview_required`、取り消しと付け直しの分離、隔離中の再確認（隔離・保護範囲・アクティブ一覧・残りの行・残りの取り消しの一致）は維持。
+- 予算と `RunLatch`: 安全上限とプロジェクトの容量は、計画の作成と `recount_limits` で全候補に対して数え、`defer` は数え直さない。適用の途中の確認でも `verify_remaining` が全候補の安全上限（`plan.within_limits()`）を確認する。固定した選択の外の候補はすべて延期になり、選択済みにも補充にもならない。延期の行は範囲を持たず（`write_scope`・`approval_scope` が `None`）、`updates_baseline` も偽で、ラベルの取り消しは段階を決める前に計算する。予算のある種類は候補があれば 1 件以上選ぶので、必要な範囲が延期で省かれることはない。
+- 追加した試験: `outside_changes_between_budgeted_writes_stop_the_apply`（選択済み・延期・追加・削除・**全候補の上限超過**の 5 通り。どれも書き込み 1 件の後に `PlanChanged`、延期した候補は未実行、意図 0。上限超過の場合は次の計画が `Limits`）、`outside_excess_stops_an_unbudgeted_apply_alike`、`budgets_and_dormancy_combine_without_changing_either`（休止の行と個別 GET、延期した完了候補で休止が無効のまま）。
+- 測定の照合: `budget-semester-start` の「25 → 20 → 20」は、周期 0 が作成 20 と予算のない基本の 5 件（更新 2・完了 3）の合計で、作成は各周期 20 件。作成したタスクは 60 件（[記録](benchmarks/5e-5c/README.md)）。41 シナリオの一致は比較スクリプトが判定し、残る `revocation-and-update-limit` の変化（周期 0 のローカル段階の実行）は §7.2 のとおり。
+
+### 回帰の負荷と不安定な失敗（事実と推定）
+
+確かめた事実:
+
+- `budget_tests` の最初の形（完了済み 6 件、作成 60 の周期を含む 20 件が並列）で、全機能版の lib の全回帰が 5 回中 4 回、変更していないループバック試験 1〜2 件で失敗した（毎回違う試験。`webclass_auth`・`moodle_http`・`notion_apply`・`write_probe`・`course_setup`・`recovery_review` など、短い timeout や受け付けの期限を持つもの）。
+- 失敗した試験は単独では成功した。`--skip budget_tests` では 2 回とも成功した。`HEAD` の書き出したツリーでは 3 回ともこの種の失敗はなかった（下の 2 件を除く）。
+- 規模を縮めて 1 件ずつ実行する形にした後、全機能版の全回帰は 3 回続けて失敗 0（最終の形でも取り直した。下の検証）。
+
+推定: 新しい試験の合成サーバーと Capture の負荷で、ほかの試験の短い期限が間に合わなくなった。CPU と接続の負荷のどちらが主因かは確かめていない。
+
+未解明: `HEAD` を `git archive` で書き出したツリーの全機能版 lib では、`moodle::tests::malformed_calendar_or_event_fails_whole_parse` と `moodle_http::tests::sync_tests::sync_fetch_parse_and_validation_failures_leave_database_unchanged` が 3 回とも失敗した。作業ツリーでは毎回成功する。原因は調べていない。5E-5C の製品変更が原因である証拠はなく、修正はしていない。
+
+### 未検証と残るリスク
+
+- 毎周期のラベルの取り消しによる延期は残る（`revocation-every-cycle` は変更前と同じ 5 周期）。同一実行の再プレビューと無人の承認は Phase 4。
+- 予算は 1 回の適用の件数だけを制限する。周期をまたぐ累積の制限はない。予算で周期が増えるぶん要求は増える。
+- 完了済み 1,000 件での進行性の測定、時間の測定、Ubuntu・macOS。
+- 既存のループバック試験の期限は、並列の負荷が増えると不安定になる（上記）。試験を追加するときは負荷に注意する。
+- 旧版のバイナリが作った承認ファイルと DB を新版で読む試験は、承認の内容を以前の式で計算して比べる単体試験と、v3・v4 の許可を書き込んだ CLI 試験で代えた。旧版の実バイナリは使っていない。
+
+### 5E-5D への引き継ぎ
+
+観測の矛盾の原因（タスク ID と種類）の表示だけを改善する。`detail_conflict` の保護範囲と判定は変えない。
+
+### 5E-5E への追加の引き継ぎ
+
+- 5E-5B の最終レビューで、Notion の遮断の理由の本文が細切れに届くと、要求の timeout だけでは総時間を制限できないことが分かった（遮断の本文には総時間の上限を加えた）。**5E-5A の全件確認で、通常の成功応答の本文が細切れに届く場合にも実行期限（`deadline_seconds`）を超えないか**を別途確かめる必要がある。5E-5C は HTTP の本文の読み取りを変えていないので、今回は実装していない。
+- 障害シナリオの完了済み 1,000 件での測定、性能（時間）の反復測定、大規模な処理予算の測定、macOS・Ubuntu での検証。
+- 回帰試験の負荷による不安定性（上記）。
+
+Phase 4 以降: 周期をまたぐ累積の書き込み上限、継続的なローカル段階による延期、無人の承認と同一実行での再プレビュー。
+
+### 次の工程
+
+5E-5D（矛盾の原因の表示）は指示を受けてから始める。

@@ -48,11 +48,14 @@
     "max_todoist_requests": 10000,
     "max_notion_requests": 1000,
     "deadline_seconds": 3600
-  }
+  },
+  "budget": { "create": 1, "update": 2 }
 }
 ```
 
 相対の保存先は設定ファイルの親から解決します。旧設定はローカルのステータス確認と移行に使えます。オンライン操作と Reader の登録には、明示した `notion_reader_bot_id` が必要です。省略時の方向はメタデータ有効、完了は両方向無効、完了上限は両方向0件です。完了方向を有効にする構成にはその方向の正の上限と、完了・未完了それぞれの選択肢 ID が必要です。Notion 方向には別ボットの Writer 設定も必要です。`complete_option_id` は `completed_status_ids` のいずれかを指定します。実際の Notion スキーマと対象の親 DB は読み取り時に照合します。
+
+`budget` は省略できます（[処理予算](#安全上限と処理予算)）。
 
 タイトルには解決済み授業が一つの場合に授業名を付けます。手動ラベル・説明を保持し、管理する説明は Notion リンクのみに限定します。メモと提出URLは転送しません。
 
@@ -134,13 +137,15 @@ assignment-manager --config .\todoist.synthetic.json sync todoist --recover --ex
 
 プレビューは読み取り専用です。実行段階、候補数、基準、保留、未解決操作、上限、必要な承認と不足、適用可否を表示します。`--show-plan` は単独でも指定でき、変更前後や復旧意図の詳細を表示します。手動説明や認証を含み得る URL は表示から省きます。ステータス・メタデータだけのプレビューに Completion Writer の資格情報は不要です。Writer が必要な場合は不足やボット不一致を表示し、その段階の書き込みを拒否します。
 
-確認した `todoist-integrated-v6` ハッシュの完全な値を渡します。直前の版の `todoist-integrated-v5` は `plan_hash_version_unsupported`（`blocked`、終了コード2）で拒否し、通信しません。この拒否は、復元の停止中（`restore_pending`）の判定より先に行います。それより古い版は引数エラーになります。適用時は Writer ロック下で最新状態から未解決意図、隔離範囲、通常計画を再計算します。ハッシュが異なる場合は再プレビューが必要です。基準状態だけの更新にも確認済みハッシュを使用します。通常承認は `integrated-sync-v4`、方向別の復旧承認は `integrated-sync-v2` で照合します。以前の通常承認（v3）は `stale` になり、書き込みは `approval_stale` で止まるため、[版の更新](#版の更新と旧版への戻し方)の手順で許可し直します。復旧承認はそのまま使えます。
+確認した `todoist-integrated-v7` ハッシュの完全な値を渡します。以前の版の `todoist-integrated-v5`・`todoist-integrated-v6` は `plan_hash_version_unsupported`（`blocked`、終了コード2）で拒否し、通信しません。この拒否は、復元の停止中（`restore_pending`）の判定より先に行います。それより古い版は引数エラーになります。適用時は Writer ロック下で最新状態から未解決意図、隔離範囲、通常計画を再計算します。ハッシュが異なる場合は再プレビューが必要です。基準状態だけの更新にも確認済みハッシュを使用します。通常承認は `integrated-sync-v5`、方向別の復旧承認は `integrated-sync-v2` で照合します。以前の通常承認（v3・v4）は `stale` になり、書き込みは `approval_stale` で止まるため、[版の更新](#版の更新と旧版への戻し方)の手順で許可し直します。復旧承認はそのまま使えます。
 
 復旧、ローカル基準・所有権更新、新規書き込みの順に段階を選びます。復旧候補は現在の観測で確定できる読み戻し、初回送信が可能な `prepared`、条件を満たした再送の順に選び、同順位ではページ ID 順とします。対象単位で確認できない候補は `recovery` に理由を表示します。選んだ `selected_recovery` に必要な承認は `required_approvals` と `missing_approvals` で確認できます。選択済みの復旧が承認不足、上限超過、前提の変化で停止した場合は再プレビューが必要です。一方だけの再オープンは保留になります。
 
 実行可能な復旧がない場合、`isolation` に未解決意図、保護するページとタスクの階層、新規作成の制限、全体停止理由を表示します。`--apply` でレビュー済みの独立した通常操作を適用できます。`isolation.blocked_operations` には隔離で保留した通常操作の種別と理由を表示します。通常計画の上限は実行可と判定された操作の全件に適用します。複数操作の途中に保護範囲や保留意図が変化した場合は停止します。
 
 復旧段階の `recovery_sends` は選ばれた1件の書き込み消費数で、読み戻しは0件、初回送信や再送は1件です。該当種別の上限が0なら送信を拒否します。未選択の候補と背景計画は復旧の上限に加算しません。背景計画の件数と上限超過は引き続き表示し、新規書き込み段階では通常計画全体に従来の上限を適用します。
+
+ローカル段階（`local_state`）は、所有ラベルの取り消しの件数だけを安全上限（`limits.update`）で判定します。新規書き込みの候補が上限を超えていても、取り消しが上限内なら実行できます（[安全上限と処理予算](#安全上限と処理予算)）。
 
 `--recover` は復旧段階専用で、`--apply` でも復旧を実行できます。1回につき最大1件を扱い、その結果を反映した計画を改めて確認できるようにします。`repreview_required` が true なら次の操作前に新しいプレビューを取ります。復旧上限は1回の実行に適用されるため、定期実行に組み込む場合は実行周期内の累積書き込みにも別途上限が必要です。
 
@@ -187,6 +192,42 @@ HTTP の再試行の回数と待ち時間は次のとおりで、この版でも
 | `rate_limits` | サービスごとの `service`、`reason`、`retry_after_seconds`。値はサービスをまたいで混ぜない |
 
 `error` は停止した直接の原因です。送信の後の読み戻しの失敗のように、`error` が `operation_needs_recovery` や `operation_unconfirmed` で、流量制限が上の項目にだけ現れることがあります。`retry_after_seconds` は報告だけで、製品は次の実行を待ったり予約したりしません（定期実行は Phase 4 以降）。`529` は流量制限に数えません。
+
+## 安全上限と処理予算
+
+### 安全上限
+
+`limits.create`・`limits.update`・`completion_limits.to_todoist`・`completion_limits.to_notion` とプロジェクトの容量は安全上限です。上限は**処理予算で選ぶ前の全候補**で判定し、超えた種類が1つでもあれば新規書き込みは `limits_exceeded`（終了コード2）で止まります。処理予算で上限超過を避けることはできません。`--accept-exceeded-limits` のような上書きはありません。上限を変えて進める場合は、設定を変更し、通常の範囲を許可し直し、新しい `--dry-run` のハッシュを確認します（設定は承認の内容に含まれるので、変更すると通常の許可は `stale` になります）。
+
+段階ごとの判定:
+
+| 段階 | 判定 |
+|---|---|
+| `recovery` | 選んだ1件の送信を復旧の上限で判定（従来どおり） |
+| `local_state` | 所有ラベルの取り消しの件数が `limits.update` を超えたら停止（`revocation_limit_error`）。基準の初期化・更新は数えない。新規書き込みの候補の超過では止めない |
+| `new_writes` | 全候補で安全上限を判定し、超えていなければ処理予算で選ぶ |
+
+ローカル段階でも、取り消しに必要な `metadata` の承認、ハッシュの一致、適用直前の再照合は従来どおりです。ローカル段階はリモートに書き込まず、適用後は `repreview_required: true` です。新規書き込みの候補の上限超過（`metadata_limit_errors`・`completion_limit_errors`）は、ローカル段階の出力とハッシュにも残ります。取り消し（`local_state`）と同じ授業ラベルの付け直し（次の周期の `new_writes` の更新）は別の操作で、付け直しは更新の上限と予算に数えます。1回の適用でローカル段階から未承認の新規書き込みへ進むことはありません。
+
+### 処理予算（`budget`）
+
+1回の適用で実行する新規書き込みの件数を、種類ごとに独立して制限します。既定では無効です。
+
+| 項目 | 対象 | 値 |
+|---|---|---|
+| `budget.create` | Todoist の作成 | 省略・`null` は予算なし（従来どおり）。指定するなら 1 以上で `limits.create` 以下 |
+| `budget.update` | Todoist の更新（ラベルの付け直しを含む） | 1 以上で `limits.update` 以下 |
+| `budget.to_todoist` | Todoist への完了 | 1 以上で `completion_limits.to_todoist` 以下 |
+| `budget.to_notion` | Notion への完了 | 1 以上で `completion_limits.to_notion` 以下 |
+
+- **0 は不正**です（その種類を永久に実行しない設定になり、方向の無効化と重なるため）。範囲外、負数、小数、文字列、未知の項目は `configuration_invalid` で、通信しません。方向が無効で上限が0の種類には予算を指定できません。
+- **境界値**: 1 は1件ずつ。安全上限と同じ値は、上限内の候補をすべて選ぶので予算なしと同じ選択になりますが、予算の値はハッシュと承認の内容に入ります。
+- **選択**: 安全上限の判定の後、新規書き込みの段階でだけ選びます。種類ごとに Notion のページ ID の昇順で予算の件数まで選びます。実行の順序（計画の行の順）は変わりません。復旧段階とローカル段階には適用しません。
+- **`deferred`（延期）**: 選ばれなかった候補です。`held`・`unchanged`・`confirmed` とは別に数え、承認の範囲を要求せず、実行しません。dry-run の `plan_counts.deferred` と `deferred`（ページ ID・種類・理由 `budget`）、適用結果の `counts.deferred` と状態 `deferred` に出ます。延期が残る適用は `repreview_required: true` です。
+- **次の周期**: 延期した候補は、新しい `--dry-run` で選び直し、その時点のハッシュと承認を確認してから実行します。前のハッシュでは実行できません（`plan_hash_mismatch`）。
+- **1回の適用の中**: 最初の確認で選んだ候補だけを実行します。書き込みが確定して予算に空きができても、延期した候補を補充しません。書き込みの直前の確認でも選択をやり直しません。外部の変更で計画が変われば停止し（`plan_hash_mismatch`）、再プレビューが必要です。流量制限や結果不明でも従来どおり止まり、結果不明の意図は次の周期の復旧段階（予算の対象外）で扱います。
+- 予算の値は計画ハッシュと通常承認の内容に入ります。予算を変えると通常の3範囲の許可は `stale` になり、許可し直しが必要です。復旧の許可はそのままです。予算を無効に戻した場合も同じで、以前に予算なしの設定で許可して解除していない範囲だけが再び有効になります（ほかの設定を戻した場合と同じ）。不要な許可は `--disable-writes --scope` で解除してください。
+- 永続的な範囲の許可（`--enable-writes`）は「どの種類を書いてよいか」、ハッシュは「この計画のこの選択を実行してよいか」の確認です。予算で延期した候補には、毎回の計画の確認が必要です。
 
 ## 完了済み紐付けの休止
 
@@ -254,36 +295,37 @@ assignment-manager --config .	odoist.synthetic.json sync todoist --full-observat
 
 ## 版の更新と旧版への戻し方
 
-計画ハッシュは v5 から v6、通常承認は `integrated-sync-v3` から `integrated-sync-v4` になりました。復旧承認（`integrated-sync-v2`）と StateStore の schema v2 は変わりません。未解決の意図は、以前の版で作られたものもそのまま復旧できます。
+5E-5C で計画ハッシュは v6 から v7、通常承認は `integrated-sync-v4` から `integrated-sync-v5` になりました（5E-5A では v5→v6、v3→v4）。復旧承認（`integrated-sync-v2`）と StateStore の schema v2 は変わりません。未解決の意図は、以前の版で作られたものもそのまま復旧できます。復旧の許可の内容は以前の版と同じなので、更新しても `current` のままです。
 
 **更新するとき**: 定期実行を止めて新しいバイナリを置き、通常の3範囲を解除してから、必要な範囲だけを許可し直します。`--disable-writes` の範囲省略は復旧の許可も消すので使いません。
 
 ```powershell
-assignment-manager --config .	odoist.synthetic.json sync todoist --disable-writes --scope metadata
+assignment-manager --config .\todoist.synthetic.json sync todoist --disable-writes --scope metadata
 ```
 
 ```powershell
-assignment-manager --config .	odoist.synthetic.json sync todoist --disable-writes --scope complete-todoist
+assignment-manager --config .\todoist.synthetic.json sync todoist --disable-writes --scope complete-todoist
 ```
 
 ```powershell
-assignment-manager --config .	odoist.synthetic.json sync todoist --disable-writes --scope complete-notion
+assignment-manager --config .\todoist.synthetic.json sync todoist --disable-writes --scope complete-notion
 ```
 
 ```powershell
-assignment-manager --config .	odoist.synthetic.json sync todoist --status --human
+assignment-manager --config .\todoist.synthetic.json sync todoist --status --human
 ```
 
-`approvals` の `metadata_write`、`complete_todoist`、`complete_notion` が **`missing`** であることを確かめます。**`stale` は解除済みではありません。** 古い許可が残っている可能性があります。例外は `legacy_approval_ignored: true` の場合で、旧 v1 の承認ファイルがあると `metadata_write` は解除後も `stale` と表示します。このファイルはどちらの版も権限に使いませんが、`todoist-write-approval.v2.json` の `grants` に `metadata_write` がないことを確かめてください。解除が `approval_revoke_all_required` で失敗する場合は、承認ファイルを読めていないので、範囲省略の `--disable-writes` を実行し、必要な復旧の範囲も許可し直します。
+`approvals` の `metadata_write`、`complete_todoist`、`complete_notion` が **`missing`** であることを確かめます。**`stale` は解除済みではありません。** 古い許可が残っている可能性があります。例外は `legacy_approval_ignored: true` の場合で、旧 v1 の承認ファイルがあると `metadata_write` は解除後も `stale` と表示します。このファイルはどの版も権限に使いませんが、`todoist-write-approval.v2.json` の `grants` に `metadata_write` がないことを確かめてください。解除が `approval_revoke_all_required` で失敗する場合は、承認ファイルを読めていないので、範囲省略の `--disable-writes` を実行し、必要な復旧の範囲も許可し直します。
 
-確認の後、必要な範囲を `--enable-writes --scope` で許可し、`--dry-run` で v6 のハッシュを取り直します。更新後の最初の `--full-observation` は推奨です（必須ではありません）。
+確認の後、必要なら `budget` を設定し、必要な範囲を `--enable-writes --scope` で許可し、`--dry-run` で v7 のハッシュを取り直します。予算を後から変える場合も、同じく通常の範囲の許可し直しが必要です。更新後の最初の `--full-observation` は推奨です（必須ではありません）。
 
-**旧版に戻すとき**: 順序を守ります。通常の許可を残したまま戻すと、以前の v3 の許可が再び有効になることがあります（設定が同じなら承認の内容も同じになるため）。製品は承認ファイルを自動で削除しません。
+**旧版に戻すとき**: 順序を守ります。通常の許可を残したまま戻すと、以前の版（v3・v4）の許可が再び有効になることがあります（設定が同じなら承認の内容も同じになるため）。製品は承認ファイルを自動で削除しません。
 
-1. 定期実行を止め、**新しいバイナリで**上の3つの解除と `--status` の確認を行う。
-2. 設定ファイルから `full_observation` を削除する（旧版は未知の項目を拒否する）。
+1. 定期実行を止め、**新しいバイナリで**上の3つの解除と `--status` の確認を行う（3範囲が `missing`）。これで v5 の許可も、更新時に残っていた v3・v4 の許可も消えます。
+2. 設定ファイルから、戻し先の版が知らない項目を削除する。5E-5B 以前（v6・`integrated-sync-v4`）へは `budget`、5E-5A より前へは `budget` と `full_observation`（旧版は未知の項目を拒否する）。
 3. 旧版のバイナリを置き、`--status` で通常の3範囲が `missing` であることを確かめる。`current` があれば、その版で解除してから進む。
-4. 必要な範囲を明示的に許可し直し、`--dry-run` で v5 のハッシュを取り直す。
+4. 必要な範囲を明示的に許可し直し、`--dry-run` で戻し先の版のハッシュ（5E-5A・5B は v6）を取り直す。旧版は v7 のハッシュを受け付けない。
+5. 旧版には処理予算がないので、全候補を1回で実行する（安全上限は従来どおり）。延期していた候補は、旧版の最初の計画にそのまま現れる。
 
 ## JSON と終了コード
 
