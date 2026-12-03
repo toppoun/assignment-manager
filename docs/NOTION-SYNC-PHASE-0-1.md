@@ -2,6 +2,8 @@
 
 対象ブランチは `feature/notion-sync`。開始時のHEADは `dffb4a9c74b9787954af95dfa6e51be1f7e1a4de`、作業ツリーはクリーンだった。比較元 `feature/web-migration` のローカル参照も同じコミットを指していた。
 
+以下の件数と旧 SQLite 保存経路は当時の記録です。現行の検証コマンドは [Checks](../README.md#checks) を参照してください。
+
 ## Phase 0の基準とPhase 1の再検証
 
 Windows x86_64 MSVC、Rust/Cargo 1.97.1、Node.js 24.12.0で実行。Cargoのテスト・ビルド・Clippyは `--locked --offline` を指定した。
@@ -34,7 +36,7 @@ Windows x86_64 MSVC、Rust/Cargo 1.97.1、Node.js 24.12.0で実行。Cargoのテ
 
 [`src/sync/acquisition.rs`](../src/sync/acquisition.rs) の `acquire_moodle`、`acquire_webclass_group`、`acquire_webclass_once`、`acquire_webclass_with_reauth` を `assignment_manager::sync` から利用できる。認証済みWebClassセッションまたはMoodleクライアントを借り、SQLiteを開かずに検証済み候補、正の観測、観測時刻、授業の外部識別情報を取得できる。WebClass全体の結果では、成功済みグループと最終結果を保持する。再認証前後の試行を時系列で返すため、同じキーが別の試行に現れ得る。
 
-[`src/sync.rs`](../src/sync.rs) の既存SQLite入口は同じ取得・検証と再認証処理を使用する。Moodleの授業リンクとWebClassの授業・課題バッチを既存順序で受け取ることで、書き込みや検証の失敗で停止する位置を維持する。WebClassの授業スコープ定数は [`src/import.rs`](../src/import.rs) に移し、[`src/persistence.rs`](../src/persistence.rs) からも従来の名前で参照できる。
+取得・検証と再認証は [`src/sync/acquisition.rs`](../src/sync/acquisition.rs) にあり、Moodle の授業キーと WebClass の授業・課題バッチを既存の順序で扱う。WebClass の授業スコープ定数は [`src/import.rs`](../src/import.rs) に置く。
 
 [`src/secured_sync_tests.rs`](../src/secured_sync_tests.rs) に4件を追加した。SQLiteを開く前に両取得元の取得を完了し、同じ合成応答を従来経路で取り込んだ結果と比較する。取得データの正規化、グループをまたぐ外部キー、除外対象を含む重複・グループ不一致・期限不正、空の候補、途中失敗、再認証の成功・二度目の失効、秘密を含まない診断出力を検証する。
 

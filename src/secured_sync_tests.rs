@@ -1,16 +1,15 @@
-//! Core-side secured E2E: actual TLS/SSO, parser, observation and SQLite v3.
+//! Core-side secured E2E: actual TLS/SSO, parser, observation and Notion input.
 //! Nested in the existing protocol fixture module so no CA/DNS seam is exported.
 use super::*;
 use crate::{
-    domain::{CompletionState, Deadline},
-    import::{AssignmentCandidate, ExternalRecordKey, OriginKind},
+    domain::{Deadline, SubmissionTarget},
+    import::{ExternalRecordKey, OriginKind},
     moodle_http::{MoodleExportKind, MoodleFeed},
     notion::{self, DeferredReason, NotionSnapshot, PlanAction, SyncInput},
     observation::{ObservationValidationError, SyncScope},
-    persistence::SqliteStore,
     secured_sync::SecuredSyncClients,
     sync::{
-        self, AcquiredWebClassCourses, MoodleSyncError, SourceCourse, WebClassCourseListError,
+        self, AcquiredWebClassCourses, MoodleSyncError, WebClassCourseListError,
         WebClassCredentialProvider, WebClassReauthSyncError, WebClassSyncError,
     },
     university_network::{NetworkError, Transport},
@@ -1138,29 +1137,6 @@ fn key(group: &str) -> ExternalRecordKey {
     }
 }
 
-fn assert_import_matches(
-    store: &SqliteStore,
-    candidate: &AssignmentCandidate,
-    course: &SourceCourse,
-) {
-    let assignment = store
-        .find_assignment_by_external_key(&candidate.external_key)
-        .unwrap()
-        .unwrap();
-    assert_eq!(assignment.title, candidate.title);
-    assert_eq!(assignment.deadline, candidate.deadline);
-    assert_eq!(assignment.submission, candidate.submission);
-    assert_eq!(assignment.submission_url, None);
-    assert_eq!(candidate.submission_url, None);
-    let key = &course.external_key;
-    let stored_course = store
-        .find_course_by_source(key.origin, &key.scope, &key.id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(assignment.course_id.as_ref(), Some(&stored_course.id));
-    assert_eq!(stored_course.name, course.name);
-}
-
 #[test]
 fn course_preview_calendar_reads_categories_on_start_events_and_rejects_duplicate_uids() {
     let mut flow = flow();
@@ -1191,7 +1167,7 @@ fn course_preview_calendar_reads_categories_on_start_events_and_rejects_duplicat
 }
 
 #[test]
-fn acquisition_without_a_store_matches_both_legacy_imports() {
+fn acquisition_preserves_both_sources_across_equivalent_responses() {
     let mut f = flow();
     f.exchanges[2].extend(full_sync());
     f.exchanges[2].extend(full_sync());
@@ -1274,27 +1250,31 @@ fn acquisition_without_a_store_matches_both_legacy_imports() {
         assert!(!output.contains(marker));
     }
 
-    // The independent fetches above complete before SQLite is opened.
-    let mut store = SqliteStore::open(":memory:").unwrap();
-    let moodle_summary = sync::sync_moodle_once(&moodle_client, &feed, &mut store).unwrap();
-    assert_eq!(moodle_summary.created, moodle_candidates.len());
+    let repeated_moodle = sync::acquire_moodle(&moodle_client, &feed).unwrap();
+    assert_eq!(
+        repeated_moodle.assignments().batch().as_slice(),
+        moodle_candidates
+    );
     for candidate in moodle_candidates {
-        assert_import_matches(
-            &store,
-            candidate,
-            moodle.course_for(&candidate.external_key).unwrap(),
+        assert_eq!(
+            repeated_moodle.course_for(&candidate.external_key),
+            moodle.course_for(&candidate.external_key)
         );
     }
-    let webclass_summary = sync::sync_webclass_all_once(&session, &mut store).unwrap();
-    assert_eq!(webclass_summary.assignments_created, keys.len());
-    for (course, group) in courses.iter().zip(webclass.groups) {
+
+    let repeated_webclass = sync::acquire_webclass_once(&session);
+    assert_eq!(repeated_webclass.result(), Ok(()));
+    assert_eq!(repeated_webclass.groups().len(), courses.len());
+    for ((course, original), repeated) in courses
+        .iter()
+        .zip(webclass.groups)
+        .zip(repeated_webclass.groups())
+    {
         assert_eq!(
-            group.observation().scope(),
+            repeated.observation().scope(),
             &SyncScope::WebClassContents(course.external_key.id.clone())
         );
-        for candidate in group.batch().as_slice() {
-            assert_import_matches(&store, candidate, course);
-        }
+        assert_eq!(repeated.batch().as_slice(), original.batch().as_slice());
     }
     finish_all(servers);
 }
@@ -1387,7 +1367,7 @@ fn acquisition_reports_a_partial_failure_with_validated_groups() {
 }
 
 #[test]
-fn secured_sources_matrix_tls_sso_to_sqlite_and_safe_failures() {
+fn secured_sources_matrix_tls_sso_to_notion_input_and_safe_failures() {
     for (moodle_ok, webclass_ok) in [(true, true), (false, true), (true, false), (false, false)] {
         let mut f = flow();
         if webclass_ok {
@@ -1398,57 +1378,53 @@ fn secured_sources_matrix_tls_sso_to_sqlite_and_safe_failures() {
         let (mut clients, servers, _) =
             start(f, vec![moodle_response(if moodle_ok { 200 } else { 503 })]);
         clients.begin_run();
-        let mut store = SqliteStore::open(":memory:").unwrap();
-        let moodle = sync::sync_moodle_once(&clients.moodle().unwrap(), &feed(), &mut store);
+        let moodle = sync::acquire_moodle(&clients.moodle().unwrap(), &feed());
         assert_eq!(moodle.is_ok(), moodle_ok);
         let mut session = clients
             .authenticator()
             .login(HoseiCredentials::new(STUDENT, PASSWORD))
             .unwrap();
-        let result = sync::sync_webclass_all_with_reauth(
+        let mut provider = Provider(0);
+        let webclass = sync::acquire_webclass_with_reauth(
             &mut session,
             &clients.authenticator(),
-            &mut Provider(0),
-            &mut store,
+            &mut provider,
         );
-        assert_eq!(result.is_ok(), webclass_ok);
-        if let Err(error) = result {
+        assert_eq!(webclass.result().is_ok(), webclass_ok);
+        assert_eq!(provider.0, 0);
+        if let Err(error) = webclass.result() {
             assert!(error.source().is_none());
             for secret in SECRETS {
                 assert!(!format!("{error:?} {error}").contains(secret));
             }
         }
+        let input = SyncInput::from_acquisitions(moodle.as_ref().ok(), Some(&webclass)).unwrap();
         assert_eq!(
-            store
-                .find_assignment_by_external_key(&key("fixture-course-001"))
-                .unwrap()
-                .is_some(),
-            webclass_ok
+            input.assignments().len(),
+            usize::from(moodle_ok) + 9 * usize::from(webclass_ok)
         );
         finish_all(servers);
     }
 }
 
 #[test]
-fn secured_session_reuse_budget_reset_duplicates_completion_and_positive_observation() {
+fn secured_session_reuse_resets_budget_and_preserves_source_identities() {
     let mut f = flow();
     f.exchanges[2].extend(full_sync());
     f.exchanges[2].extend(full_sync());
-    // Third run sees an empty course list: absence must not remove data/observations.
     f.exchanges[2].push(
         Exchange::new("GET", COURSES, 200, "[]")
             .json_response()
             .cookie("wc_test", "synthetic-cookie"),
     );
     let (mut clients, servers, _) = start(f, vec![moodle_response(200), moodle_response(200)]);
-    let mut store = SqliteStore::open(":memory:").unwrap();
     clients.begin_run();
     let mc = clients.moodle().unwrap();
+    let first_moodle = sync::acquire_moodle(&mc, &feed()).unwrap();
+    assert_eq!(first_moodle.assignments().batch().as_slice().len(), 1);
     assert_eq!(
-        sync::sync_moodle_once(&mc, &feed(), &mut store)
-            .unwrap()
-            .created,
-        1
+        first_moodle.assignments().batch().as_slice()[0].submission,
+        SubmissionTarget::Unknown
     );
     let mut session = clients
         .authenticator()
@@ -1457,91 +1433,47 @@ fn secured_session_reuse_budget_reset_duplicates_completion_and_positive_observa
     assert!(clients.owns_session(&session));
     assert!(!SecuredSyncClients::new(NetworkPolicy::default()).owns_session(&session));
     let mut provider = Provider(0);
-    let first = sync::sync_webclass_all_with_reauth(
-        &mut session,
-        &clients.authenticator(),
-        &mut provider,
-        &mut store,
-    )
-    .unwrap();
-    assert_eq!(first.assignments_created, 9);
-    let list = crate::query::load_assignment_list(&store).unwrap();
-    assert_eq!(list.len(), 10);
-    // Moodle source identity does not establish a submission target.
-    // Preserve the existing Unknown mapping rather than inferring one here.
+    let first =
+        sync::acquire_webclass_with_reauth(&mut session, &clients.authenticator(), &mut provider);
+    assert_eq!(first.result(), Ok(()));
+    let groups = first.attempts()[0].groups();
+    assert_eq!(groups.len(), 3);
     assert_eq!(
-        list.iter()
-            .filter(|a| a.submission == crate::domain::SubmissionTarget::Unknown)
-            .count(),
-        1
-    );
-    assert_eq!(
-        list.iter()
-            .filter(|a| a.submission == crate::domain::SubmissionTarget::WebClass)
-            .count(),
+        groups
+            .iter()
+            .map(|group| group.batch().as_slice().len())
+            .sum::<usize>(),
         9
     );
-    eprintln!("Synthetic secured smoke: SQLite v3 list = 10 (Moodle 1, WebClass 9)");
-    let item = store
-        .find_assignment_by_external_key(&key("fixture-course-001"))
-        .unwrap()
-        .unwrap();
-    store
-        .set_completion(&item.id, CompletionState::Completed)
-        .unwrap();
-    clients.begin_run(); // same transport and jar, new resource accounting only
-    assert_eq!(
-        sync::sync_moodle_once(&mc, &feed(), &mut store)
-            .unwrap()
-            .unchanged,
-        1
+    assert!(
+        groups
+            .iter()
+            .flat_map(|group| group.batch().as_slice())
+            .all(|item| item.submission == SubmissionTarget::WebClass)
     );
-    let second = sync::sync_webclass_all_with_reauth(
-        &mut session,
-        &clients.authenticator(),
-        &mut provider,
-        &mut store,
-    )
-    .unwrap();
-    assert_eq!(second.assignments_created, 0);
-    assert_eq!(second.assignments_unchanged, 9);
-    assert_eq!(provider.0, 0);
-    assert_eq!(
-        store.get_assignment(&item.id).unwrap().unwrap().completion,
-        CompletionState::Completed
-    );
-    let seen = store
-        .get_assignment_last_seen_at(&key("fixture-course-001"))
-        .unwrap();
+    let initial_input = SyncInput::from_acquisitions(Some(&first_moodle), Some(&first)).unwrap();
+
     clients.begin_run();
-    sync::sync_webclass_all_with_reauth(
-        &mut session,
-        &clients.authenticator(),
-        &mut provider,
-        &mut store,
-    )
-    .unwrap();
-    assert_eq!(
-        store
-            .get_assignment_last_seen_at(&key("fixture-course-001"))
-            .unwrap(),
-        seen
-    );
+    let second_moodle = sync::acquire_moodle(&mc, &feed()).unwrap();
+    let second =
+        sync::acquire_webclass_with_reauth(&mut session, &clients.authenticator(), &mut provider);
+    assert_eq!(second.result(), Ok(()));
+    let repeated_input = SyncInput::from_acquisitions(Some(&second_moodle), Some(&second)).unwrap();
+    assert_eq!(repeated_input.assignments(), initial_input.assignments());
+
+    clients.begin_run();
+    let empty =
+        sync::acquire_webclass_with_reauth(&mut session, &clients.authenticator(), &mut provider);
+    assert_eq!(empty.result(), Ok(()));
     assert!(
-        store
-            .get_last_synced_at(&SyncScope::WebClassCourses)
+        empty.attempts()[0]
+            .course_list()
             .unwrap()
-            .is_some()
+            .courses()
+            .is_empty()
     );
-    assert!(
-        store
-            .find_assignment_by_external_key(&key("fixture-course-001"))
-            .unwrap()
-            .is_some()
-    );
-    eprintln!(
-        "Synthetic secured smoke: repeated sync = 0 created; completion and positive observations retained; one SSO session reused"
-    );
+    assert!(empty.attempts()[0].groups().is_empty());
+    assert_eq!(provider.0, 0);
     finish_all(servers);
 }
 
@@ -1628,47 +1560,6 @@ fn acquisition_retains_both_attempts_and_reauthenticates_only_once() {
 }
 
 #[test]
-fn secured_partial_commit_and_auth_expired_retry_once_keeps_policy_and_cookie_partition() {
-    for second_expiry in [false, true] {
-        let (mut clients, servers, _) = start(flow_with_expiry_and_retry(second_expiry), vec![]);
-        clients.begin_run();
-        let mut store = SqliteStore::open(":memory:").unwrap();
-        let mut session = clients
-            .authenticator()
-            .login(HoseiCredentials::new(STUDENT, PASSWORD))
-            .unwrap();
-        let mut provider = Provider(0);
-        let result = sync::sync_webclass_all_with_reauth(
-            &mut session,
-            &clients.authenticator(),
-            &mut provider,
-            &mut store,
-        );
-        assert_eq!(provider.0, 1);
-        assert!(clients.owns_session(&session));
-        if second_expiry {
-            assert_eq!(
-                result,
-                Err(WebClassReauthSyncError::Sync(
-                    WebClassSyncError::AuthExpired
-                ))
-            );
-        } else {
-            let counts = result.unwrap();
-            assert_eq!(counts.assignments_created, 6);
-            assert_eq!(counts.assignments_unchanged, 3);
-        }
-        assert!(
-            store
-                .find_assignment_by_external_key(&key("fixture-course-001"))
-                .unwrap()
-                .is_some()
-        );
-        finish_all(servers);
-    }
-}
-
-#[test]
 fn secured_moodle_body_limit_and_policy_missing_stop_safely() {
     // Empty scripts are tripwires: any unexpected request remains on the bound listener.
     let mut f = flow();
@@ -1678,7 +1569,6 @@ fn secured_moodle_body_limit_and_policy_missing_stop_safely() {
     let mut oversized = moodle_response(200);
     oversized.response_bytes = Some(vec![b'x'; 8 * 1024 * 1024 + 1]);
     let (mut clients, servers, calls) = start(f, vec![oversized]);
-    let mut store = SqliteStore::open(":memory:").unwrap();
     clients.begin_run();
     assert_eq!(
         clients.validate_moodle_url("https://127.0.0.1/private"),
@@ -1686,8 +1576,8 @@ fn secured_moodle_body_limit_and_policy_missing_stop_safely() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(
-        sync::sync_moodle_once(&clients.moodle().unwrap(), &feed(), &mut store),
-        Err(sync::MoodleSyncError::Fetch)
+        sync::acquire_moodle(&clients.moodle().unwrap(), &feed()).unwrap_err(),
+        sync::MoodleSyncError::Fetch
     );
     finish_all(servers);
     let mut missing = SecuredSyncClients::new(NetworkPolicy::default());
@@ -1697,13 +1587,13 @@ fn secured_moodle_body_limit_and_policy_missing_stop_safely() {
         Err(NetworkError::Policy)
     );
     assert_eq!(
-        sync::sync_moodle_once(&missing.moodle().unwrap(), &feed(), &mut store),
-        Err(sync::MoodleSyncError::Fetch)
+        sync::acquire_moodle(&missing.moodle().unwrap(), &feed()).unwrap_err(),
+        sync::MoodleSyncError::Fetch
     );
 }
 
 #[test]
-fn secured_course_and_import_batch_limits_reject_before_source_writes() {
+fn secured_course_and_candidate_limits_reject_before_notion_planning() {
     for oversized_courses in [true, false] {
         let mut f = flow();
         if oversized_courses {
@@ -1742,47 +1632,39 @@ fn secured_course_and_import_batch_limits_reject_before_source_writes() {
         }
         let (mut clients, servers, _) = start(f, vec![moodle_response(200)]);
         clients.begin_run();
-        let mut store = SqliteStore::open(":memory:").unwrap();
-        sync::sync_moodle_once(&clients.moodle().unwrap(), &feed(), &mut store).unwrap();
+        let moodle = sync::acquire_moodle(&clients.moodle().unwrap(), &feed()).unwrap();
         let mut session = clients
             .authenticator()
             .login(HoseiCredentials::new(STUDENT, PASSWORD))
             .unwrap();
-        let result = sync::sync_webclass_all_with_reauth(
+        let mut provider = Provider(0);
+        let webclass = sync::acquire_webclass_with_reauth(
             &mut session,
             &clients.authenticator(),
-            &mut Provider(0),
-            &mut store,
+            &mut provider,
         );
         let expected = if oversized_courses {
             WebClassSyncError::CourseValidation
         } else {
             WebClassSyncError::Validation
         };
-        assert_eq!(result, Err(WebClassReauthSyncError::Sync(expected)));
-        assert!(
-            store
-                .find_assignment_by_external_key(&key("fixture-course-001"))
-                .unwrap()
-                .is_none()
-        );
         assert_eq!(
-            store
-                .find_webclass_course_id("fixture-course-001")
-                .unwrap()
-                .is_none(),
-            oversized_courses
+            webclass.result(),
+            Err(WebClassReauthSyncError::Sync(expected))
         );
-        let moodle_key = ExternalRecordKey {
-            origin: OriginKind::Moodle,
-            scope: "default.course-related".into(),
-            id: "1001@cms.example.edu".into(),
+        let [attempt] = webclass.attempts() else {
+            panic!("one fetch attempt")
         };
+        assert!(attempt.groups().is_empty());
+        assert_eq!(attempt.course_list().is_none(), oversized_courses);
+        assert_eq!(provider.0, 0);
+        let input = SyncInput::from_acquisitions(Some(&moodle), Some(&webclass)).unwrap();
+        assert_eq!(input.assignments().len(), 1);
         assert!(
-            store
-                .find_assignment_by_external_key(&moodle_key)
-                .unwrap()
-                .is_some()
+            input
+                .assignments()
+                .values()
+                .all(|assignment| assignment.source == notion::UniversitySource::Moodle)
         );
         finish_all(servers);
     }

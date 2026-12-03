@@ -716,7 +716,6 @@ pub(super) fn test_state_dir() -> tempfile::TempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::persistence::SqliteStore;
 
     const TARGET: &str = "00000000-0000-4000-8000-000000000001";
     const PAGE: &str = "00000000-0000-4000-8000-000000000002";
@@ -744,7 +743,15 @@ mod tests {
         ));
 
         let legacy = path.with_file_name("assignment-manager.db");
-        drop(SqliteStore::open(&legacy).unwrap());
+        let connection = Connection::open(&legacy).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE assignments (id TEXT PRIMARY KEY);
+                 INSERT INTO assignments VALUES ('synthetic-assignment');
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        drop(connection);
         let old_db = fs::read(&legacy).unwrap();
         assert_eq!(
             StateStore::initialize(&legacy, TARGET),

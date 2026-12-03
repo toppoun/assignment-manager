@@ -48,7 +48,7 @@ cargo run --locked --offline -- university-check moodle --allow-university-read
 
 現行の認証はOpenAM、SAML、CSSOにPOSTし、条件によっては同意を送信する。既存の `acquire_webclass_once` は認証済みクライアントからGETだけを行うが、承認済みセッションをCLIへ渡す入口はない。GET限定の試験には、大学が許容するセッション受け渡し方式の確認と、実装前の報告・承認が必要。認証POSTを許可する方式を選ぶ場合は、通信先・SSOの操作・同意・再認証の範囲を先に別途承認する。どちらの方式でも、現行originと大学利用条件を確認し、最初の読み取りは授業一覧と授業別contentsを対象とする。
 
-[既存の大学通信方針](WEB-NETWORK-SECURITY.md) · [現行ホストの確認状況](PHASE-WEB-4B3-PREFLIGHT.md) · [既存の実通信計画](WEB-REAL-SYNC-SMOKE-PLAN.md)
+[大学通信と認証の現行手順](WEB-NETWORK-SECURITY.md)
 
 ## 両OSの検証とPhase 4Bへの条件
 

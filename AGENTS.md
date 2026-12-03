@@ -1,6 +1,6 @@
 # エージェント向け開発ルール
 
-大学の課題管理を自動化する個人用システム。HOPPII（WebClass）・Moodle から課題を取得し、Notion に取り込む。現在の進捗と次の工程は [docs/HANDOFF.md](docs/HANDOFF.md) を参照する。この文書には永続的なルールだけを置く。
+HOPPII（WebClass）・Moodle から大学の課題を取得して Notion に取り込む CLI。ルートの Rust パッケージに CLI と取得・同期ライブラリを置く。現在の進捗と次の工程は [docs/HANDOFF.md](docs/HANDOFF.md) を参照する。この文書には永続的なルールだけを置く。
 
 ## 役割と進め方
 

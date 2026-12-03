@@ -157,33 +157,6 @@ pub fn acquire_moodle_with_diagnostic(
     client: &MoodleClient,
     feed: &MoodleFeed,
 ) -> Result<MoodleAcquisition, MoodleAcquisitionError> {
-    let mut courses = HashMap::new();
-    let mut event_kinds = HashMap::new();
-    let assignments = visit_moodle(client, feed, |key, kind, course| {
-        if let Some(course) = course {
-            courses.insert(key.clone(), course);
-        }
-        event_kinds.insert(key, kind);
-        Ok(())
-    })?;
-    Ok(MoodleAcquisition {
-        assignments,
-        courses,
-        event_kinds,
-    })
-}
-
-// Deliver courses in event order, after validation. The SQLite consumer can
-// retain its original course commits and budget checkpoints in this order.
-pub(super) fn visit_moodle(
-    client: &MoodleClient,
-    feed: &MoodleFeed,
-    mut visit_candidate: impl FnMut(
-        ExternalRecordKey,
-        MoodleEventKind,
-        Option<SourceCourse>,
-    ) -> Result<(), MoodleSyncError>,
-) -> Result<AcquiredAssignments, MoodleAcquisitionError> {
     let (events, observation) = fetch_validated_calendar(client, feed)?;
     let limit = acquired_response_error(MoodleSyncError::Validation, "candidate_limit");
     let validation = acquired_response_error(MoodleSyncError::Validation, "candidate_validation");
@@ -196,6 +169,8 @@ pub(super) fn visit_moodle(
         .iter()
         .map(|candidate| &candidate.external_key)
         .collect();
+    let mut courses = HashMap::new();
+    let mut event_kinds = HashMap::new();
     for event in &events {
         client.check_sync_records(0).map_err(|_| {
             acquired_response_error(MoodleSyncError::Fetch, "course_processing_limit")
@@ -208,13 +183,19 @@ pub(super) fn visit_moodle(
             external_key: moodle_key(feed, category),
             name: category.to_owned(),
         });
-        visit_candidate(key, classify_event(event), course)
-            .map_err(|kind| acquired_response_error(kind, "course_processing"))?;
+        if let Some(course) = course {
+            courses.insert(key.clone(), course);
+        }
+        event_kinds.insert(key, classify_event(event));
     }
     client
         .check_sync_records(assignments.batch().as_slice().len())
         .map_err(|_| limit)?;
-    Ok(assignments)
+    Ok(MoodleAcquisition {
+        assignments,
+        courses,
+        event_kinds,
+    })
 }
 
 /// Fetch the identity-validated export, including events without task candidates.
@@ -513,12 +494,7 @@ fn webclass_fetch_error(error: WebClassHttpError) -> WebClassSyncError {
     }
 }
 
-pub(super) enum WebClassEvent<'a> {
-    Course(&'a SourceCourse),
-    Assignments(AcquiredAssignments),
-}
-
-pub(super) fn acquire_webclass_courses(
+fn acquire_webclass_courses(
     client: &WebClassClient,
 ) -> Result<AcquiredWebClassCourses, WebClassCourseListError> {
     let raw = client
@@ -543,23 +519,7 @@ pub(crate) fn validate_webclass_courses_json(
     AcquiredWebClassCourses::from_records(records).map_err(WebClassCourseListError::Validation)
 }
 
-pub(super) fn visit_webclass_groups(
-    client: &WebClassClient,
-    courses: &[SourceCourse],
-    mut visit: impl FnMut(WebClassEvent<'_>) -> Result<(), WebClassSyncError>,
-) -> Result<(), WebClassSyncError> {
-    for course in courses {
-        client
-            .check_sync_courses(0)
-            .map_err(|_| WebClassSyncError::Fetch)?;
-        visit(WebClassEvent::Course(course))?;
-        let assignments = acquire_webclass_group(client, &course.external_key.id)?;
-        visit(WebClassEvent::Assignments(assignments))?;
-    }
-    Ok(())
-}
-
-/// Fetch WebClass discovery and groups without a store or reauthentication.
+/// Fetch WebClass discovery and groups with the current session.
 pub fn acquire_webclass_once(client: &WebClassClient) -> WebClassAcquisitionAttempt {
     let course_list = match acquire_webclass_courses(client) {
         Ok(list) => list,
@@ -572,10 +532,11 @@ pub fn acquire_webclass_once(client: &WebClassClient) -> WebClassAcquisitionAtte
         }
     };
     let mut groups = Vec::new();
-    let result = visit_webclass_groups(client, &course_list.courses, |event| {
-        if let WebClassEvent::Assignments(assignments) = event {
-            groups.push(assignments);
-        }
+    let result = course_list.courses.iter().try_for_each(|course| {
+        client
+            .check_sync_courses(0)
+            .map_err(|_| WebClassSyncError::Fetch)?;
+        groups.push(acquire_webclass_group(client, &course.external_key.id)?);
         Ok(())
     });
     WebClassAcquisitionAttempt {
@@ -585,7 +546,7 @@ pub fn acquire_webclass_once(client: &WebClassClient) -> WebClassAcquisitionAtte
     }
 }
 
-/// Fetch WebClass data with the same single recovery attempt as SQLite sync.
+/// Fetch WebClass data and reauthenticate once when the current session expires.
 /// Successful batches are retained per attempt even when recovery fails.
 pub fn acquire_webclass_with_reauth(
     client: &mut WebClassClient,
@@ -602,7 +563,7 @@ pub fn acquire_webclass_with_reauth(
     WebClassAcquisition::new(attempts, result)
 }
 
-pub(super) fn run_with_webclass_reauth<T>(
+fn run_with_webclass_reauth<T>(
     client: &mut WebClassClient,
     authenticator: &HoseiAuthenticator,
     credential_provider: &mut impl WebClassCredentialProvider,

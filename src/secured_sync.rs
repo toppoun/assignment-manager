@@ -1,6 +1,5 @@
-//! Immutable Web client factory. A factory belongs to exactly one application
-//! runtime; replace/drain that runtime when operator policy changes. Credential
-//! revision remains independently owned by the application SettingsService.
+//! Secured university clients sharing an immutable policy and a run budget.
+//! Replace the factory and its sessions when the network policy changes.
 use std::sync::Arc;
 
 use crate::{
@@ -9,7 +8,7 @@ use crate::{
     webclass_auth::HoseiAuthenticator,
 };
 
-/// No desktop fallback, default constructor, policy mutation, CA or DNS injection.
+/// Creates university clients under the same fixed network policy.
 /// Cached clients share the run budget, reset without rebuilding their cookie jar.
 pub struct SecuredSyncClients {
     policy: NetworkPolicy,
@@ -22,7 +21,7 @@ impl SecuredSyncClients {
             run: Arc::new(RunBudget::default()),
         }
     }
-    /// Called once by SyncService before either source, including unconfigured runs.
+    /// Reset the run budget before fetching either source.
     /// Caller must finish the preceding run before beginning another.
     pub fn begin_run(&mut self) {
         self.run.begin();

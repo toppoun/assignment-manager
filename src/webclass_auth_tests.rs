@@ -1227,21 +1227,12 @@ fn finite_timeout_covers_headers_and_response_body_without_exposing_secrets() {
 }
 
 // Reuse the real Phase 5C protocol script, adding only application sync requests.
-// Neither credentials nor authentication responses reach the persistence API.
 mod reauth_sync_tests {
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use rusqlite::{Connection, types::Value as SqlValue};
-
     use super::*;
-    use crate::import::{ExternalRecordKey, OriginKind};
     use crate::observation::SyncScope;
-    use crate::persistence::SqliteStore;
     use crate::sync::{
-        WebClassCredentialProvider, WebClassReauthSyncError, WebClassSyncError,
-        WebClassSyncSummary, sync_webclass_all_with_reauth,
+        WebClassAcquisitionAttempt, WebClassCredentialProvider, WebClassReauthSyncError,
+        WebClassSyncError, acquire_webclass_with_reauth,
     };
 
     const COURSE_FIXTURE: &str = include_str!("../fixtures/webclass/courses_basic.json");
@@ -1253,125 +1244,6 @@ mod reauth_sync_tests {
         "fixture-course-002",
         "fixture-course-003",
     ];
-    type Snapshot = [Vec<Vec<SqlValue>>; 5];
-    type ObservationSnapshot = [Vec<Vec<SqlValue>>; 2];
-
-    struct TempDatabase {
-        directory: PathBuf,
-        path: PathBuf,
-    }
-
-    impl TempDatabase {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let directory = std::env::temp_dir().join(format!(
-                "assignment-reauth-{}-{nonce}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir(&directory).unwrap();
-            let path = directory.join("sync.sqlite");
-            Self { directory, path }
-        }
-    }
-
-    impl Drop for TempDatabase {
-        fn drop(&mut self) {
-            for name in [
-                "sync.sqlite",
-                "sync.sqlite-wal",
-                "sync.sqlite-shm",
-                "sync.sqlite-journal",
-            ] {
-                let _ = std::fs::remove_file(self.directory.join(name));
-            }
-            let _ = std::fs::remove_dir(&self.directory);
-        }
-    }
-
-    fn snapshot(connection: &Connection) -> Snapshot {
-        [
-            "assignments",
-            "assignment_sources",
-            "courses",
-            "course_sources",
-            "course_schedule",
-        ]
-        .map(|table| {
-            let mut statement = connection
-                .prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2"))
-                .unwrap();
-            let columns = statement.column_count();
-            statement
-                .query_map([], |row| {
-                    (0..columns)
-                        .map(|column| row.get(column))
-                        .collect::<rusqlite::Result<Vec<SqlValue>>>()
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-        })
-    }
-
-    fn assert_no_auth_data(database: &Snapshot) {
-        let rendered = format!("{database:?}");
-        for secret in SECRETS.iter().copied().chain([OLD_COOKIE]) {
-            assert!(!rendered.contains(secret));
-        }
-    }
-
-    fn observation_snapshot(connection: &Connection) -> ObservationSnapshot {
-        [
-            "SELECT origin, scope, external_id, last_seen_at FROM assignment_sources ORDER BY 1, 2, 3",
-            "SELECT kind, scope, last_synced_at FROM sync_scopes ORDER BY 1, 2",
-        ].map(|sql| {
-            let mut statement = connection.prepare(sql).unwrap();
-            let columns = statement.column_count();
-            statement.query_map([], |row| (0..columns).map(|column| row.get(column)).collect())
-                .unwrap().collect::<rusqlite::Result<_>>().unwrap()
-        })
-    }
-
-    fn assert_full_observation(store: &SqliteStore, observer: &Connection) {
-        let state = observation_snapshot(observer);
-        assert_eq!(state.each_ref().map(Vec::len), [9, 4]);
-        assert!(
-            store
-                .get_last_synced_at(&SyncScope::WebClassCourses)
-                .unwrap()
-                .is_some()
-        );
-        for group in GROUPS {
-            let synced = store
-                .get_last_synced_at(&SyncScope::WebClassContents(group.into()))
-                .unwrap()
-                .unwrap();
-            for id in [
-                "fixture-content-001",
-                "fixture-content-002",
-                "fixture-content-003",
-            ] {
-                let key = ExternalRecordKey {
-                    origin: OriginKind::WebClass,
-                    scope: group.into(),
-                    id: id.into(),
-                };
-                assert_eq!(
-                    store.get_assignment_last_seen_at(&key).unwrap(),
-                    Some(synced)
-                );
-            }
-        }
-        let rendered = format!("{state:?}");
-        for secret in SECRETS.iter().copied().chain([OLD_COOKIE]) {
-            assert!(!rendered.contains(secret));
-        }
-    }
 
     fn assert_safe_error(error: WebClassReauthSyncError) {
         let rendered = format!("{error} {error:?} {error:#?}");
@@ -1392,57 +1264,31 @@ mod reauth_sync_tests {
         assert!(error.source().is_none());
     }
 
-    // Each HTTP response (including login) checks that another connection can
-    // begin a write transaction immediately, proving no DB transaction spans HTTP.
-    fn serve(
-        listener: TcpListener,
-        exchanges: Vec<Exchange>,
-        path: &Path,
-    ) -> JoinHandle<TcpListener> {
-        let path = path.to_owned();
-        script_with_probe(listener, exchanges, move || {
-            let connection = Connection::open(&path).unwrap();
-            connection.busy_timeout(Duration::ZERO).unwrap();
-            connection
-                .execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
-                .unwrap();
-        })
-    }
-
-    struct SyntheticProvider<'a> {
-        observer: &'a Connection,
+    struct SyntheticProvider {
         available: bool,
         calls: usize,
         released: bool,
-        before_login: Option<Snapshot>,
-        before_login_metadata: Option<ObservationSnapshot>,
     }
 
-    impl<'a> SyntheticProvider<'a> {
-        fn new(observer: &'a Connection, available: bool) -> Self {
+    impl SyntheticProvider {
+        fn new(available: bool) -> Self {
             Self {
-                observer,
                 available,
                 calls: 0,
                 released: false,
-                before_login: None,
-                before_login_metadata: None,
             }
         }
     }
 
-    impl WebClassCredentialProvider for SyntheticProvider<'_> {
+    impl WebClassCredentialProvider for SyntheticProvider {
         fn with_credentials<R>(
             &mut self,
             use_credentials: impl FnOnce(HoseiCredentials<'_>) -> R,
         ) -> Option<R> {
             self.calls += 1;
-            self.before_login = Some(snapshot(self.observer));
-            self.before_login_metadata = Some(observation_snapshot(self.observer));
             if !self.available {
                 return None;
             }
-            // Owned credential values live only inside this acquisition/login call.
             let university_id = STUDENT.to_owned();
             let password = PASSWORD.to_owned();
             let result = use_credentials(HoseiCredentials::new(&university_id, &password));
@@ -1538,15 +1384,12 @@ mod reauth_sync_tests {
         ]
     }
 
-    fn start_auth(
-        flow: FullFlow,
-        path: &Path,
-    ) -> (HoseiAuthenticator, Vec<JoinHandle<TcpListener>>) {
+    fn start_auth(flow: FullFlow) -> (HoseiAuthenticator, Vec<JoinHandle<TcpListener>>) {
         let servers = flow
             .listeners
             .into_iter()
             .zip(flow.exchanges)
-            .map(|(listener, exchanges)| serve(listener, exchanges, path))
+            .map(|(listener, exchanges)| script(listener, exchanges))
             .collect();
         (
             HoseiAuthenticator {
@@ -1558,12 +1401,12 @@ mod reauth_sync_tests {
         )
     }
 
-    fn idle_auth(path: &Path) -> (HoseiAuthenticator, Vec<JoinHandle<TcpListener>>) {
+    fn idle_auth() -> (HoseiAuthenticator, Vec<JoinHandle<TcpListener>>) {
         let mut flow = FullFlow::new(false);
         for exchanges in &mut flow.exchanges {
             exchanges.clear();
         }
-        start_auth(flow, path)
+        start_auth(flow)
     }
 
     fn finish_auth(servers: Vec<JoinHandle<TcpListener>>) {
@@ -1572,207 +1415,10 @@ mod reauth_sync_tests {
         }
     }
 
-    fn assert_full_database(connection: &Connection) -> Snapshot {
-        let state = snapshot(connection);
-        assert_eq!(state.each_ref().map(Vec::len), [9, 9, 3, 3, 0]);
-        let linked: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM assignments a JOIN assignment_sources s ON s.assignment_id = a.id
-             JOIN course_sources c ON c.course_id = a.course_id
-             WHERE s.origin = c.origin AND s.scope = c.external_id", [], |row| row.get(0)
-        ).unwrap();
-        assert_eq!(linked, 9);
-        assert_no_auth_data(&state);
-        state
-    }
-
-    fn new_summary() -> WebClassSyncSummary {
-        WebClassSyncSummary {
-            courses_discovered: 3,
-            courses_created: 3,
-            groups_synced: 3,
-            assignments_created: 9,
-            assignments_updated: 0,
-            assignments_unchanged: 0,
-        }
-    }
-
-    #[test]
-    fn healthy_session_never_acquires_credentials_or_logs_in() {
-        let database = TempDatabase::new();
-        let mut store = SqliteStore::open(&database.path).unwrap();
-        let observer = Connection::open(&database.path).unwrap();
-        let mut provider = SyntheticProvider::new(&observer, true);
-        let (mut client, listener, origin) = initial_client();
-        let mut exchanges = full_sync(&origin, OLD_COOKIE);
-        exchanges.push(request(&origin, None, OLD_COOKIE, "[]"));
-        let server = serve(listener, exchanges, &database.path);
-        let (authenticator, auth_servers) = idle_auth(&database.path);
-        assert_eq!(
-            sync_webclass_all_with_reauth(&mut client, &authenticator, &mut provider, &mut store)
-                .unwrap(),
-            new_summary()
-        );
-        assert_eq!(provider.calls, 0);
-        assert!(provider.before_login.is_none());
-        assert_eq!(client.fetch_courses_json().unwrap(), "[]");
-        assert_full_database(&observer);
-        assert_full_observation(&store, &observer);
-        finish(server);
-        finish_auth(auth_servers);
-    }
-
-    #[test]
-    fn courses_expiry_logs_in_once_retries_and_replaces_the_callers_client() {
-        let database = TempDatabase::new();
-        let mut store = SqliteStore::open(&database.path).unwrap();
-        let observer = Connection::open(&database.path).unwrap();
-        let before = snapshot(&observer);
-        let mut provider = SyntheticProvider::new(&observer, true);
-        let (mut client, listener, origin) = initial_client();
-        let server = serve(
-            listener,
-            vec![expired(&origin, None, OLD_COOKIE)],
-            &database.path,
-        );
-        let mut flow = FullFlow::new(true);
-        flow.exchanges[2].extend(full_sync(&flow.endpoints.webclass, NEW_COOKIE));
-        flow.exchanges[2].push(request(&flow.endpoints.webclass, None, NEW_COOKIE, "[]"));
-        let (authenticator, auth_servers) = start_auth(flow, &database.path);
-        assert_eq!(
-            sync_webclass_all_with_reauth(&mut client, &authenticator, &mut provider, &mut store)
-                .unwrap(),
-            new_summary()
-        );
-        assert_eq!(provider.calls, 1);
-        assert!(provider.released);
-        assert_eq!(provider.before_login.as_ref().unwrap(), &before);
-        assert_eq!(
-            provider
-                .before_login_metadata
-                .as_ref()
-                .unwrap()
-                .each_ref()
-                .map(Vec::len),
-            [0, 0]
-        );
-        // Different origin and cookie confirm replacement, independently of sync success.
-        assert_eq!(client.fetch_courses_json().unwrap(), "[]");
-        assert_full_database(&observer);
-        assert_full_observation(&store, &observer);
-        finish(server);
-        finish_auth(auth_servers);
-    }
-
-    #[test]
-    fn contents_expiry_keeps_commits_and_full_retry_returns_only_final_attempt_counts() {
-        let database = TempDatabase::new();
-        let mut store = SqliteStore::open(&database.path).unwrap();
-        let observer = Connection::open(&database.path).unwrap();
-        let mut provider = SyntheticProvider::new(&observer, true);
-        let (mut client, listener, origin) = initial_client();
-        let server = serve(listener, partially_expired(&origin), &database.path);
-        let mut flow = FullFlow::new(false);
-        flow.exchanges[2].extend(full_sync(&flow.endpoints.webclass, NEW_COOKIE));
-        flow.exchanges[2].push(request(&flow.endpoints.webclass, None, NEW_COOKIE, "[]"));
-        let (authenticator, auth_servers) = start_auth(flow, &database.path);
-        let summary =
-            sync_webclass_all_with_reauth(&mut client, &authenticator, &mut provider, &mut store)
-                .unwrap();
-        assert_eq!(
-            summary,
-            WebClassSyncSummary {
-                courses_created: 1,
-                assignments_created: 6,
-                assignments_unchanged: 3,
-                ..new_summary()
-            }
-        );
-        assert_eq!(provider.calls, 1);
-        assert!(provider.released);
-        let partial = provider.before_login.as_ref().unwrap();
-        assert_eq!(partial.each_ref().map(Vec::len), [3, 3, 2, 2, 0]);
-        let final_state = assert_full_database(&observer);
-        for (table, (before, after)) in partial.iter().zip(&final_state).enumerate() {
-            for row in before {
-                // Includes internal IDs, completion and both assignment timestamps.
-                if table == 1 {
-                    // Seen timestamps advance, while exact source bindings persist.
-                    assert!(after.iter().any(|current| current[..4] == row[..4]));
-                } else {
-                    assert!(after.contains(row));
-                }
-            }
-        }
-        assert_full_observation(&store, &observer);
-        let partial_metadata = provider.before_login_metadata.as_ref().unwrap();
-        assert_eq!(partial_metadata.each_ref().map(Vec::len), [3, 2]);
-        let final_metadata = observation_snapshot(&observer);
-        for row in &partial_metadata[0] {
-            let current = final_metadata[0]
-                .iter()
-                .find(|current| current[..3] == row[..3])
-                .unwrap();
-            let (SqlValue::Text(previous), SqlValue::Text(now)) = (&row[3], &current[3]) else {
-                panic!("canonical seen timestamps");
-            };
-            assert!(
-                previous.parse::<chrono::DateTime<chrono::Utc>>().unwrap()
-                    <= now.parse::<chrono::DateTime<chrono::Utc>>().unwrap()
-            );
-        }
-        let committed = observation_snapshot(&observer);
-        assert_eq!(client.fetch_courses_json().unwrap(), "[]");
-        // A raw HTTP fetch, including the login verification probe, is not an observation.
-        assert_eq!(observation_snapshot(&observer), committed);
-        finish(server);
-        finish_auth(auth_servers);
-    }
-
-    #[test]
-    fn second_expiry_returns_sync_category_without_another_login_or_acquisition() {
-        let database = TempDatabase::new();
-        let mut store = SqliteStore::open(&database.path).unwrap();
-        let observer = Connection::open(&database.path).unwrap();
-        let before = snapshot(&observer);
-        let mut provider = SyntheticProvider::new(&observer, true);
-        let (mut client, listener, origin) = initial_client();
-        let server = serve(
-            listener,
-            vec![expired(&origin, None, OLD_COOKIE)],
-            &database.path,
-        );
-        let mut flow = FullFlow::new(false);
-        flow.exchanges[2].push(expired(&flow.endpoints.webclass, None, NEW_COOKIE));
-        flow.exchanges[2].push(request(&flow.endpoints.webclass, None, NEW_COOKIE, "[]"));
-        let (authenticator, auth_servers) = start_auth(flow, &database.path);
-        let error =
-            sync_webclass_all_with_reauth(&mut client, &authenticator, &mut provider, &mut store)
-                .unwrap_err();
-        assert_eq!(
-            error,
-            WebClassReauthSyncError::Sync(WebClassSyncError::AuthExpired)
-        );
-        assert_safe_error(error);
-        assert_eq!(provider.calls, 1);
-        assert!(provider.released);
-        assert_eq!(snapshot(&observer), before);
-        assert_eq!(
-            store
-                .get_last_synced_at(&SyncScope::WebClassCourses)
-                .unwrap(),
-            None
-        );
-        assert_eq!(client.fetch_courses_json().unwrap(), "[]");
-        finish(server);
-        finish_auth(auth_servers);
-    }
-
-    // Real HTTP/parser/mapper/SQLite failures exercise every non-auth category.
     fn failure_requests(
         category: WebClassSyncError,
         origin: &Url,
         cookie: &'static str,
-        observer: &Connection,
     ) -> Vec<Exchange> {
         let mut courses: Value = serde_json::from_str(COURSE_FIXTURE).unwrap();
         courses.as_array_mut().unwrap().truncate(1);
@@ -1789,29 +1435,16 @@ mod reauth_sync_tests {
                 courses.as_array_mut().unwrap().push(duplicate);
                 course_request.body = courses.to_string();
             }
-            WebClassSyncError::CoursePersistence => {
-                observer
-                    .execute_batch(
-                        "CREATE TRIGGER reject_reauth_course BEFORE INSERT ON course_sources
-                    BEGIN SELECT RAISE(ABORT, NEW.external_id || 'synthetic-private-body'); END;",
-                    )
-                    .unwrap();
-            }
             WebClassSyncError::Map => records[1]["end_date"] = json!("synthetic-private-body"),
             WebClassSyncError::Validation => {
                 records[1]["group_id"] = json!("synthetic-private-body")
-            }
-            WebClassSyncError::Persistence => {
-                observer.execute_batch("CREATE TRIGGER reject_reauth_assignment BEFORE INSERT ON assignment_sources
-                    WHEN NEW.external_id = 'fixture-content-002'
-                    BEGIN SELECT RAISE(ABORT, NEW.scope || NEW.external_id || 'synthetic-private-body'); END;").unwrap();
             }
             WebClassSyncError::AuthExpired => unreachable!(),
         }
         let mut exchanges = vec![course_request];
         if matches!(
             category,
-            WebClassSyncError::Map | WebClassSyncError::Validation | WebClassSyncError::Persistence
+            WebClassSyncError::Map | WebClassSyncError::Validation
         ) {
             exchanges.push(request(
                 origin,
@@ -1823,63 +1456,112 @@ mod reauth_sync_tests {
         exchanges
     }
 
-    const NON_AUTH_ERRORS: [WebClassSyncError; 7] = [
+    const NON_AUTH_ERRORS: [WebClassSyncError; 5] = [
         WebClassSyncError::Fetch,
         WebClassSyncError::Parse,
         WebClassSyncError::CourseValidation,
-        WebClassSyncError::CoursePersistence,
         WebClassSyncError::Map,
         WebClassSyncError::Validation,
-        WebClassSyncError::Persistence,
     ];
 
-    fn assert_failed_import_state(observer: &Connection, category: WebClassSyncError) {
-        let state = snapshot(observer);
-        let course_count = usize::from(matches!(
-            category,
-            WebClassSyncError::Map | WebClassSyncError::Validation | WebClassSyncError::Persistence
-        ));
+    fn assert_groups(attempt: &WebClassAcquisitionAttempt, expected: &[&str]) {
+        assert_eq!(attempt.groups().len(), expected.len());
+        for (group, expected) in attempt.groups().iter().zip(expected) {
+            assert_eq!(
+                group.observation().scope(),
+                &SyncScope::WebClassContents((*expected).to_owned())
+            );
+            assert_eq!(group.batch().as_slice().len(), 3);
+        }
+    }
+
+    #[test]
+    fn healthy_session_never_acquires_credentials_or_logs_in() {
+        let mut provider = SyntheticProvider::new(true);
+        let (mut client, listener, origin) = initial_client();
+        let mut exchanges = full_sync(&origin, OLD_COOKIE);
+        exchanges.push(request(&origin, None, OLD_COOKIE, "[]"));
+        let server = script(listener, exchanges);
+        let (authenticator, auth_servers) = idle_auth();
+        let report = acquire_webclass_with_reauth(&mut client, &authenticator, &mut provider);
+        assert_eq!(report.result(), Ok(()));
+        let [attempt] = report.attempts() else {
+            panic!("one fetch attempt")
+        };
+        assert_groups(attempt, &GROUPS);
+        assert_eq!(provider.calls, 0);
+        assert_eq!(client.fetch_courses_json().unwrap(), "[]");
+        finish(server);
+        finish_auth(auth_servers);
+    }
+
+    #[test]
+    fn courses_expiry_logs_in_once_retries_and_replaces_the_callers_client() {
+        let mut provider = SyntheticProvider::new(true);
+        let (mut client, listener, origin) = initial_client();
+        let server = script(listener, vec![expired(&origin, None, OLD_COOKIE)]);
+        let mut flow = FullFlow::new(true);
+        flow.exchanges[2].extend(full_sync(&flow.endpoints.webclass, NEW_COOKIE));
+        flow.exchanges[2].push(request(&flow.endpoints.webclass, None, NEW_COOKIE, "[]"));
+        let (authenticator, auth_servers) = start_auth(flow);
+        let report = acquire_webclass_with_reauth(&mut client, &authenticator, &mut provider);
+        assert_eq!(report.result(), Ok(()));
+        let [original, retry] = report.attempts() else {
+            panic!("one retry")
+        };
+        assert_eq!(original.result(), Err(WebClassSyncError::AuthExpired));
+        assert!(original.course_list().is_none());
+        assert_groups(retry, &GROUPS);
+        assert_eq!(provider.calls, 1);
+        assert!(provider.released);
+        assert_eq!(client.fetch_courses_json().unwrap(), "[]");
+        finish(server);
+        finish_auth(auth_servers);
+    }
+
+    #[test]
+    fn second_expiry_returns_sync_category_without_another_login_or_acquisition() {
+        let mut provider = SyntheticProvider::new(true);
+        let (mut client, listener, origin) = initial_client();
+        let server = script(listener, vec![expired(&origin, None, OLD_COOKIE)]);
+        let mut flow = FullFlow::new(false);
+        flow.exchanges[2].push(expired(&flow.endpoints.webclass, None, NEW_COOKIE));
+        flow.exchanges[2].push(request(&flow.endpoints.webclass, None, NEW_COOKIE, "[]"));
+        let (authenticator, auth_servers) = start_auth(flow);
+        let report = acquire_webclass_with_reauth(&mut client, &authenticator, &mut provider);
+        let error = report.result().unwrap_err();
         assert_eq!(
-            state.each_ref().map(Vec::len),
-            [0, 0, course_count, course_count, 0]
+            error,
+            WebClassReauthSyncError::Sync(WebClassSyncError::AuthExpired)
         );
-        assert_no_auth_data(&state);
-        let metadata = observation_snapshot(observer);
-        let observed_courses = usize::from(matches!(
-            category,
-            WebClassSyncError::CoursePersistence
-                | WebClassSyncError::Map
-                | WebClassSyncError::Validation
-                | WebClassSyncError::Persistence
-        ));
-        assert_eq!(metadata.each_ref().map(Vec::len), [0, observed_courses]);
+        assert_safe_error(error);
+        assert_eq!(report.attempts().len(), 2);
+        assert_eq!(provider.calls, 1);
+        assert!(provider.released);
+        assert_eq!(client.fetch_courses_json().unwrap(), "[]");
+        finish(server);
+        finish_auth(auth_servers);
     }
 
     #[test]
     fn every_non_auth_failure_skips_provider_login_and_retry_and_keeps_old_client() {
         for category in NON_AUTH_ERRORS {
-            let database = TempDatabase::new();
-            let mut store = SqliteStore::open(&database.path).unwrap();
-            let observer = Connection::open(&database.path).unwrap();
-            let mut provider = SyntheticProvider::new(&observer, true);
+            let mut provider = SyntheticProvider::new(true);
             let (mut client, listener, origin) = initial_client();
-            let mut exchanges = failure_requests(category, &origin, OLD_COOKIE, &observer);
+            let mut exchanges = failure_requests(category, &origin, OLD_COOKIE);
             exchanges.push(request(&origin, None, OLD_COOKIE, "[]"));
-            let server = serve(listener, exchanges, &database.path);
-            let (authenticator, auth_servers) = idle_auth(&database.path);
-            let error = sync_webclass_all_with_reauth(
-                &mut client,
-                &authenticator,
-                &mut provider,
-                &mut store,
-            )
-            .unwrap_err();
+            let server = script(listener, exchanges);
+            let (authenticator, auth_servers) = idle_auth();
+            let report = acquire_webclass_with_reauth(&mut client, &authenticator, &mut provider);
+            let error = report.result().unwrap_err();
             assert_eq!(error, WebClassReauthSyncError::Sync(category));
             assert_safe_error(error);
+            let [attempt] = report.attempts() else {
+                panic!("one fetch attempt")
+            };
+            assert_groups(attempt, &[]);
             assert_eq!(provider.calls, 0);
-            assert!(provider.before_login.is_none());
             assert_eq!(client.fetch_courses_json().unwrap(), "[]");
-            assert_failed_import_state(&observer, category);
             finish(server);
             finish_auth(auth_servers);
         }
@@ -1888,10 +1570,7 @@ mod reauth_sync_tests {
     #[test]
     fn unavailable_credentials_skip_login_keep_old_client_and_preserve_partial_progress() {
         for partial in [false, true] {
-            let database = TempDatabase::new();
-            let mut store = SqliteStore::open(&database.path).unwrap();
-            let observer = Connection::open(&database.path).unwrap();
-            let mut provider = SyntheticProvider::new(&observer, false);
+            let mut provider = SyntheticProvider::new(false);
             let (mut client, listener, origin) = initial_client();
             let mut exchanges = if partial {
                 partially_expired(&origin)
@@ -1899,30 +1578,18 @@ mod reauth_sync_tests {
                 vec![expired(&origin, None, OLD_COOKIE)]
             };
             exchanges.push(request(&origin, None, OLD_COOKIE, "[]"));
-            let server = serve(listener, exchanges, &database.path);
-            let (authenticator, auth_servers) = idle_auth(&database.path);
-            let error = sync_webclass_all_with_reauth(
-                &mut client,
-                &authenticator,
-                &mut provider,
-                &mut store,
-            )
-            .unwrap_err();
+            let server = script(listener, exchanges);
+            let (authenticator, auth_servers) = idle_auth();
+            let report = acquire_webclass_with_reauth(&mut client, &authenticator, &mut provider);
+            let error = report.result().unwrap_err();
             assert_eq!(error, WebClassReauthSyncError::CredentialsUnavailable);
             assert_safe_error(error);
+            let [attempt] = report.attempts() else {
+                panic!("one fetch attempt")
+            };
+            assert_groups(attempt, if partial { &GROUPS[..1] } else { &[] });
             assert_eq!(provider.calls, 1);
             assert!(!provider.released);
-            let state = snapshot(&observer);
-            assert_eq!(&state, provider.before_login.as_ref().unwrap());
-            assert_eq!(
-                &observation_snapshot(&observer),
-                provider.before_login_metadata.as_ref().unwrap()
-            );
-            assert_eq!(
-                state.each_ref().map(Vec::len),
-                if partial { [3, 3, 2, 2, 0] } else { [0; 5] }
-            );
-            assert_no_auth_data(&state);
             assert_eq!(client.fetch_courses_json().unwrap(), "[]");
             finish(server);
             finish_auth(auth_servers);
@@ -1932,14 +1599,11 @@ mod reauth_sync_tests {
     #[test]
     fn login_http_or_protocol_failure_keeps_old_client_and_does_not_retry() {
         for protocol in [false, true] {
-            let database = TempDatabase::new();
-            let mut store = SqliteStore::open(&database.path).unwrap();
-            let observer = Connection::open(&database.path).unwrap();
-            let mut provider = SyntheticProvider::new(&observer, true);
+            let mut provider = SyntheticProvider::new(true);
             let (mut client, listener, origin) = initial_client();
             let mut exchanges = partially_expired(&origin);
             exchanges.push(request(&origin, None, OLD_COOKIE, "[]"));
-            let server = serve(listener, exchanges, &database.path);
+            let server = script(listener, exchanges);
             let mut flow = FullFlow::new(false);
             flow.exchanges[0].truncate(1);
             flow.exchanges[2].clear();
@@ -1951,26 +1615,17 @@ mod reauth_sync_tests {
                 flow.exchanges[0][0].body = "synthetic-private-body".to_owned();
                 flow.exchanges[1].clear();
             }
-            let (authenticator, auth_servers) = start_auth(flow, &database.path);
-            let error = sync_webclass_all_with_reauth(
-                &mut client,
-                &authenticator,
-                &mut provider,
-                &mut store,
-            )
-            .unwrap_err();
+            let (authenticator, auth_servers) = start_auth(flow);
+            let report = acquire_webclass_with_reauth(&mut client, &authenticator, &mut provider);
+            let error = report.result().unwrap_err();
             assert_eq!(error, WebClassReauthSyncError::AuthenticationFailed);
             assert_safe_error(error);
+            let [attempt] = report.attempts() else {
+                panic!("one fetch attempt")
+            };
+            assert_groups(attempt, &GROUPS[..1]);
             assert_eq!(provider.calls, 1);
             assert!(provider.released);
-            let state = snapshot(&observer);
-            assert_eq!(&state, provider.before_login.as_ref().unwrap());
-            assert_eq!(
-                &observation_snapshot(&observer),
-                provider.before_login_metadata.as_ref().unwrap()
-            );
-            assert_eq!(state.each_ref().map(Vec::len), [3, 3, 2, 2, 0]);
-            assert_no_auth_data(&state);
             assert_eq!(client.fetch_courses_json().unwrap(), "[]");
             finish(server);
             finish_auth(auth_servers);
@@ -1980,38 +1635,30 @@ mod reauth_sync_tests {
     #[test]
     fn successful_login_keeps_new_client_even_when_retry_fails_in_any_non_auth_stage() {
         for category in NON_AUTH_ERRORS {
-            let database = TempDatabase::new();
-            let mut store = SqliteStore::open(&database.path).unwrap();
-            let observer = Connection::open(&database.path).unwrap();
-            let mut provider = SyntheticProvider::new(&observer, true);
+            let mut provider = SyntheticProvider::new(true);
             let (mut client, listener, origin) = initial_client();
-            let server = serve(
-                listener,
-                vec![expired(&origin, None, OLD_COOKIE)],
-                &database.path,
-            );
+            let server = script(listener, vec![expired(&origin, None, OLD_COOKIE)]);
             let mut flow = FullFlow::new(false);
             flow.exchanges[2].extend(failure_requests(
                 category,
                 &flow.endpoints.webclass,
                 NEW_COOKIE,
-                &observer,
             ));
             flow.exchanges[2].push(request(&flow.endpoints.webclass, None, NEW_COOKIE, "[]"));
-            let (authenticator, auth_servers) = start_auth(flow, &database.path);
-            let error = sync_webclass_all_with_reauth(
-                &mut client,
-                &authenticator,
-                &mut provider,
-                &mut store,
-            )
-            .unwrap_err();
+            let (authenticator, auth_servers) = start_auth(flow);
+            let report = acquire_webclass_with_reauth(&mut client, &authenticator, &mut provider);
+            let error = report.result().unwrap_err();
             assert_eq!(error, WebClassReauthSyncError::Sync(category));
             assert_safe_error(error);
+            let [original, retry] = report.attempts() else {
+                panic!("one retry")
+            };
+            assert_eq!(original.result(), Err(WebClassSyncError::AuthExpired));
+            assert_eq!(retry.result(), Err(category));
+            assert_groups(retry, &[]);
             assert_eq!(provider.calls, 1);
             assert!(provider.released);
             assert_eq!(client.fetch_courses_json().unwrap(), "[]");
-            assert_failed_import_state(&observer, category);
             finish(server);
             finish_auth(auth_servers);
         }

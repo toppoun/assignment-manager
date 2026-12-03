@@ -610,23 +610,4 @@ mod tests {
         }
         // These identities are still observed in the source; absence cannot mean deletion.
     }
-
-    #[test]
-    fn answered_and_scored_contents_do_not_complete_or_reopen_local_assignments() {
-        use crate::domain::{AssignmentId, CompletionState};
-
-        let contents = parse_contents(CONTENTS_STATES).unwrap();
-        let batch = map_contents_for_group(&contents, "fixture-course-002").unwrap();
-        for candidate in batch.as_slice() {
-            let mut assignment = candidate
-                .clone()
-                .into_assignment(AssignmentId::new("application-id"), None);
-            assert_eq!(assignment.completion, CompletionState::Incomplete);
-            candidate.apply_source_update(&mut assignment, None);
-            assert_eq!(assignment.completion, CompletionState::Incomplete);
-            assignment.completion = CompletionState::Completed;
-            candidate.apply_source_update(&mut assignment, None);
-            assert_eq!(assignment.completion, CompletionState::Completed);
-        }
-    }
 }

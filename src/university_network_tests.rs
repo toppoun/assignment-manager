@@ -1251,10 +1251,9 @@ fn secured_sync_private_dns_rejection_never_connects_to_fixture_tripwire() {
     policy.test.lookup = Some(lookup.clone());
     let mut clients = crate::secured_sync::SecuredSyncClients::new(policy);
     clients.begin_run();
-    let mut store = crate::persistence::SqliteStore::open(":memory:").unwrap();
     assert_eq!(
-        crate::sync::sync_moodle_once(&clients.moodle().unwrap(), &feed(URL), &mut store),
-        Err(crate::sync::MoodleSyncError::Fetch)
+        crate::sync::acquire_moodle(&clients.moodle().unwrap(), &feed(URL)).unwrap_err(),
+        crate::sync::MoodleSyncError::Fetch
     );
     assert_eq!(lookup.calls.load(Ordering::SeqCst), 1);
     assert_no_connection(&trap);

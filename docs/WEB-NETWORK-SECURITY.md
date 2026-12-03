@@ -1,36 +1,27 @@
-# University HTTP transport security (Web-4B1 / Web-4B2)
-
-2026-10-22 / macOS。実大学への接続・実credential利用は行わない。
-Web-4B2でsecured backendを明示注入できるようにした。通常Web binaryはDisabledのまま。
-本書の「Web」は明示的な `MoodleClient::for_web` / `HoseiAuthenticator::for_web` の保証を指す。
-desktop constructorへserver用SSRF保証を付与したという意味ではない。
+# University HTTP transport security
 
 ## Architecture and boundary
 
 ```text
-SecuredCoreSyncBackend (explicit Rust injection only; ordinary Web binary disabled)
+SecuredSyncClients / read-only university CLI
   -> MoodleClient::for_web(NetworkPolicy)
   -> HoseiAuthenticator::for_web(NetworkPolicy)
        -> AuthSession -> same Transport -> WebClassClient
   -> private Transport::send
        -> built URL policy validation -> reqwest execute
        -> GuardedResolver -> bounded system DNS lookup
-           -> validate the entire A/AAAA result -> return ONLY those SocketAddrs
+           -> validate all A/AAAA results -> return only approved addresses
        -> hostname/SNI verified TLS -> bounded text read -> existing parsers
-
-normal Web binary -> DisabledNetworkBackend
-synthetic-sync test/example -> MockSyncBackend (no HTTP clients)
 ```
 
-`Transport`のreqwest client、policy、request buildersはcrate外へ公開しない。
-WebClassClientへのraw client constructorは `cfg(test)` のみ。認証後・再利用中のclientも
-同じsecured transportとorigin分離Cookie storeを保持する。WebClass認証stepのsendを
-全てこのtransportへ変更した。CoreSyncBackendにHTTPをコピーしていない。
+`for_web` は大学向けの制約付き HTTP 経路を選ぶ既存の API 名です。
+`Transport` の reqwest client・policy・request builder は crate 内部に保持します。
+認証後と再認証後も同じ transport と origin 分離 Cookie store を使います。
+WebClass の専用ブラウザー経路には [ブラウザー認証](#webclassのブラウザ認証) の制約を適用します。
 
-`NetworkPolicy`はtrusted operator側のimmutable valueで、Deserialize、CLI/env設定、
-任意resolver/HTTP client注入のproduction APIを持たない。constructorはDNSやHTTPを実行しない。
-`for_web`を選択したobjectがdesktop clientへfallbackする経路はない。
-既存 `new` / `with_timeout` / `ApplicationHandle::open` のdesktop経路は維持する。
+`NetworkPolicy` は変更不可の値をクライアントに渡します。任意 resolver や HTTP client を
+本番用の設定や環境変数から差し込む入口はありません。constructor は DNS 解決や HTTP を実行しません。
+制約付き経路のエラーで従来の HTTP transport に切り替える処理もありません。
 
 ## Outbound inventory
 
@@ -56,13 +47,13 @@ WebClassClientへのraw client constructorは `cfg(test)` のみ。認証後・�
 未消費bodyは `bytes/text/json/read_to_end` で回収・drainせずResponseをdropする。
 これらのbodyをparserへ渡さないため、未消費body全体をbufferする経路はない。
 status/redirect段階で拒否するresponseも同じ。消費する全bodyは1箇所の `read_text` を通る。
-group取得数・全sync時間は単独constructorのper-request保証外。Web-4B2のfactoryが別途run予算を付与する。
+group取得数・全sync時間は単独constructorのper-request保証外。定期同期などで使用する `SecuredSyncClients` が別途 run 全体の予算を付与する。
 
 ## URL and origin policy
 
 Moodle policyのdefaultは**未設定**。資料・fixtureから実host/pathを推測していない。
 `with_moodle_calendar(exact_host, exact_path)` はoperatorが別途確認した値の注入口であり、
-普通のWeb binaryには接続されていない。synthetic.invalidのtest値はproduction承認値ではない。
+合成 fixture の値は実環境の承認値に使わない。
 
 URL parserを用い、HTTPS、443（省略または明示443）、ASCIIの正確なDNS hostname、
 userinfoなし（空の `@` も拒否）、fragmentなし、Moodle exact pathを要求する。
@@ -366,7 +357,7 @@ blocking builder/responseの挙動はlock済み0.13.5のローカルソースも
 | OpenAM callback JSON ×3 | 256 KiB | fixture最大1,174 bytes。既知callback treeに200倍以上の余裕 |
 
 値は安全側の初期提案であり、実大学payloadの最大値を測定したものではない。
-実大学payloadのサイズ測定は未実施。Web-4B3で別途承認された検証時にサイズのみを測り、必要時は種別ごとにreviewする。
+実大学の応答サイズは未測定。実測が必要な場合は別途承認を受け、応答本文を保存せずサイズだけを集計する。
 既存正常fixture/parser contractは全て維持する。
 
 Content-Lengthは早期拒否にのみ利用し、`Read::take(limit + 1)` で実bodyをbounded readする。
@@ -381,67 +372,40 @@ bodyを展開せず拒否する。gzip feature等が別consumerから統合さ�
 
 ## Credentials / errors / cookies
 
-Web用SessionCookiesは正確なscheme/host/portごとにJarを分割する。
+制約付き経路の SessionCookiesは正確なscheme/host/portごとにJarを分割する。
 Domain=.hosei.ac.jpを受信しても同じresponse origin以外ではCookieを取り出せない。
 IdP CookieはSPへ転送せず、SAML/CSSOの必要form fieldsだけを既存parserが渡す。
-desktopは従来のshared Jarを使う。Webで大学のparent-domain Cookie共有が必須だった場合は
-現在のstrict policyで失敗する。根拠なくCookie共有へ拡大しない。
+制約付き経路で親ドメイン間の Cookie 共有を要求される場合は停止する。
 
 自動RefererはOFF。WebClassの明示Refererはquery/fragmentを除去して送る。
 Moodle fetchはRefererを設定しない。固定のprotocol Referer path/Originは維持する。
 新TransportとNetworkErrorはraw reqwest/DNS/TLS errorを保存・log・source chainへ返さない。
 既存Moodle/WebClass/Hosei error categoriesへ固定変換し、sync/HTTPにもraw causeを渡さない。
 URL、request body、Cookie、password、SAML fieldをDebug/logへ追加していない。
-VaultのAES-GCM、zeroizing CredentialStore、SettingsStatusのbooleanのみのDTOは変更していない。
 
 ## Test-only exceptions and remaining boundaries
 
-`cfg(test)` にだけ存在するTestNetworkでsynthetic origins、loopback peer、fake DNS、isolated CAを注入する。
-通常crate / all-features Web binaryには存在しない。HTTP例外やtrust rootのproduction設定口はない。
-TLS正常系はprivate synthetic CAのみをtrustする標準WebPKI verifierを使用し、wrong host/untrusted certも拒否する。
-これは大学証明書・hosting network・Windows verifierの実検証ではない。
+`cfg(test)` の TestNetwork は合成 origin、ループバック、合成 DNS、専用 CA を注入して検証する。
+TLS の正常系は専用の合成 CA を信頼する WebPKI verifier を通し、誤ったホスト名や信頼されない証明書も拒否する。
+大学の証明書、現行の SSO 遷移、OS 固有の VPN 経路は実機での別途検証が必要になる。
 
-policyはimmutableでhot reload経路を持たない。将来のpolicy更新時はruntime/sessionを再生成する。
-Web-4B1の完了は安全なtransport constructorとoffline tests。Web-4B2でbackend統合と
-per-run/course制限を追加した。実host/path・実SSO/hosting適合性、egress firewall、
-公開用HTTPS/key/backup、Windows build/smokeは未確認/未実装。
-[Phase Web-4B1](PHASE-WEB-4B1.md)に検証結果とWeb-4B2の接続計画を記す。
+## Secured client and run budgets
 
+`SecuredSyncClients` は同じ policy を Moodle、WebClass 初回ログイン、再認証、再利用中のセッションに渡す。
+run ごとに予算を初期化し、既存の Cookie は保持する。セッションの所属は共有予算の同一性で確認できる。
+policy を更新する場合は、既存セッションの使用を終えてからクライアントを作り直す。
 
-## Secured backend / whole-run budgets (Web-4B2)
+制約は協調的な 180 秒の期限、512 要求、応答が破棄されるまで同時 1 通信、
+消費本文の累積 128 MiB、128 授業・累積 256 グループ、1 バッチ 4,096 レコード。
+Cookie は正確な origin を最大 3、セッション内の累積を 1,024 更新・256 KiB、送信ヘッダーを 4 KiB に制限する。
+超過時は固定のエラー分類で停止し、Cookie 総量の超過時は古い値を除去して継続することを避ける。
+単体の `for_web` が適用する要求単位の制限と、factory が付与する run 単位の制限は範囲が異なる。
+180 秒はパーサー、OS DNS や資格情報取得を強制終了する機構を含まない。
 
-[Phase Web-4B2](PHASE-WEB-4B2.md)でprivate client factoryによるapplication統合を追加した。
-同じimmutable policyがMoodle、初回login、reauth、cached WebClassClientへ伝播する。
-runごとの予算resetはsessionを再作成しない。別runtimeのsessionはbudget identity照合で拒否。
-policy変更はadmission停止→drain→runtime再生成を必要とし、credential revisionとは独立する。
+## Fixed offline HTTPS fixture
 
-secured integrationは180秒の協調的deadline、512 requests、response lifetimeを含め同時1通信、
-累積128 MiB body、128 courses/累積256 groups、4,096 parsed records/import batchを上限とする。
-Cookieはexact origin最大3、session lifetime累積1,024更新/256 KiB、1 header4 KiB。
-超過時は固定failureで停止し、既存commitを保持。shared sync/importを複製・batch分割しない。
-Web-4B1 constructorを単独で使う場合のper-request制限と、factoryが付与するrun制限を区別する。
-
-数値の根拠、制限をかける位置、safe error mapping、分割E2E証拠はphase報告を参照。
-180秒はparser/SQLite commit/credential provider/OS DNSの強制cancel保証ではなく、
-shutdownもworker終了までdrainする。body予算は消費した本文でありwire全体のbyte計測ではない。
-Cookie上限は黙ってevictせずpoisonし、origin分離を維持する。desktopにはrun/Cookie予算を適用しない。
-
-通常Web binaryはall-featuresでもDisabledNetworkBackend。任意CA/DNS/HTTP例外のproduction API、
-CLI/envによるreal backend有効化はない。今回のReadyはoffline integration gateだけ。
-Web-4AのWindows build/smokeは未完了・最終BLOCKEDのまま。
-
-## Web-4B3 fixed offline HTTPS fixture
-
-[Preflight](PHASE-WEB-4B3-PREFLIGHT.md)で跨crateの成功E2Eを追加した。
-既存の汎用TestNetwork/任意CA・resolver seamはcfg(test)内部のまま。
-加えて、明示的なoffline検証用build feature `synthetic-https-fixture` は、固定CA/4 synthetic hostsと
-fixture自身のloopback listenersだけを持つ固定factoryを提供する。
-all-featuresではこの固定facilityもcompileされるため、「全例外がcfg(test)だけ」というWeb-4B1時点の
-説明からこの点が変わった。任意CA/DNS入力のproduction APIを提供するものではない。
-
-fixed policyはproduction originsへfallbackせず、with_moodle_calendarでも許可先を拡張できない。
-unknown DNS nameはOS resolverへ渡さない。HTTPS/443/TLS/SNI/hostnameと既存資源上限を維持し、
-Moodleは既知の合成URLだけ、WebClassは既知の合成ID/passwordだけを送信前に受理する。
-通常Web binaryはall-featuresでもDisabled固定。fixture起動もreal backendの選択もHTTP/env/CLIで
-通常binaryへ追加していない。専用secured-synthetic exampleだけが固定factoryを使う。
-大学exact host/path/current originsの未確認を埋める証拠にはしない。実通信は別途の明示承認が必要。
+`synthetic-https-fixture` は固定 CA・4 つの合成ホスト・ループバックリスナーを使う。
+`university-check --fixture` と Notion の合成 dry-run など、明示した検証入口から利用する。
+本番 origin へのフォールバックを禁止し、未知の DNS 名を OS resolver に送らない。
+HTTPS・TLS・SNI・ホスト名検証と資源上限を維持し、Moodle の URL と WebClass の資格情報は既知の合成値だけを許可する。
+任意の CA・DNS・HTTP 例外を本番設定から追加する入口は提供しない。

@@ -11,7 +11,7 @@ use std::fmt;
 
 use crate::import::{AssignmentCandidateBatch, ExternalRecordKey, OriginKind};
 
-/// A non-secret processing scope in the current single-profile database.
+/// A non-secret processing scope in the current single-profile acquisition.
 /// String identities are opaque; validation rejects blanks without normalizing.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum SyncScope {
@@ -30,16 +30,6 @@ impl SyncScope {
             }
             _ => Ok(()),
         }
-    }
-
-    // Explicit storage codes, independent of enum order or Debug rendering.
-    pub(crate) fn storage_key(&self) -> Result<(&'static str, &str), ObservationValidationError> {
-        self.validate()?;
-        Ok(match self {
-            Self::MoodleFeed(scope) => ("moodle_feed", scope),
-            Self::WebClassCourses => ("webclass_courses", "default"),
-            Self::WebClassContents(scope) => ("webclass_contents", scope),
-        })
     }
 
     fn assignment_namespace(&self) -> Result<(OriginKind, &str), ObservationValidationError> {
@@ -209,31 +199,33 @@ mod tests {
     }
 
     #[test]
-    fn scope_codes_are_explicit_and_opaque_values_are_preserved() {
-        for (scope, expected) in [
+    fn acquisition_preserves_opaque_scope_values_and_rejects_blank_scopes() {
+        for (scope, origin, label) in [
             (
                 SyncScope::MoodleFeed(" 000.A ".into()),
-                ("moodle_feed", " 000.A "),
+                OriginKind::Moodle,
+                " 000.A ",
             ),
-            (SyncScope::WebClassCourses, ("webclass_courses", "default")),
             (
                 SyncScope::WebClassContents(" AbC/001 ".into()),
-                ("webclass_contents", " AbC/001 "),
+                OriginKind::WebClass,
+                " AbC/001 ",
             ),
         ] {
-            assert_eq!(scope.storage_key().unwrap(), expected);
+            let record = key(origin, label, "synthetic-record");
+            let observation =
+                AssignmentObservation::try_new(scope.clone(), vec![record.clone()]).unwrap();
+            assert_eq!(observation.scope(), &scope);
+            assert_eq!(observation.keys(), &[record]);
         }
+        assert_eq!(SyncScope::WebClassCourses.validate(), Ok(()));
         for blank in ["", " \t\n", "\u{3000}"] {
             for scope in [
                 SyncScope::MoodleFeed(blank.into()),
                 SyncScope::WebClassContents(blank.into()),
             ] {
                 assert_eq!(
-                    scope.validate(),
-                    Err(ObservationValidationError::EmptyScope)
-                );
-                assert_eq!(
-                    scope.storage_key(),
+                    AssignmentObservation::try_new(scope, vec![]),
                     Err(ObservationValidationError::EmptyScope)
                 );
             }

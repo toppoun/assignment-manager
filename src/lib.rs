@@ -1,12 +1,9 @@
-pub mod actions;
 pub mod domain;
 pub mod import;
 pub mod moodle;
 pub mod moodle_http;
 pub mod notion;
 pub mod observation;
-pub mod persistence;
-pub mod query;
 mod request_gate;
 pub use request_gate::{RateLimit, RateLimitRecord};
 pub mod sync;

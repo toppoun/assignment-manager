@@ -1,3 +1,0 @@
-# UniFFI 0.32 global config; paths are relative to this file.
-[crate-roots]
-assignment_manager_macos_bridge = "."

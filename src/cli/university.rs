@@ -147,7 +147,6 @@ pub(super) fn acquire_moodle_for_check(
                 MoodleSyncError::Fetch => "fetch",
                 MoodleSyncError::Parse => "parse",
                 MoodleSyncError::Validation => "validation",
-                MoodleSyncError::Persistence => "persistence",
             };
             print_source("moodle", 0, Some(stage));
             let code = error.diagnostic.code();
@@ -212,9 +211,6 @@ pub(super) fn fixture(scenario: assignment_manager::webclass_auth::synthetic::Sc
                 WebClassSyncError::Parse => "parse",
                 WebClassSyncError::Map => "mapping",
                 WebClassSyncError::CourseValidation | WebClassSyncError::Validation => "validation",
-                WebClassSyncError::CoursePersistence | WebClassSyncError::Persistence => {
-                    "persistence"
-                }
             });
             print_source("webclass", acquired, error)
         }

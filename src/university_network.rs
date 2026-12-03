@@ -175,7 +175,7 @@ impl NetworkPolicy {
 }
 
 // These Web-only budgets are deliberately not configurable from browser/env input.
-// See PHASE-WEB-4B2.md for sizing evidence and cooperative deadline limitations.
+// See docs/WEB-NETWORK-SECURITY.md for the scope of the cooperative deadline.
 pub(crate) const RUN_TIME: Duration = Duration::from_secs(180);
 pub(crate) const RUN_REQUESTS: usize = 512;
 pub(crate) const RUN_BYTES: usize = 128 * 1024 * 1024;
