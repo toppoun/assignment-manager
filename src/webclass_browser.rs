@@ -6,6 +6,9 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -34,7 +37,10 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
-const DRIVER: &str = concat!(include_str!("webclass_browser.mjs"), "\nawait runDriver();");
+const DRIVER: &str = include_str!("webclass_browser.mjs");
+const DRIVER_BOOTSTRAP: &str = include_str!("webclass_driver_bootstrap.mjs");
+const DRIVER_READY: &[u8] = b"{\"stage\":\"ready\"}\n";
+const DRIVER_START_TIMEOUT: Duration = Duration::from_secs(10);
 const PROFILE_OWNER_MARKER: &str = "assignment-manager-webclass-profile-v1";
 
 #[derive(Clone, Copy)]
@@ -370,7 +376,7 @@ struct SelectedCourses {
 fn driver_command(profile: &BrowserProfile) -> Command {
     let mut command = platform::node_command(profile);
     command
-        .args(["--input-type=module", "--eval", DRIVER])
+        .args(["--input-type=module", "--eval", DRIVER_BOOTSTRAP])
         .env_remove("NODE_OPTIONS")
         .env_remove("NODE_DEBUG")
         .env_remove("NODE_DEBUG_NATIVE")
@@ -398,8 +404,18 @@ fn run_driver(
         let _ = child.wait();
         return Err("browser_setup");
     }
+    #[cfg(windows)]
+    let mut job = Some(job);
     let mut stdout = BufReader::new(child.stdout.take().expect("piped browser result"));
-    let stdin = child.stdin.take().expect("piped browser driver");
+    let mut stdin = child.stdin.take().expect("piped browser driver");
+    if let Err(reason) = initialize_driver(&mut stdin, &mut stdout, DRIVER_START_TIMEOUT, || {
+        #[cfg(windows)]
+        drop(job.take());
+        let _ = child.kill();
+    }) {
+        let _ = child.wait();
+        return Err(reason);
+    }
     let result = exchange_driver(&mut stdout, stdin, config, request);
     drop(stdout);
     #[cfg(windows)]
@@ -418,16 +434,57 @@ fn run_driver(
     Ok(result)
 }
 
+fn initialize_driver(
+    stdin: &mut (impl Write + Send),
+    stdout: &mut (impl Read + Send),
+    timeout: Duration,
+    cancel: impl FnOnce(),
+) -> Result<(), &'static str> {
+    // The source can exceed the OS pipe buffer. Keep the owner free to stop the
+    // child and release the I/O worker before any browser configuration is sent.
+    thread::scope(|scope| {
+        let (complete, ready) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new().spawn_scoped(scope, move || {
+            let result = send_driver_message(stdin, &DRIVER).and_then(|()| {
+                let mut reply = [0; DRIVER_READY.len()];
+                stdout
+                    .read_exact(&mut reply)
+                    .map_err(|_| "browser_protocol")?;
+                if reply != DRIVER_READY {
+                    return Err("browser_protocol");
+                }
+                Ok(())
+            });
+            let _ = complete.send(result);
+        });
+        let result = worker
+            .map_err(|_| "browser_runtime_unavailable")
+            .and_then(|_| {
+                ready
+                    .recv_timeout(timeout)
+                    .unwrap_or(Err("browser_runtime_unavailable"))
+            });
+        if result.is_err() {
+            cancel();
+        }
+        result
+    })
+}
+
+fn send_driver_message(
+    writer: &mut impl Write,
+    value: &impl Serialize,
+) -> Result<(), &'static str> {
+    serde_json::to_writer(&mut *writer, value).map_err(|_| "browser_protocol")?;
+    writer.write_all(b"\n").map_err(|_| "browser_protocol")
+}
+
 fn exchange_driver(
     stdout: &mut impl BufRead,
     mut stdin: impl Write,
     config: &BrowserConfig<'_>,
     request: Option<RequestedCourses<'_>>,
 ) -> Result<DriverResult, &'static str> {
-    fn send(writer: &mut impl Write, value: &impl Serialize) -> Result<(), &'static str> {
-        serde_json::to_writer(&mut *writer, value).map_err(|_| "browser_protocol")?;
-        writer.write_all(b"\n").map_err(|_| "browser_protocol")
-    }
     fn receive(reader: &mut impl BufRead, bound: usize) -> Result<DriverMessage, &'static str> {
         let mut line = Vec::new();
         reader
@@ -440,7 +497,7 @@ fn exchange_driver(
         serde_json::from_slice(&line).map_err(|_| "browser_protocol")
     }
 
-    send(&mut stdin, config)?;
+    send_driver_message(&mut stdin, config)?;
     let bound = config.max_bytes * 6 + 65536;
     let mut message = receive(stdout, bound)?;
     let mut selection = None;
@@ -453,15 +510,15 @@ fn exchange_driver(
         };
         match (courses.as_ref().ok(), request) {
             (Some(courses), RequestedCourses::Single(_)) => {
-                send(&mut stdin, &target(&courses.ids[0]))?
+                send_driver_message(&mut stdin, &target(&courses.ids[0]))?
             }
             (Some(courses), RequestedCourses::Confirmed(_)) => {
-                send(
+                send_driver_message(
                     &mut stdin,
                     &courses.ids.iter().map(|id| target(id)).collect::<Vec<_>>(),
                 )?;
             }
-            (None, _) => send(&mut stdin, &Option::<String>::None)?,
+            (None, _) => send_driver_message(&mut stdin, &Option::<String>::None)?,
         }
         selection = Some(courses);
         message = receive(stdout, bound)?;
@@ -823,6 +880,71 @@ mod tests {
     const COURSES: &str = include_str!("../fixtures/webclass/courses_basic.json");
     const CONTENTS: &str = include_str!("../fixtures/webclass/contents_basic.json");
     const SELECTED: &str = "fixture-course-002";
+
+    #[test]
+    #[ignore = "requires Node.js on PATH and loopback sockets; no installed browser is used"]
+    fn production_driver_starts_from_the_pipe_with_a_synthetic_config() {
+        let profile = BrowserProfile::open(ProfileMode::Temporary).unwrap();
+        let executable = profile.path().join("missing-browser");
+        let origin = "https://127.0.0.1:443";
+        let config = BrowserConfig {
+            executable: &executable,
+            profile: profile.path(),
+            temporary_profile: true,
+            operation: BrowserOperation::Browse,
+            entry: format!("{origin}/webclass/"),
+            origins: [origin; 3],
+            lms: origin,
+            courses_path: "/webclass/courses",
+            contents_path: "/webclass/contents",
+            dashboard_path: "/webclass/dashboard",
+            login_path: "/webclass/login.php",
+            sso_post_path: "/webclass/sso.php",
+            select_contents: false,
+            max_bytes: 4096,
+            login_millis: 6000,
+        };
+        let reply = run_driver(&config, &profile, None)
+            .unwrap_or_else(|reason| panic!("production driver did not start: {reason}"));
+        #[cfg(windows)]
+        assert_eq!(reply.reply.checked_body(0), Err("edge_start_failed"));
+        #[cfg(target_os = "macos")]
+        assert_eq!(reply.reply.checked_body(0), Err("chrome_start_failed"));
+        assert_eq!((reply.reply.courses_get, reply.reply.contents_get), (0, 0));
+
+        for (script, timeout, expected) in [
+            (
+                "setInterval(() => {}, 1000)",
+                Duration::from_millis(250),
+                "browser_runtime_unavailable",
+            ),
+            (
+                "process.stdin.once('data', () => process.exit(0))",
+                DRIVER_START_TIMEOUT,
+                "browser_protocol",
+            ),
+        ] {
+            let mut child = platform::node_command(&profile)
+                .args(["--eval", script])
+                .env_remove("NODE_OPTIONS")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = child.stdout.take().unwrap();
+            let result = initialize_driver(&mut stdin, &mut stdout, timeout, || {
+                let _ = child.kill();
+            });
+            child.wait().unwrap();
+            assert_eq!(result, Err(expected));
+        }
+
+        let path = profile.path().to_path_buf();
+        profile.close().unwrap();
+        assert!(!path.exists());
+    }
 
     #[test]
     fn retained_profile_survives_close_and_locks_exclusively() {

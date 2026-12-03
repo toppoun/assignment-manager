@@ -3,7 +3,6 @@ import { once } from "node:events";
 import { rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { connect } from "node:net";
-import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 
 // DevTools uses inherited pipes. No local or remote debugging port is opened.
@@ -751,40 +750,19 @@ export async function runBrowser(config, fixture, selectContents, signal) {
     courses_get: requests.course, contents_get: requests.contents, lms_reached: lmsReached };
 }
 
-async function runDriver(fixture) {
-  const input = createInterface({ input: process.stdin });
-  const lines = input[Symbol.asyncIterator]();
+export async function runDriver(lines, signal, fixture) {
   const write = (message) => process.stdout.write(JSON.stringify(message) + "\n");
-  const isMac = process.platform === "darwin";
-  const parent = new AbortController();
-  const interrupt = () => parent.abort();
-  if (isMac) {
-    // The CLI's pipe closes even when it is killed before it can run destructors.
-    input.once("close", interrupt);
-    process.stdout.on("error", interrupt);
-    process.on("SIGTERM", interrupt);
-    process.on("SIGINT", interrupt);
-  }
-  try {
+  const { value, done } = await lines.next();
+  if (done) return;
+  const config = JSON.parse(value);
+  const selectContents = config.selectContents ? async (body) => {
+    write({ stage: "courses", body });
     const { value, done } = await lines.next();
-    if (done) return;
-    const config = JSON.parse(value);
-    const selectContents = config.selectContents ? async (body) => {
-      write({ stage: "courses", body });
-      const { value, done } = await lines.next();
-      return done ? null : JSON.parse(value);
-    } : undefined;
-    const reply = await runBrowser(config, fixture, selectContents, isMac ? parent.signal : undefined);
-    if (parent.signal.aborted && config.temporaryProfile && reply.reason !== "profile_cleanup_failed") {
-      await rm(config.profile, { recursive: true, force: true });
-    }
-    if (!process.stdout.destroyed) write({ stage: "finished", reply });
-  } finally {
-    if (isMac) {
-      process.off("SIGTERM", interrupt);
-      process.off("SIGINT", interrupt);
-    }
-    input.close();
-    process.stdin.destroy();
+    return done ? null : JSON.parse(value);
+  } : undefined;
+  const reply = await runBrowser(config, fixture, selectContents, signal);
+  if (signal?.aborted && config.temporaryProfile && reply.reason !== "profile_cleanup_failed") {
+    await rm(config.profile, { recursive: true, force: true });
   }
+  if (!process.stdout.destroyed) write({ stage: "finished", reply });
 }

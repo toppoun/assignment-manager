@@ -104,7 +104,6 @@ pub(super) fn node_command(profile: &BrowserProfile) -> Command {
 #[cfg(test)]
 mod tests {
     use std::{
-        io::Write,
         net::{Ipv4Addr, TcpListener},
         os::unix::fs::{PermissionsExt, symlink},
         thread,
@@ -113,7 +112,8 @@ mod tests {
 
     use super::*;
     use crate::webclass_browser::{
-        BrowserConfig, BrowserOperation, DriverMessage, ProfileMode, driver_command, run_driver,
+        BrowserConfig, BrowserOperation, DRIVER_START_TIMEOUT, DriverMessage, ProfileMode,
+        driver_command, initialize_driver, run_driver, send_driver_message,
     };
 
     #[test]
@@ -194,8 +194,13 @@ mod tests {
             };
             let mut driver = driver_command(&profile).spawn().unwrap();
             let mut input = driver.stdin.take().unwrap();
-            serde_json::to_writer(&mut input, &config).unwrap();
-            input.write_all(b"\n").unwrap();
+            let mut output = driver.stdout.take().unwrap();
+            initialize_driver(&mut input, &mut output, DRIVER_START_TIMEOUT, || {
+                let _ = driver.kill();
+            })
+            .unwrap();
+            driver.stdout = Some(output);
+            send_driver_message(&mut input, &config).unwrap();
             let deadline = Instant::now() + Duration::from_secs(8);
             let _socket = loop {
                 match listener.accept() {

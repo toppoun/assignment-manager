@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, createPrivateKey, X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -16,6 +16,34 @@ const isMac = process.platform === "darwin";
 const browserName = isMac ? "Chrome" : "Edge";
 const run = (isMac && process.env.ASSIGNMENT_MANAGER_TEST_CHROME === "1") ||
   (process.platform === "win32" && process.env.ASSIGNMENT_MANAGER_TEST_EDGE === "1");
+const bootstrap = await readFile(new URL("../src/webclass_driver_bootstrap.mjs", import.meta.url), "utf8");
+
+test("driver bootstrap keeps buffered frames and handles EOF without logging source", () => {
+  const start = (input) => spawnSync(process.execPath, ["--input-type=module", "--eval", bootstrap],
+    { input, encoding: "utf8", timeout: 5000 });
+  const source = `import { cwd } from "node:process";
+    export async function runDriver(lines) {
+      const received = [];
+      for await (const line of lines) received.push(JSON.parse(line));
+      console.log(JSON.stringify({ received, cwd: cwd() }));
+    }`;
+  const frames = [{ selectContents: true }, "/contents?group_id=synthetic"];
+  const complete = start([source, ...frames].map((value) => JSON.stringify(value) + "\n").join(""));
+  assert.equal(complete.error, undefined);
+  assert.equal(complete.status, 0);
+  assert.equal(complete.stderr, "");
+  assert.deepEqual(complete.stdout.trimEnd().split("\n").map((line) => JSON.parse(line)),
+    [{ stage: "ready" }, { received: frames, cwd: process.cwd() }]);
+
+  for (const [input, status] of [["", 0], ['"synthetic-truncated-source', 1],
+    [JSON.stringify("export ! synthetic-invalid-source") + "\n", 1]]) {
+    const closed = start(input);
+    assert.equal(closed.error, undefined);
+    assert.equal(closed.status, status);
+    assert.equal(closed.stdout, "");
+    assert.equal(closed.stderr, "");
+  }
+});
 
 test("the loopback proxy rejects an unlisted CONNECT before dialing", async () => {
   let dialed = false;
@@ -52,7 +80,6 @@ test("the loopback proxy records a stalled CONNECT after the observation cursor"
 });
 
 test(`isolated ${browserName} reads only the requested WebClass API endpoints over synthetic HTTPS`, { skip: !run, timeout: 180000 }, async () => {
-  const root = await mkdtemp(join(tmpdir(), "webclass-browser-fixture-"));
   const readFixture = (path, encoding) => readFile(new URL(path, import.meta.url), encoding);
   const [courses, contents, certDer, keyDer, driver, cssoForm] = await Promise.all([
     readFixture("../fixtures/webclass/courses_basic.json", "utf8"),
@@ -105,6 +132,7 @@ test(`isolated ${browserName} reads only the requested WebClass API endpoints ov
     "Cache-Control": "no-store",
   }).end("<!doctype html><meta charset=utf-8>" + body);
 
+  const root = await mkdtemp(join(tmpdir(), "webclass-browser-fixture-"));
   try {
     const unknown = await serve((_request, response) => {
       counters.unknown++;
@@ -286,20 +314,27 @@ test(`isolated ${browserName} reads only the requested WebClass API endpoints ov
 
     async function checkSelected(profile, group, interact, browserFlags = flags) {
       const options = `{ flags: ${JSON.stringify(browserFlags)}, interact: ${interact?.toString() ?? "undefined"} }`;
-      const child = spawn(process.execPath, ["--input-type=module", "--eval", driver + "\nawait runDriver(" + options + ");"],
+      const child = spawn(process.execPath, ["--input-type=module", "--eval", bootstrap],
         { stdio: ["pipe", "pipe", "inherit"] });
-      const exit = once(child, "close");
+      const exit = new Promise((resolve) => child.once("close", (code, signal) => resolve([code, signal])));
       const output = createInterface({ input: child.stdout });
       const lines = output[Symbol.asyncIterator]();
-      const send = (value) => child.stdin.write(JSON.stringify(value) + "\n");
+      // Write failures are reported through the callback and the stream's error event.
+      child.stdin.on("error", () => {});
+      const send = (value) => new Promise((resolve, reject) => {
+        child.stdin.write(JSON.stringify(value) + "\n", (error) => error ? reject(error) : resolve());
+      });
       try {
-        send(config(profile, { selectContents: true }));
+        await once(child, "spawn");
+        await send(driver + "\nexport const fixture = " + options + ";\n");
+        assert.deepEqual(JSON.parse((await lines.next()).value), { stage: "ready" });
+        await send(config(profile, { selectContents: true }));
         let done = JSON.parse((await lines.next()).value);
         if (done.stage === "courses") {
           assert.ok(!JSON.stringify(done).includes(secret));
           // Stand in for Rust's pipe response. Rust tests exercise real validation and query encoding.
           const listed = new Set(JSON.parse(done.body).map(({ group_id }) => group_id));
-          send(Array.isArray(group)
+          await send(Array.isArray(group)
             ? group.filter((id) => listed.has(id)).map(selectPath)
             : listed.has(group) ? selectPath(group) : null);
           done = JSON.parse((await lines.next()).value);
