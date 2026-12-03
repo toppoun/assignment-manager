@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat};
+use chrono::{DateTime, NaiveDate, SecondsFormat};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -581,43 +581,18 @@ pub(super) fn text(value: &Value) -> Result<String, NotionError> {
         if part["type"] != "text" {
             return Err(NotionError::UnsupportedProperty);
         }
-        result.push_str(text_content(part)?);
-    }
-    Ok(result)
-}
-
-pub(super) fn display_text(value: &Value) -> Result<String, NotionError> {
-    let mut result = String::new();
-    for part in value.as_array().ok_or(NotionError::InvalidResponse)? {
-        let kind = part["type"].as_str().ok_or(NotionError::InvalidResponse)?;
-        let content = match kind {
-            "text" => text_content(part)?,
-            "mention" | "equation" if part[kind].is_object() => part["plain_text"]
+        result.push_str(
+            part["text"]["content"]
                 .as_str()
                 .ok_or(NotionError::InvalidResponse)?,
-            "mention" | "equation" => return Err(NotionError::InvalidResponse),
-            _ => return Err(NotionError::UnsupportedProperty),
-        };
-        result.push_str(content);
+        );
     }
     Ok(result)
-}
-
-fn text_content(part: &Value) -> Result<&str, NotionError> {
-    part["text"]["content"]
-        .as_str()
-        .ok_or(NotionError::InvalidResponse)
 }
 
 fn read_deadline(value: &Value) -> Result<Option<Deadline>, NotionError> {
-    read_deadline_with_offset(value).map(|(deadline, _)| deadline)
-}
-
-pub(super) fn read_deadline_with_offset(
-    value: &Value,
-) -> Result<(Option<Deadline>, Option<FixedOffset>), NotionError> {
     if value.is_null() {
-        return Ok((None, None));
+        return Ok(None);
     }
     if !value["end"].is_null() || !value["time_zone"].is_null() {
         return Err(NotionError::UnsupportedProperty);
@@ -626,14 +601,11 @@ pub(super) fn read_deadline_with_offset(
         .as_str()
         .ok_or(NotionError::InvalidResponse)?;
     if let Ok(date) = NaiveDate::parse_from_str(start, "%Y-%m-%d") {
-        return Ok((Some(Deadline::DateOnly(date)), None));
+        return Ok(Some(Deadline::DateOnly(date)));
     }
     let instant =
         DateTime::parse_from_rfc3339(start).map_err(|_| NotionError::UnsupportedProperty)?;
-    Ok((
-        Some(Deadline::DateTime(instant.to_utc())),
-        Some(*instant.offset()),
-    ))
+    Ok(Some(Deadline::DateTime(instant.to_utc())))
 }
 
 /// The Notion Date property may round a time down to minute precision.

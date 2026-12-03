@@ -1,4 +1,5 @@
 /target
+/.verification/
 /crates/application/target/
 /crates/web-server/target/
 /crates/macos-bridge/target/

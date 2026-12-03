@@ -1,5 +1,0 @@
-[
- {"name":"l50-update1-c1000","courses":10,"unchanged":49,"update":1,"completed":1000,"latency_ms":50},
- {"name":"l50-hold-c1000","courses":10,"unchanged":50,"completed":1000,"permanent_candidates":1,"latency_ms":50},
- {"name":"l50-todoist1-c1000","courses":10,"unchanged":49,"completed":1000,"complete_todoist":1,"latency_ms":50}
-]

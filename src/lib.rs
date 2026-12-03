@@ -10,8 +10,6 @@ pub mod query;
 mod request_gate;
 pub use request_gate::{RateLimit, RateLimitRecord};
 pub mod sync;
-pub mod todoist;
-pub mod todoist_sync;
 pub mod university_network;
 pub mod webclass;
 pub mod webclass_auth;

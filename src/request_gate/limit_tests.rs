@@ -1,4 +1,4 @@
-//! What each client records for `Retry-After`, and which 429 answers it retries.
+//! What the Notion client records for `Retry-After`, and which 429 answers it retries.
 //! Loopback only. A mock fails the test on any request beyond its script.
 
 use std::{
@@ -9,100 +9,13 @@ use std::{
 };
 
 use super::RateLimit;
-use crate::{
-    notion::{NotionClient, NotionError, http_tests as notion},
-    todoist::{
-        SyncCommand, SyncError, TodoistError,
-        tests::{self as todoist, Exchange},
-    },
-};
+use crate::notion::{NotionError, http_tests as notion};
 
 fn limit(seconds: Option<u64>, blocked: bool) -> RateLimit {
     RateLimit {
         retry_after: seconds.map(Duration::from_secs),
         blocked,
     }
-}
-
-fn todoist_answer(status: u16, headers: &'static str, body: &str) -> Exchange {
-    todoist::respond("POST", "/api/v1/sync", status, headers, body.into(), |_| {})
-}
-
-const ACCOUNT_OK: &str = r#"{"user":{"id":"SyntheticAccount"}}"#;
-
-#[test]
-fn todoist_records_only_the_limit_it_gave_up_on() {
-    // (headers, body, attempts, recorded seconds). Delays over five seconds are
-    // neither waited for nor shortened.
-    for (headers, body, attempts, seconds) in [
-        ("", "{}", 3, None),
-        ("Retry-After: 0\r\n", "{}", 3, Some(0)),
-        ("Retry-After: 1\r\n", "{}", 3, Some(1)),
-        ("Retry-After: 6\r\n", "{}", 1, Some(6)),
-        ("Retry-After: soon\r\n", "{}", 3, None),
-        ("Retry-After: -1\r\n", "{}", 3, None),
-        ("", r#"{"error_extra":{"retry_after":7}}"#, 1, Some(7)),
-        (
-            "Retry-After: 9\r\n",
-            r#"{"error_extra":{"retry_after":7}}"#,
-            1,
-            Some(9),
-        ),
-    ] {
-        let script = (0..attempts)
-            .map(|_| todoist_answer(429, headers, body))
-            .collect();
-        let (client, mock) = todoist::mock(script);
-        assert_eq!(client.account().err(), Some(TodoistError::RateLimited));
-        assert_eq!(
-            client.rate_limit_record().get(),
-            Some(limit(seconds, false)),
-            "{headers}{body}"
-        );
-        mock.finish();
-    }
-}
-
-#[test]
-fn todoist_forgets_nothing_it_never_recorded() {
-    // A retry gets past the limit: nothing is recorded, and its delay does not
-    // appear in a later limit.
-    let (client, mock) = todoist::mock(vec![
-        todoist_answer(429, "Retry-After: 1\r\n", "{}"),
-        todoist_answer(200, "", ACCOUNT_OK),
-        todoist_answer(429, "", "{}"),
-        todoist_answer(429, "", "{}"),
-        todoist_answer(429, "", "{}"),
-    ]);
-    client.account().unwrap();
-    assert_eq!(client.rate_limit_record().get(), None);
-    assert_eq!(client.account().err(), Some(TodoistError::RateLimited));
-    assert_eq!(client.rate_limit_record().get(), Some(limit(None, false)));
-    mock.finish();
-
-    // Other failures are not limits, even with a Retry-After.
-    let (client, mock) = todoist::mock(vec![todoist_answer(503, "Retry-After: 30\r\n", "{}")]);
-    assert_eq!(client.account().err(), Some(TodoistError::Http(503)));
-    assert_eq!(client.rate_limit_record().get(), None);
-    mock.finish();
-}
-
-#[test]
-fn a_limited_todoist_send_is_sent_once_and_recorded() {
-    let (client, mock) = todoist::mock(vec![todoist_answer(429, "Retry-After: 30\r\n", "{}")]);
-    let command = SyncCommand::Complete {
-        uuid: "00000000-0000-4000-8000-000000000001".into(),
-        task_id: "Task".into(),
-    };
-    assert_eq!(
-        client.send_commands(&[command]).err(),
-        Some(SyncError::OutcomeUnknown(TodoistError::RateLimited))
-    );
-    assert_eq!(
-        client.rate_limit_record().get(),
-        Some(limit(Some(30), false))
-    );
-    mock.finish();
 }
 
 const BOT: &str = "00000000-0000-4000-8000-000000000001";
@@ -256,7 +169,30 @@ fn the_reason_body_limit_is_exact() {
 /// an ordinary rate limit.
 #[test]
 fn a_stalled_reason_body_ends_at_the_request_timeout() {
-    for trickle in [false, true] {
+    assert_stalled_response_is_bounded(
+        b"HTTP/1.1 429 Mock\r\nConnection: close\r\nContent-Length: 200\r\n\r\n{",
+        &[NotionError::RateLimited],
+        &[false, true],
+    );
+}
+
+#[test]
+fn a_stalled_success_body_ends_at_the_request_timeout() {
+    assert_stalled_response_is_bounded(
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 200\r\n\r\n{",
+        &[NotionError::Timeout, NotionError::Transport],
+        // The ordinary response reader times out while waiting for the body.
+        // The 429 parser also bounds a stream of small chunks by total time.
+        &[false],
+    );
+}
+
+fn assert_stalled_response_is_bounded(
+    response_start: &'static [u8],
+    expected_errors: &[NotionError],
+    trickle_modes: &[bool],
+) {
+    for &trickle in trickle_modes {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         // One thread per attempt, so that a stalled answer does not delay the
@@ -268,15 +204,7 @@ fn a_stalled_reason_body_ends_at_the_request_timeout() {
                     thread::spawn(move || {
                         let mut request = [0; 4096];
                         assert_ne!(stream.read(&mut request).unwrap(), 0);
-                        stream
-                            .write_all(
-                                b"HTTP/1.1 429 Mock
-Connection: close
-Content-Length: 200
-
-{",
-                            )
-                            .unwrap();
+                        stream.write_all(response_start).unwrap();
                         // Either silence, or one byte at a time for two seconds.
                         for _ in 0..20 {
                             thread::sleep(Duration::from_millis(100));
@@ -291,12 +219,12 @@ Content-Length: 200
                 answer.join().unwrap();
             }
         });
-        let client = NotionClient::loopback_for_gate_test_with(address, Duration::from_millis(500));
+        let client =
+            notion::loopback_client(address, "synthetic-token", Duration::from_millis(500));
         let started = Instant::now();
-        assert_eq!(
-            client.verify_workspace_bot(BOT),
-            Err(NotionError::RateLimited)
-        );
+        let error = client.verify_workspace_bot(BOT).unwrap_err();
+        assert!(expected_errors.contains(&error), "{error:?}");
+        assert_eq!(client.read_counts(), (1, 2));
         // Three attempts, each bounded by the request timeout.
         assert!(
             started.elapsed() < Duration::from_millis(3 * 500 + 1_000),

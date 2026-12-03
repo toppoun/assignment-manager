@@ -2,7 +2,6 @@
 
 mod apply;
 mod client;
-mod completion_writer;
 mod course_rules;
 mod course_setup;
 #[cfg(feature = "synthetic-https-fixture")]
@@ -14,7 +13,6 @@ pub(crate) mod http_tests;
 mod inspection;
 mod plan;
 mod reader;
-mod snapshot;
 pub mod state;
 #[cfg(test)]
 mod tests;
@@ -34,8 +32,6 @@ pub use apply::{MoodleCreatePreview, MoodleUpdatePreview};
 #[cfg(any(windows, test))]
 pub use apply::{MoodleLiveCreateChoices, MoodleLiveCreateResult, MoodleLiveTarget};
 pub use client::{NOTION_VERSION, NotionClient, NotionError};
-pub(crate) use completion_writer::{CompletionPatchOutcome, VerifiedCompletionPage};
-pub use completion_writer::{NotionCompletionTarget, NotionCompletionWriter};
 pub use course_rules::{
     CourseRuleSummary, VerificationCourse, VerificationCourseRule, live_assignment_read_target,
 };
@@ -50,11 +46,6 @@ pub use plan::{
     NotionSnapshot, PlanAction, PlannedAssignment, plan_sync,
 };
 pub use reader::{CoursePlanCounts, DryRunCounts, DryRunReport};
-pub(crate) use snapshot::AssignmentCompletion;
-pub use snapshot::{
-    AssignmentReadProperties, NotionAssignmentDiagnostic, NotionAssignmentPage,
-    NotionAssignmentSnapshot, NotionCourseReference, NotionReadOption,
-};
 #[cfg(feature = "synthetic-https-fixture")]
 pub use trial::MoodleCreateTarget;
 pub use trial::{TrialAssignment, TrialRole, TrialTarget, VerificationTarget};

@@ -123,45 +123,9 @@ pub(super) fn notion_client(
     Err(CredentialStatus::Unavailable)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(super) fn todoist_client(
-    _: &assignment_manager::todoist_sync::SyncTarget,
-) -> Result<assignment_manager::todoist::TodoistClient, CredentialStatus> {
-    Err(CredentialStatus::Unavailable)
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(super) fn register_todoist(
-    _: &assignment_manager::todoist_sync::SyncTarget,
-) -> Result<(), CredentialStatus> {
-    Err(CredentialStatus::Unavailable)
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(super) fn register_todoist_reader(_: &str, _: &str) -> Result<(), CredentialStatus> {
-    Err(CredentialStatus::Unavailable)
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(super) fn register_todoist_notion_writer(
-    _: &assignment_manager::todoist_sync::SyncTarget,
-    _: &assignment_manager::notion::NotionCompletionTarget,
-) -> Result<(), CredentialStatus> {
-    Err(CredentialStatus::Unavailable)
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(super) fn todoist_notion_writer(
-    _: &assignment_manager::todoist_sync::SyncTarget,
-) -> Result<assignment_manager::notion::NotionClient, CredentialStatus> {
-    Err(CredentialStatus::Unavailable)
-}
-
 #[cfg(any(windows, target_os = "macos"))]
 pub(super) use native::{
-    check_webclass_entry, lookup, moodle_url, notion_client, register, register_todoist,
-    register_todoist_notion_writer, register_todoist_reader, todoist_client, todoist_notion_writer,
-    with_webclass_credentials,
+    check_webclass_entry, lookup, moodle_url, notion_client, register, with_webclass_credentials,
 };
 
 #[cfg(windows)]
@@ -178,11 +142,7 @@ pub(super) use native::{moodle_trial_writer_present, register_moodle_trial_write
 mod native {
     use std::io::{self, IsTerminal};
 
-    use assignment_manager::{
-        notion::{NotionClient, NotionCompletionTarget, NotionCompletionWriter, NotionError},
-        todoist::TodoistClient,
-        todoist_sync::SyncTarget,
-    };
+    use assignment_manager::notion::NotionClient;
     #[cfg(target_os = "macos")]
     use keyring_core::api::CredentialStoreApi;
     use keyring_core::{Entry, Error};
@@ -249,137 +209,6 @@ mod native {
 
     pub(in crate::cli) fn notion_client(target: &str) -> Result<NotionClient, CredentialStatus> {
         client_from_secret(read_secret(&service_name(target), Kind::Notion.code())?)
-    }
-
-    fn todoist_service(target: &SyncTarget) -> String {
-        use aws_lc_rs::digest::{SHA256, digest};
-        use std::fmt::Write;
-        // These validated identifiers cannot contain the tuple delimiter.
-        let input = format!(
-            "{}\0{}\0{}",
-            target.notion_data_source_id, target.todoist_account_id, target.todoist_project_id
-        );
-        let mut service = String::from("io.assignment-manager.todoist-cli.v1.");
-        for byte in digest(&SHA256, input.as_bytes()).as_ref() {
-            write!(service, "{byte:02x}").expect("formatting to a string cannot fail");
-        }
-        service
-    }
-
-    pub(in crate::cli) fn todoist_client(
-        target: &SyncTarget,
-    ) -> Result<TodoistClient, CredentialStatus> {
-        let secret = read_secret(&todoist_service(target), "todoist")?;
-        let token = std::str::from_utf8(&secret).map_err(|_| CredentialStatus::Invalid)?;
-        TodoistClient::new(token).map_err(|_| CredentialStatus::Invalid)
-    }
-
-    pub(in crate::cli) fn register_todoist(target: &SyncTarget) -> Result<(), CredentialStatus> {
-        register_sync_token(
-            &todoist_service(target),
-            "todoist",
-            "Todoist personal API token (hidden): ",
-            |token| {
-                let client = TodoistClient::new(token).map_err(|_| CredentialStatus::Invalid)?;
-                let account = client.account().map_err(|error| match error {
-                    assignment_manager::todoist::TodoistError::Unauthorized
-                    | assignment_manager::todoist::TodoistError::Forbidden => {
-                        CredentialStatus::Invalid
-                    }
-                    _ => CredentialStatus::Unavailable,
-                })?;
-                if account.id != target.todoist_account_id {
-                    return Err(CredentialStatus::Invalid);
-                }
-                Ok(())
-            },
-        )
-    }
-
-    pub(in crate::cli) fn register_todoist_reader(
-        target: &str,
-        bot: &str,
-    ) -> Result<(), CredentialStatus> {
-        register_sync_token(
-            &service_name(target),
-            Kind::Notion.code(),
-            "Notion Reader token (hidden): ",
-            |token| {
-                let client = NotionClient::new(token).map_err(|_| CredentialStatus::Invalid)?;
-                client
-                    .verify_workspace_bot(bot)
-                    .map_err(notion_registration_error)
-            },
-        )
-    }
-
-    const TODOIST_NOTION_WRITER: &str = "notion-completion-writer";
-
-    pub(in crate::cli) fn todoist_notion_writer(
-        target: &SyncTarget,
-    ) -> Result<NotionClient, CredentialStatus> {
-        client_from_secret(read_secret(
-            &todoist_service(target),
-            TODOIST_NOTION_WRITER,
-        )?)
-    }
-
-    pub(in crate::cli) fn register_todoist_notion_writer(
-        target: &SyncTarget,
-        scope: &NotionCompletionTarget,
-    ) -> Result<(), CredentialStatus> {
-        register_sync_token(
-            &todoist_service(target),
-            TODOIST_NOTION_WRITER,
-            "Notion Completion Writer token (hidden): ",
-            |token| {
-                let client = NotionClient::new(token).map_err(|_| CredentialStatus::Invalid)?;
-                NotionCompletionWriter::new(&client, scope.clone())
-                    .and_then(|writer| writer.verify_identity())
-                    .map_err(notion_registration_error)
-            },
-        )
-    }
-
-    fn notion_registration_error(error: NotionError) -> CredentialStatus {
-        match error {
-            NotionError::Authentication
-            | NotionError::Forbidden
-            | NotionError::CredentialMismatch
-            | NotionError::Configuration => CredentialStatus::Invalid,
-            _ => CredentialStatus::Unavailable,
-        }
-    }
-
-    fn register_sync_token(
-        service: &str,
-        account: &str,
-        label: &str,
-        verify: impl FnOnce(&str) -> Result<(), CredentialStatus>,
-    ) -> Result<(), CredentialStatus> {
-        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-            return Err(CredentialStatus::Unavailable);
-        }
-        #[cfg(target_os = "macos")]
-        let registration = super::macos::Registration::open(service, account)?;
-        #[cfg(windows)]
-        let registration = entry(service, account)?;
-        #[cfg(target_os = "macos")]
-        let exists = registration.exists();
-        #[cfg(windows)]
-        let exists = match registration.get_attributes() {
-            Ok(_) => true,
-            Err(Error::NoEntry) => false,
-            Err(_) => return Err(CredentialStatus::Unavailable),
-        };
-        confirm_replace(exists)?;
-        let token = prompt(label)?;
-        verify(&token)?;
-        #[cfg(target_os = "macos")]
-        let result = registration.save(token.as_bytes());
-        #[cfg(windows)]
-        let result = registration.set_secret(token.as_bytes());
-        result.map_err(|_| CredentialStatus::Unavailable)
     }
 
     #[cfg(target_os = "macos")]

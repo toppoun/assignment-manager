@@ -1,6 +1,6 @@
 # エージェント向け開発ルール
 
-大学の課題管理を自動化する個人用システム。HOPPII（WebClass）・Moodle から課題を取得し、Notion をマスターとして Todoist とメタデータ・完了状態を同期する。現在の進捗と次の工程は [docs/HANDOFF.md](docs/HANDOFF.md) を参照する。この文書には永続的なルールだけを置く。
+大学の課題管理を自動化する個人用システム。HOPPII（WebClass）・Moodle から課題を取得し、Notion に取り込む。現在の進捗と次の工程は [docs/HANDOFF.md](docs/HANDOFF.md) を参照する。この文書には永続的なルールだけを置く。
 
 ## 役割と進め方
 
@@ -30,9 +30,9 @@
 - 通常の開発では合成データ、ループバック、一時ディレクトリの StateStore を使う。
 - 実環境の資格情報（Windows Credential Manager・macOS Keychain）、実設定、稼働 StateStore、`local/` 配下を無断で読み取らない。
 - 秘密情報や課題データをログ・Git・文書に含めない。文書の例は合成 ID だけを使う。
-- Notion の手動課題と Todoist の手動タスクを保護する。同名・期限・説明リンクだけで所有権を判断しない。
-- 未解決意図の UUID と元ペイロードを保持し、結果不明の操作を証跡なしに確定しない。
-- 再送期限、方向別承認、Writer lock、計画ハッシュの保護を維持する。片側だけの再オープンは保留する。
+- Notion の手動課題と管理対象外のプロパティを保護する。同名・期限・説明リンクだけで所有権を判断しない。
+- 成否不明の作成予約を状態 DB に保持し、同じ同期キーとページの対応を確認するまで再送を保留する。
+- 対象ロック、定期書き込み承認、取得元ごとの安全上限、計画ハッシュの保護を維持する。
 - 同一同期対象に対する稼働 StateStore は一つとする。
 - ロック条件・再試行条件・`busy_timeout`・承認やハッシュの版を変更する場合は、変更理由を明示してレビューを受ける。
 
@@ -55,9 +55,6 @@
 
 | 文書 | 内容 |
 | --- | --- |
-| [docs/TODOIST-SYNC-CLI.md](docs/TODOIST-SYNC-CLI.md) | Todoist 統合同期 CLI、設定、方向別承認、終了コード |
-| [docs/TODOIST-COMPLETION-SYNC.md](docs/TODOIST-COMPLETION-SYNC.md) | 完了観測と双方向同期の設計、API 契約、実環境検証記録 |
-| [docs/TODOIST-STATE-RECOVERY.md](docs/TODOIST-STATE-RECOVERY.md) | StateStore のバックアップ・復旧・復元・隔離、macOS 並列テストの引き継ぎ |
 | [docs/NOTION-SYNC-PHASE-4A.md](docs/NOTION-SYNC-PHASE-4A.md) ほか `NOTION-SYNC-*` | LMS 取得と Notion 同期 |
 | [docs/WEB-NETWORK-SECURITY.md](docs/WEB-NETWORK-SECURITY.md) | 大学通信のポリシー |
 | [README.md](README.md) | CLI の使い方、アーキテクチャ、ビルドとチェック |
